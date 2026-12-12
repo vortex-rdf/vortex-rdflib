@@ -354,7 +354,7 @@ BCP 47 refuses): it is no term of the file. A common spelling is decided
 locally ([`spelling_verdict`](../src/vortex_rdflib/terms.py#L257)), an ASCII
 one against forms of ASCII alone, which scan faster; any other by vortex-rdf's
 own parser, once per pattern
-([`any_refused`](../src/vortex_rdflib/boundary.py#L127)); `Store.triples()`
+([`any_refused`](../src/vortex_rdflib/boundary.py#L134)); `Store.triples()`
 asks only once vortex-rdf has refused the pattern, which it does before
 reading a row.
 

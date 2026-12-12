@@ -6,7 +6,8 @@ import pytest
 from rdflib import Dataset, Graph, Literal, URIRef
 from tests.corpus import FIXTURE_NQ, FIXTURE_NT
 from tests.divergences import spec_corrected
-from tests.support import run
+from tests.support import both_ways, file_codes, run
+from vortex_rdf import serialize_rdf
 
 import vortex_rdflib.pushdown as pd
 from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown, unregister_sparql_pushdown
@@ -65,6 +66,30 @@ def test_graph_variable_is_bound_from_the_column(dataset):
     assert len(rows) == 4
     assert len(matches) == 1
     assert matches[0][3] is None
+
+
+@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
+def test_a_graph_scope_over_named_graphs_only(tmp_path, in_memory):
+    """A file whose quads are all in named graphs holds no default-graph
+    name, so it has no code for one, and a ``GRAPH ?g`` answers each named
+    graph with nothing to leave out."""
+    source = tmp_path / "named.nq"
+    source.write_text(
+        "<http://ex.org/a> <http://ex.org/p> <http://ex.org/b> <http://ex.org/g/1> .\n"
+        "<http://ex.org/c> <http://ex.org/p> <http://ex.org/d> <http://ex.org/g/2> .\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "named.vortex"
+    serialize_rdf(str(source), str(out), layout="dictionary", format="nquads")
+    store = VortexRdflibStore(str(out), in_memory=in_memory)
+    assert file_codes(store).default_graph_code is None
+    dataset = Dataset(store=store, default_union=True)
+    pushed, rdflib = both_ways(dataset, "SELECT ?g ?s WHERE { GRAPH ?g { ?s ?p ?o } }")
+    assert pushed == rdflib
+    assert pushed == [
+        (URIRef("http://ex.org/g/1"), URIRef("http://ex.org/a")),
+        (URIRef("http://ex.org/g/2"), URIRef("http://ex.org/c")),
+    ]
 
 
 def test_graph_scope_reaches_the_native_match(dataset, monkeypatch):

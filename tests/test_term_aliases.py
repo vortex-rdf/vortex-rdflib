@@ -14,7 +14,7 @@ import rdflib
 from rdflib import Graph, Literal, URIRef
 from rdflib.term import _toPythonMapping
 from tests.support import both_ways, file_codes, kind_ranges, run
-from vortex_rdf import serialize_rdf
+from vortex_rdf import VortexRdfStore, serialize_rdf
 
 import vortex_rdflib.pushdown as pd
 from vortex_rdflib import VortexRdflibStore, query_scope
@@ -230,7 +230,7 @@ def test_alias_classes_are_rdflibs_term_equality(generated_store, caplog, calls)
         foreign_terms = [
             term
             for term in constants
-            if file_codes(store).term_dict.encode(canonical_spelling(term)) is None
+            if file_codes(store).term_dict.encode(canonical_spelling(term)) == VortexRdfStore.ABSENT
         ]
         foreign = {store._foreign_code(term): term for term in foreign_terms}
         codes = local + list(foreign)
@@ -281,7 +281,7 @@ def test_query_constants_look_up_no_twin(generated_store, monkeypatch):
             Literal("never", datatype=URIRef(UNCONVERTED[0])),
         ]
         assert all(
-            file_codes(store).term_dict.encode(canonical_spelling(term)) is None
+            file_codes(store).term_dict.encode(canonical_spelling(term)) == VortexRdfStore.ABSENT
             for term in constants
         )
         codes = [store._foreign_code(term) for term in constants]

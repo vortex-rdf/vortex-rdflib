@@ -42,7 +42,7 @@ def _dictionary(store: VortexRdfStore) -> TermDict:
 
 def _encode(dictionary: TermDict, term: str) -> int:
     code = dictionary.encode(term)
-    assert code is not None
+    assert code != VortexRdfStore.ABSENT
     return code
 
 
