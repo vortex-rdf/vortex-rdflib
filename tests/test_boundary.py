@@ -130,7 +130,7 @@ def test_a_string_fallback_read_races_the_token(tmp_path):
     token = _cancelled()
     with cancel_scope(token), pytest.raises(Cancelled):
         list(store.triples((None, None, None)))
-    assert spy.names() == ["iter_quads"]
+    assert spy.names() == ["match_column_chunks"]
     assert spy.calls[0][1].get("cancel") is token
 
 
