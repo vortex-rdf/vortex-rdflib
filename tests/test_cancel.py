@@ -129,6 +129,16 @@ def _call(name: str, *terms: str, **keywords) -> Callable[[str, tuple, dict], bo
     return test
 
 
+def _probe(name: str, predicate: str) -> Callable[[str, tuple, dict], bool]:
+    """A test of a probe's native call: its name, a row's code as its
+    subject (an int, as a probe join binds it) and ``predicate``."""
+
+    def test(called: str, args: tuple, kwargs: dict) -> bool:
+        return called == name and isinstance(args[0], int) and args[1] == predicate
+
+    return test
+
+
 #: Per shape: the query it runs (or the store calls), the settings it runs
 #: under, a test that only a native call the shape exists for passes, and
 #: that call's kind — a ``"wait"`` (a batch or a
@@ -138,7 +148,7 @@ def _call(name: str, *terms: str, **keywords) -> Callable[[str, tuple, dict], bo
 #: two batches, a count capped at one row, and a ground triple's count in the
 #: default graph.
 SHAPES = {
-    "probe-join": (PROBED, {}, _call("match_codes", f"<{EX}a0>"), "point"),
+    "probe-join": (PROBED, {}, _probe("match_codes", f"<{EX}link>"), "point"),
     "keep-scan": (KEEP_SCANNED, {}, _call("match_codes", keep=...), "scan"),
     "stream": (FANNED, {"pair_budget": 0}, _call("match_code_chunks"), "wait"),
     "tier3": (TIERED, {"pair_budget": 0}, _call("match_codes", f"<{EX}s0>", f"<{EX}u>"), "point"),

@@ -9,7 +9,7 @@ from itertools import islice
 
 from .. import boundary, filters, trace, union
 from ..settings import SETTINGS
-from ..terms import canonical_spelling, is_range, unparseable_iri
+from ..terms import is_range
 from . import matching
 from .matching import Pattern
 
@@ -22,7 +22,7 @@ def _probe_exists(store, schema, rows, pat: Pattern) -> list:
     free_positions = {idx for v, pos in pat.varpos.items() if v not in schema for idx in pos}
     keep = {p: spec for p, spec in pat.nkeep.items() if p in free_positions}
     narrowing = matching._narrowing(keep, limit=1)
-    patterns = _substituted_patterns(store, rows, pat, bound)
+    patterns = _substituted_patterns(rows, pat, bound)
     out = []
     for start in range(0, len(rows), SETTINGS.probe_batch):
         batch = patterns[start : start + SETTINGS.probe_batch]
@@ -32,32 +32,24 @@ def _probe_exists(store, schema, rows, pat: Pattern) -> list:
     return out
 
 
-def _substituted_patterns(store, rows, pat: Pattern, bound) -> list:
+def _substituted_patterns(rows, pat: Pattern, bound) -> list:
     """Per row, the pattern's quad with the row's codes substituted at the
-    ``bound`` positions — or ``None`` when no quad can match it."""
-    # One GIL-released batch decode covers every code the probes will bind.
-    n3_cache = _probe_spellings(store, rows, bound)
+    ``bound`` positions, which the native layer takes as codes — or ``None``
+    when the row binds a constant the dictionary lacks (a negative code,
+    :func:`~vortex_rdflib.pushdown.blocks._constant_codes`), which no quad
+    holds. A code no quad holds at its position (a literal's as a subject)
+    matches nothing natively."""
     patterns = []
     for row in rows:
         n3 = list(pat.n3)
-        satisfiable = True
         for row_idx, positions in bound:
-            term = n3_cache[row[row_idx]]
+            code = row[row_idx]
+            if code < 0:
+                n3 = None
+                break
             for idx in positions:
-                # The dictionary stores canonical N-Triples forms: a literal
-                # ('"') cannot occupy subject or predicate position or name a
-                # graph, and only an IRI ('<') can be a predicate — such a
-                # binding simply has no continuation, nor has a constant with
-                # no spelling (an IRI the parser rejects).
-                if (
-                    term is None
-                    or (idx == 0 and term[:1] == '"')
-                    or (idx == 1 and term[:1] != "<")
-                    or (idx == 3 and term[:1] == '"')
-                ):
-                    satisfiable = False
-                n3[idx] = term
-        patterns.append(n3 if satisfiable else None)
+                n3[idx] = code
+        patterns.append(n3)
     return patterns
 
 
@@ -276,7 +268,7 @@ def _probe_join(
             else:
                 tests.append((position, filters.native.keep_member(spec)))
     narrowing = matching._narrowing(probe_keep, limit=None if free else 1)
-    patterns = _substituted_patterns(store, rows, pat, bound)
+    patterns = _substituted_patterns(rows, pat, bound)
 
     pad = (None,) * len(free)
     out = []
@@ -351,31 +343,3 @@ def _probe_join(
             )
             restriction_input_rows = len(out)
     return combined_schema, out
-
-
-def _probe_spellings(store, rows, bound) -> dict:
-    """The N-Triples spelling of every code the probes substitute: one
-    batch decode for dictionary codes, and for a constant outside the
-    dictionary the canonical spelling :func:`_constant_codes` looked up
-    (which then matches nothing), or ``None`` for a term no pattern may
-    name (:func:`_foreign_spelling`)."""
-    distinct = {row[row_idx] for row in rows for row_idx, _ in bound}
-    codes = [code for code in distinct if code >= 0]
-    foreign = store._terms().foreign
-    n3_cache: dict[int, str | None] = {
-        code: _foreign_spelling(store, foreign[code]) for code in distinct if code < 0
-    }
-    for code, term in zip(codes, store._opened().codes.spellings(codes), strict=True):
-        n3_cache[code] = term
-    return n3_cache
-
-
-def _foreign_spelling(store, term) -> str | None:
-    """A constant outside the dictionary as a probe spells it, or ``None``
-    when vortex-rdf's parser would refuse the pattern: an IRI of no IRI's
-    form, or a spelling it refuses (:func:`~vortex_rdflib.boundary.refused`).
-    Such a probe matches nothing, so it is not sent."""
-    if unparseable_iri(term):
-        return None
-    spelling = canonical_spelling(term)
-    return None if boundary.refused(store, spelling) else spelling

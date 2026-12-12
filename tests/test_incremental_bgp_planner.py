@@ -1,6 +1,6 @@
 import pytest
 from rdflib import Graph, URIRef
-from tests.support import both_ways, counting_native, trace_events
+from tests.support import both_ways, counting_native, counting_term_dict, trace_events
 from vortex_rdf import serialize_rdf
 
 import vortex_rdflib.pushdown as pd
@@ -71,6 +71,46 @@ def test_connected_patterns_are_probed_without_complete_matches(tmp_path, monkey
         done["elapsed_ns"]
         == done["native_match_ns"] + done["restriction_ns"] + done["join_ns"] + done["other_ns"]
     )
+
+
+def test_a_probe_join_decodes_none_of_the_codes_it_probes_with(tmp_path, monkeypatch, capsys):
+    """Each probe takes the row's code for ?s as it is: the query decodes
+    only its answer's ?tag."""
+    graph = graph_of(tmp_path)
+    counting = counting_term_dict(graph)
+    monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
+    register_sparql_pushdown()
+    rows = list(
+        graph.query("""SELECT ?tag WHERE {
+        ?s <http://ex/anchor> "yes" .
+        ?s <http://ex/tag> ?tag
+    }""")
+    )
+    steps = [
+        e for e in trace_events(capsys.readouterr().err) if e["event"] == "bgp_join_step_complete"
+    ]
+    assert [e["strategy"] for e in steps] == ["probe"]
+    assert rows == [(URIRef("http://ex/t0"),)]
+    assert counting.decoded == 1
+
+
+def test_a_probe_join_sends_no_probe_for_a_constant_the_store_lacks(tmp_path, monkeypatch, capsys):
+    """A VALUES row binding ?s to an IRI no quad holds has no continuation,
+    so only the other row is probed."""
+    graph = graph_of(tmp_path)
+    counting = counting_native(graph)
+    monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
+    register_sparql_pushdown()
+    rows = list(
+        graph.query("""SELECT ?s ?tag WHERE {
+        VALUES ?s { <http://ex/s0> <http://ex/absent> }
+        ?s <http://ex/tag> ?tag
+    }""")
+    )
+    joins = [e for e in trace_events(capsys.readouterr().err) if e["event"] == "join_plan_complete"]
+    assert [e["strategy"] for e in joins] == ["probe"]
+    assert rows == [(URIRef("http://ex/s0"), URIRef("http://ex/t0"))]
+    assert counting.matches == 1
 
 
 def test_incremental_probe_preserves_deferred_filter(tmp_path):
