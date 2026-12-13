@@ -329,7 +329,10 @@ the join from the pattern sizes:
      graph, which is a set of triples however many graphs hold one. A probe
      with free variables under the union keeps one row of each run of equal
      triples, as every match over the union does (a pattern's `distinct`,
-     [`vortex_rdflib.union`](../src/vortex_rdflib/union.py)).
+     [`vortex_rdflib.union`](../src/vortex_rdflib/union.py)). A probe's answer
+     extends its row whole, the rows zipped from the answer's columns, unless a
+     returned row has something to check: a variable the pattern repeats, a
+     keep column, or a row predicate.
    - **Keep-scan** ([`_keep_scan`](../src/vortex_rdflib/pushdown/planner.py#L594)),
      when the relation is that much smaller but each probe would scan the
      store: the pattern is matched once, narrowed to the codes the relation

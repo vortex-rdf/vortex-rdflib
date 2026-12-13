@@ -271,6 +271,10 @@ def _probe_join(
     patterns = _substituted_patterns(rows, pat, bound)
 
     pad = (None,) * len(free)
+    # With nothing to check per returned row (no repeated variable, keep
+    # column test or row predicate), a probe's answer extends its row whole:
+    # the rows' tails are zipped from the answer's columns.
+    plain = not (eq_checks or tests or row_preds)
     out = []
     sent = 0  # the probes the batches before this one sent
     for start in range(0, len(rows), SETTINGS.probe_batch):
@@ -297,14 +301,19 @@ def _probe_join(
                     if pat.distinct:
                         cols = union.distinct_rows(cols)
                     views = {idx: memoryview(cols[idx]).cast("Q").tolist() for idx in needed}
-                    for j in range(len(views[needed[0]])):
-                        if all(views[a][j] == views[b][j] for a, b in eq_checks) and all(
-                            test(views[p][j]) for p, test in tests
-                        ):
-                            extended = row + tuple(views[idx][j] for idx in out_positions)
-                            if all(pred(extended) for pred in row_preds):
-                                out.append(extended)
-                                matched = True
+                    if plain:
+                        tails = list(zip(*(views[idx] for idx in out_positions), strict=True))
+                        out.extend([row + tail for tail in tails])
+                        matched = bool(tails)
+                    else:
+                        for j in range(len(views[needed[0]])):
+                            if all(views[a][j] == views[b][j] for a, b in eq_checks) and all(
+                                test(views[p][j]) for p, test in tests
+                            ):
+                                extended = row + tuple(views[idx][j] for idx in out_positions)
+                                if all(pred(extended) for pred in row_preds):
+                                    out.append(extended)
+                                    matched = True
                 if keep_unmatched and not matched:
                     out.append(row + pad)
                 if max_rows is not None and len(out) > max_rows:
