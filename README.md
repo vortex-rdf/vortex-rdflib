@@ -380,6 +380,8 @@ python -m bench.bsbm.prepare --products 10000 --warmup-mixes 5 --mixes 20 --out 
 python -m bench.run_bench --dataset bsbm --bsbm-dir bench/bsbm-data/s10k   # every store, as on the dashboard
 # the official Q6 (regex) alone, over the same dataset
 python -m bench.bsbm.prepare --from bench/bsbm-data/s10k --only-query 6 --warmup-mixes 2 --mixes 50 --out bench/bsbm-data/q6
+# the official Business Intelligence streams, over the same dataset
+python -m bench.bsbm.prepare --from bench/bsbm-data/s10k --usecase bi --warmup-mixes 2 --mixes 10 --out bench/bsbm-data/bi
 # a paired comparison: one store file, then the stream once per build
 python -c 'import vortex_rdf; vortex_rdf.serialize_rdf("bench/bsbm-data/s10k/dataset.nt", "bench/bsbm-data/store.vortex", format="ntriples", layout="dictionary")'
 PYTHONPATH=../baseline/src python -m bench.bsbm.run_stream bench/bsbm-data/store.vortex --file bench/bsbm-data/s10k/warmup.json bench/bsbm-data/s10k/measured.json bench/bsbm-data/baseline.json
@@ -394,6 +396,8 @@ python -m bench.bsbm.compare bench/bsbm-data/baseline.json bench/bsbm-data/run.j
     or copying it.
   - `--only-query 6` captures the official Q6 (regex), which the official mix
     leaves out.
+  - `--usecase bi` captures the official Business Intelligence streams in
+    place of Explore's: aggregates, `GROUP BY` and `ORDER BY` over aggregates.
 - `run_stream` measures the vortex-rdflib and vortex-rdf that Python imports,
   so a baseline is the same stream run once per build, each chosen by
   `PYTHONPATH`: above, `../baseline` is a worktree of the baseline commit, and
@@ -430,7 +434,13 @@ runs taken close together and steady drift lands on both sides. It runs:
   the `secondary-by-copy` index built from that data, file-backed and in
   memory. Each residency runs two quartets of opposite order, and a template is
   flagged only when both flag it; every instance must answer the same rows in
-  every run.
+  every run;
+- when `BSBM_BI_DIR` names a directory that `prepare --usecase bi` wrote, the
+  BSBM BI cell, run and judged the same way: the official Business
+  Intelligence streams without Q6, which runs past the 30 s query timeout, and
+  Q8, whose `ORDER BY` rdflib cannot evaluate, with Q2 cut to its first five
+  measured instances (`python -m bench.bsbm.cell bi-streams`). It is off unless
+  asked for, as it adds about 40 minutes on BSBM 10K.
 
 A cell regresses when `HEAD` is slower than `BASE` in every round, by more
 than the larger of 5 % and `BASE`'s own spread between its rounds. Minor page
@@ -449,6 +459,9 @@ about 4 minutes; compare only runs from one machine.
 ```bash
 scripts/perf-gate.sh main            # main against the working tree
 scripts/perf-gate.sh v0.4.0 main     # two revisions
+# with the BSBM BI cell, over the BSBM cell's dataset
+python -m bench.bsbm.prepare --from bench/bsbm-data/p10000 --usecase bi --warmup-mixes 2 --mixes 10 --out bench/bsbm-data/p10000-bi
+BSBM_BI_DIR=bench/bsbm-data/p10000-bi scripts/perf-gate.sh main
 # the working tree on another vortex-rdf, installed with
 # uv pip install --target ../vortex-rdf-next --no-deps vortex-rdf==VERSION
 HEAD_PATH=../vortex-rdf-next scripts/perf-gate.sh main

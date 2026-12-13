@@ -108,28 +108,36 @@ def tiny_texts(mix: tuple[int, ...] | list[int], mixes: int) -> list[str]:
     return [tiny_query(q, k) for k, q in enumerate(list(mix) * mixes)]
 
 
-def tiny_streams(warmup_mixes: int, mixes: int) -> tuple[list[dict], list[dict]]:
-    mix = list(streams.EXPLORE_MIX)
-    return streams.split_streams(tiny_texts(mix, warmup_mixes + mixes), mix, warmup_mixes, mixes)
+def tiny_streams(
+    warmup_mixes: int, mixes: int, mix: tuple[int, ...] = streams.EXPLORE_MIX
+) -> tuple[list[dict], list[dict]]:
+    order = list(mix)
+    return streams.split_streams(
+        tiny_texts(order, warmup_mixes + mixes), order, warmup_mixes, mixes
+    )
 
 
-def write_prepared(out: Path, warmup_mixes: int, mixes: int) -> Path:
-    """A directory as ``bench.bsbm.prepare`` writes one, from the tiny data."""
+def write_prepared(out: Path, warmup_mixes: int, mixes: int, usecase: str = "explore") -> Path:
+    """A directory as ``bench.bsbm.prepare`` writes one, from the tiny data: the
+    streams of the official Explore mix, or with ``usecase="bi"`` of the
+    Business Intelligence one (its templates' numbers on Explore's tiny
+    queries)."""
     out.mkdir(parents=True, exist_ok=True)
     write_tiny_bsbm(out / "dataset.nt")
     (out / "td_data").mkdir(exist_ok=True)
-    warmup, measured = tiny_streams(warmup_mixes, mixes)
+    mix = streams.BI_MIX if usecase == "bi" else streams.EXPLORE_MIX
+    warmup, measured = tiny_streams(warmup_mixes, mixes, mix)
     (out / "warmup.json").write_text(json.dumps(warmup), encoding="utf-8")
     (out / "measured.json").write_text(json.dumps(measured), encoding="utf-8")
-    params = prepare.stream_params(TINY_PRODUCTS, prepare.DRIVER_SEED, warmup_mixes, mixes, None)
+    params = prepare.stream_params(
+        TINY_PRODUCTS, prepare.DRIVER_SEED, warmup_mixes, mixes, None, usecase
+    )
     dataset = {
         "path": "dataset.nt",
         "td_data": "td_data",
         "from": None,
         **prepare.scan(out / "dataset.nt"),
     }
-    templates = {q: tiny_query(q, 0) for q in sorted(set(streams.EXPLORE_MIX))}
-    prepare.write_meta(
-        out, params, dataset, list(streams.EXPLORE_MIX), templates, (len(warmup), len(measured))
-    )
+    templates = {q: tiny_query(q, 0) for q in sorted(set(mix))}
+    prepare.write_meta(out, params, dataset, list(mix), templates, (len(warmup), len(measured)))
     return out

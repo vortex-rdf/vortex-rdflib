@@ -24,8 +24,9 @@ def no_java(monkeypatch):
     monkeypatch.setattr(prepare.tools, "fetch_tools", lambda *a, **k: Path("unused"))
 
 
-def fake_capture(tools_dir, td_data, *, warmup_mixes, mixes, seed, only_query):
-    mix = [only_query] if only_query is not None else list(streams.EXPLORE_MIX)
+def fake_capture(tools_dir, td_data, *, warmup_mixes, mixes, seed, only_query, usecase="explore"):
+    official = streams.BI_MIX if usecase == "bi" else streams.EXPLORE_MIX
+    mix = [only_query] if only_query is not None else list(official)
     return tiny_texts(mix, warmup_mixes + mixes), mix, {q: f"template {q}" for q in set(mix)}
 
 
@@ -135,6 +136,27 @@ def test_streams_cut_off_midway_leave_no_meta_json_to_vouch_for_them(
     assert not (out / "meta.json").exists()  # ...so the old parameters must not hit the cache
 
 
+def test_the_bi_use_case_captures_its_streams_over_a_prepared_dataset(
+    tmp_path, no_java, monkeypatch
+):
+    """``--usecase bi`` captures the official Business Intelligence streams.
+    Explore's parameters name no use case, so the directories prepared
+    before it stay cache hits (vortex-rdf/vortex-rdflib#31)."""
+    source = write_prepared(tmp_path / "explore", warmup_mixes=1, mixes=1)
+    assert "usecase" not in streams.read_meta(source)["params"]
+    assert streams.read_meta(source)["usecase"] == "explore"
+    monkeypatch.setattr(prepare, "capture_streams", fake_capture)
+    bi = args(tmp_path / "bi", "--from", str(source), "--usecase", "bi")
+    assert prepare.main(bi) == 0
+    meta = streams.read_meta(tmp_path / "bi")
+    assert meta["params"]["usecase"] == meta["usecase"] == "bi"
+    assert meta["mix"] == list(streams.BI_MIX)
+    warmup, measured = streams.load_streams(tmp_path / "bi")
+    assert [q["q"] for q in warmup + measured] == list(streams.BI_MIX) * 3
+    monkeypatch.setattr(prepare, "capture_streams", forbidden)
+    assert prepare.main(bi) == 0  # a cache hit: neither tool runs
+
+
 def test_from_reuses_the_source_dataset_without_generating_or_copying(
     tmp_path, no_java, monkeypatch
 ):
@@ -224,7 +246,9 @@ def official_tools() -> Path:
         pytest.skip(f"the official BSBM tools cannot run here: {error}")
 
 
-def test_the_official_tools_prepare_streams_and_a_q6_stream(official_tools, tmp_path, monkeypatch):
+def test_the_official_tools_prepare_explore_q6_and_bi_streams(
+    official_tools, tmp_path, monkeypatch
+):
     out = tmp_path / "p100"
     real = ["--products", "100", "--warmup-mixes", "1", "--mixes", "1", "--out", str(out)]
     assert prepare.main(real) == 0
@@ -261,3 +285,15 @@ def test_the_official_tools_prepare_streams_and_a_q6_stream(official_tools, tmp_
     )
     w6, m6 = streams.load_streams(q6)
     assert [q["q"] for q in w6 + m6] == [6, 6, 6] and all("regex" in q["text"] for q in w6 + m6)
+    bi = tmp_path / "bi"
+    one_mix = ["--warmup-mixes", "1", "--mixes", "1", "--out", str(bi)]
+    assert prepare.main(["--from", str(out), "--usecase", "bi", *one_mix]) == 0
+    meta = streams.read_meta(bi)
+    assert meta["mix"] == list(streams.BI_MIX) and meta["usecase"] == "bi"
+    official_bi = official_tools / "queries" / "bi"
+    assert meta["templates"] == {
+        str(q): (official_bi / f"query{q}.txt").read_text(encoding="utf-8") for q in range(1, 9)
+    }
+    wb, mb = streams.load_streams(bi)
+    assert [q["q"] for q in mb] == list(streams.BI_MIX)
+    assert all("%" not in q["text"] for q in wb + mb)

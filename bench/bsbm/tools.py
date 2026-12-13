@@ -174,28 +174,43 @@ def run_testdriver(
         raise ToolsError(f"the test driver rejected a capture answer:\n{_tail(proc)}")
 
 
-def official_usecase(tools_dir: Path) -> tuple[Path, Path]:
-    """The official Explore use case and the query-mix directory it names."""
-    return tools_dir / "usecases" / "explore" / "sparql.txt", tools_dir / "queries" / "explore"
+#: The official use cases the driver runs: each one's directory under
+#: ``usecases/`` and its templates' under ``queries/``.
+USECASES = {"explore": ("explore", "explore"), "bi": ("businessIntelligence", "bi")}
 
 
-def single_query_usecase(tools_dir: Path, query: int, work_dir: Path) -> tuple[Path, Path]:
-    """A use case whose mix is the official template ``query`` alone: a copy of
-    ``queries/explore`` with ``querymix.txt`` = ``query`` and an empty
-    ``ignoreQueries.txt``, so template and parameters stay official."""
-    source = tools_dir / "queries" / "explore"
+def query_dir(tools_dir: Path, usecase: str = "explore") -> Path:
+    """The official templates of ``usecase`` and the mix they make."""
+    return tools_dir / "queries" / USECASES[usecase][1]
+
+
+def official_usecase(tools_dir: Path, usecase: str = "explore") -> tuple[Path, Path]:
+    """An official use case, Explore or Business Intelligence (``bi``), and the
+    query-mix directory it names."""
+    return tools_dir / "usecases" / USECASES[usecase][0] / "sparql.txt", query_dir(
+        tools_dir, usecase
+    )
+
+
+def single_query_usecase(
+    tools_dir: Path, query: int, work_dir: Path, usecase: str = "explore"
+) -> tuple[Path, Path]:
+    """A use case whose mix is the official template ``query`` of ``usecase``
+    alone: a copy of its query directory with ``querymix.txt`` = ``query`` and
+    an empty ``ignoreQueries.txt``, so template and parameters stay official."""
+    source = query_dir(tools_dir, usecase)
     if not (source / f"query{query}.txt").is_file():
-        raise ToolsError(f"the official Explore queries have no query{query}.txt")
+        raise ToolsError(f"the official {usecase} queries have no query{query}.txt")
     work_dir.mkdir(parents=True, exist_ok=True)
-    mix_dir = (work_dir / f"explore-q{query}").resolve()
+    mix_dir = (work_dir / f"{source.name}-q{query}").resolve()
     if "=" in str(mix_dir):  # the driver splits use-case lines on "="
         raise ToolsError(f"the test driver cannot name {mix_dir} in a use case")
     shutil.copytree(source, mix_dir, dirs_exist_ok=True)
     (mix_dir / "querymix.txt").write_text(f"{query}\n", encoding="ascii")
     (mix_dir / "ignoreQueries.txt").write_text("", encoding="ascii")
-    usecase = work_dir / f"usecase-q{query}.txt"
-    usecase.write_text(f"querymix={mix_dir}\n", encoding="utf-8")
-    return usecase, mix_dir
+    usecase_file = work_dir / f"usecase-{mix_dir.name}.txt"
+    usecase_file.write_text(f"querymix={mix_dir}\n", encoding="utf-8")
+    return usecase_file, mix_dir
 
 
 def _run(

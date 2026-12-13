@@ -82,13 +82,29 @@ def test_the_mix_leaves_out_ignored_queries(tmp_path):
 
 
 def fake_tools(root: Path) -> Path:
-    explore = root / "queries" / "explore"
-    explore.mkdir(parents=True)
-    for q in range(1, 13):
-        (explore / f"query{q}.txt").write_text(f"SELECT {q}", encoding="ascii")
-    (explore / "querymix.txt").write_text(streams.EXPLORE_QUERYMIX + "\n", encoding="ascii")
-    (explore / "ignoreQueries.txt").write_text("", encoding="ascii")
+    """The query directories of the tools: Explore's 12 templates, ``SELECT q``,
+    and the Business Intelligence use case's 8, ``SELECT BI q``."""
+    for name, count, querymix, text in (
+        ("explore", 12, streams.EXPLORE_QUERYMIX, "SELECT {}"),
+        ("bi", 8, streams.BI_QUERYMIX, "SELECT BI {}"),
+    ):
+        queries = root / "queries" / name
+        queries.mkdir(parents=True)
+        for q in range(1, count + 1):
+            (queries / f"query{q}.txt").write_text(text.format(q), encoding="ascii")
+        (queries / "querymix.txt").write_text(querymix + "\n", encoding="ascii")
+        (queries / "ignoreQueries.txt").write_text("", encoding="ascii")
     return root
+
+
+def test_each_official_use_case_names_its_driver_file_and_its_queries(tmp_path):
+    root = fake_tools(tmp_path / "t")
+    explore = root / "queries" / "explore"
+    assert tools.official_usecase(root) == (root / "usecases" / "explore" / "sparql.txt", explore)
+    usecase, mix_dir = tools.official_usecase(root, "bi")
+    assert usecase == root / "usecases" / "businessIntelligence" / "sparql.txt"
+    assert mix_dir == tools.query_dir(root, "bi") == root / "queries" / "bi"
+    assert streams.read_mix(mix_dir) == list(streams.BI_MIX)
 
 
 def test_a_single_query_use_case_runs_one_official_template(tmp_path):
@@ -96,6 +112,16 @@ def test_a_single_query_use_case_runs_one_official_template(tmp_path):
     assert usecase.read_text(encoding="utf-8") == f"querymix={mix_dir}\n"
     assert mix_dir.is_absolute() and streams.read_mix(mix_dir) == [6]
     assert (mix_dir / "query6.txt").read_text(encoding="ascii") == "SELECT 6"
+
+
+def test_a_single_query_use_case_of_bi_runs_one_official_bi_template(tmp_path):
+    root = fake_tools(tmp_path / "t")
+    usecase, mix_dir = tools.single_query_usecase(root, 8, tmp_path / "w", "bi")
+    assert usecase.read_text(encoding="utf-8") == f"querymix={mix_dir}\n"
+    assert streams.read_mix(mix_dir) == [8]
+    assert (mix_dir / "query8.txt").read_text(encoding="ascii") == "SELECT BI 8"
+    with pytest.raises(tools.ToolsError, match="query9.txt"):
+        tools.single_query_usecase(root, 9, tmp_path / "w", "bi")
 
 
 def test_a_template_the_tools_do_not_have_is_refused(tmp_path):
