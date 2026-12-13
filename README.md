@@ -440,7 +440,7 @@ runs taken close together and steady drift lands on both sides. It runs:
   Intelligence streams without Q6, which runs past the 30 s query timeout, and
   Q8, whose `ORDER BY` rdflib cannot evaluate, with Q2 cut to its first five
   measured instances (`python -m bench.bsbm.cell bi-streams`). It is off unless
-  asked for, as it adds about 40 minutes on BSBM 10K.
+  asked for, as it adds about 30 minutes on BSBM 10K.
 
 A cell regresses when `HEAD` is slower than `BASE` in every round, by more
 than the larger of 5 % and `BASE`'s own spread between its rounds. Minor page

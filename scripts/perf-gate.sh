@@ -29,7 +29,7 @@
 #    cuts from its Business Intelligence streams, on a store built from its
 #    dataset (one store per dataset: the BSBM cell's, when they share it), run
 #    and judged as the BSBM cell is. Off unless asked for: it takes about
-#    40 minutes on BSBM 10K.
+#    30 minutes on BSBM 10K.
 #
 # Each run first waits until the 1-minute load average drops under
 # GATE_MAX_LOAD, however long that takes. Exits 1 on a standing regression or

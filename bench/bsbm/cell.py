@@ -46,7 +46,8 @@ INDEXES = ["secondary-by-copy"]
 #: The BI cell's templates (vortex-rdf/vortex-rdflib#31): the official
 #: Business Intelligence mix without Q6, whose nested average over a four-way
 #: UNION runs past the gate's 30 s query timeout, or Q8, whose ORDER BY key
-#: errs for some rows, which rdflib's sort cannot compare.
+#: errs for some rows, as rdflib answers its first sub-select with no rows
+#: (Oxigraph answers some), and rdflib's sort raises on two keys that err.
 BI_TEMPLATES = (1, 2, 3, 4, 5, 7)
 #: The measured instances the BI cell keeps of a template, its first ones: Q2
 #: takes about 10 s an instance on BSBM 10K.
