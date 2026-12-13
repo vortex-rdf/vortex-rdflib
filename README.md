@@ -267,7 +267,7 @@ value it refuses raises `ValueError`, naming the variable.
 | `VORTEX_RDF_FILTER_FAST=0` | Evaluate every FILTER value through rdflib's expression evaluator (still once per distinct value), with rdflib's semantics |
 | `VORTEX_RDF_NATIVE_FILTERS=0` | Evaluate no FILTER conjunct inside vortex-rdf (no `filter_codes` calls, no kind-test or IRI-equality keeps on the scans): every value goes through the Python routes |
 | `VORTEX_RDF_PAIR_BUDGET=<n>` | The most row pairs one join step of a basic graph pattern builds at once: an integer of at least 0, 16,777,216 by default. A step over it is streamed, reordered around or left to rdflib (see [docs/pushdown.md](docs/pushdown.md#the-pair-budget)) |
-| `VORTEX_RDF_CODE_PREDICATES=0` | Ablation: answer kind tests and IRI equality through decoded values, not as code ranges and code sets |
+| `VORTEX_RDF_CODE_PREDICATES=0` | Ablation: answer kind tests, IRI equality and IRI inequality through decoded values, not as code ranges and code sets |
 | `VORTEX_RDF_COUNT_ORDER=0` | Ablation: order a pattern's joins by their bound positions, with no native counts, and probe every connected step |
 | `VORTEX_RDF_DECODE_EACH_STEP=1` | Ablation: decode a join's codes to spellings and encode them again after every step |
 | `VORTEX_RDF_DECODE_CHUNK=<n>` | Ablation: decode rows `n` at a time (by default 64, growing to 4,096) |

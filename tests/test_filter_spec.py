@@ -179,6 +179,21 @@ SPEC_CASES: list[SpecCase] = [
         "SELECT ?s WHERE { ?s ex:p ?o FILTER(?o NOT IN (1)) }",
         _s(0),
     ),
+    # An empty list makes no comparison, so NOT IN () is true for every term,
+    # one with no effective boolean value too (Oxigraph errs on those:
+    # tests/oracle.py).
+    SpecCase(
+        "not-in-empty-list",
+        _terms(
+            iri=f"<{EX}x>",
+            blank="_:b",
+            tagged='"a"@en',
+            ill=f'"x"^^<{XSD}integer>',
+            num=f'"1"^^<{XSD}integer>',
+        ),
+        "SELECT ?s WHERE { ?s ex:p ?o FILTER(?o NOT IN ()) }",
+        _subjects("iri", "blank", "tagged", "ill", "num"),
+    ),
     # Ill-typed literals have no value: comparing one is a type error (§17.3).
     SpecCase(
         "values-illtyped",

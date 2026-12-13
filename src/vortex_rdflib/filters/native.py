@@ -8,15 +8,16 @@ dictionary, and nothing is remembered between calls. vortex-rdf answers each
 code passed, failed or undecided; the undecided ones go on to the Python
 routes (:func:`filters.evaluate_column`).
 
-Two kinds of decision never reach ``filter_codes``: a test of the term's
+Three kinds of decision never reach ``filter_codes``: a test of the term's
 kind alone is decided by the kinds it holds for (:class:`Kinds`), each code
 by its kind's range, and an IRI equality (``?v = <iri>``, ``sameTerm``,
-``?v IN (<iri>, ...)``) by the codes the dictionary gives its IRIs
-(:class:`IriIn`). Both are keeps on the native match too — kinds whose
-codes run together are one code range — (:func:`keep_of`,
-:func:`native_restriction`). A conjunct's decision splits the codes a query
-produced into those it passes and those it leaves undecided
-(``split``).
+``?v IN (<iri>, ...)``) and an IRI inequality (``?v != <iri>``,
+``?v NOT IN (<iri>, ...)``) by the codes the dictionary gives their IRIs
+(:class:`IriIn`, :class:`IriNotIn`). The first two are keeps on the native
+match too — kinds whose codes run together are one code range —
+(:func:`keep_of`, :func:`native_restriction`). A conjunct's decision splits
+the codes a query produced into those it passes and those it leaves
+undecided (``split``).
 
 Each native kind reads some term kinds only, and rdflib's answer for the
 others needs no native call: the literal predicates fail every IRI and blank
@@ -94,6 +95,28 @@ class IriIn:
         return keep_decides(store, self, codes)
 
 
+@dataclass(frozen=True, slots=True)
+class IriNotIn:
+    """IRI inequality: true for every term but the IRIs ``spellings`` spell
+    (``?v != <iri>``, ``<iri> != ?v``, ``?v NOT IN (<iri>, ...)``), literals
+    included, as RDFterm-equal is an error only between two literals. It is
+    no keep on the native match: it admits all but a few codes, which neither
+    a code set nor one code range holds."""
+
+    spellings: tuple[str, ...]
+    #: Its name in the query trace.
+    kind: ClassVar[str] = "iri_not_in"
+
+    def split(self, store, codes: Collection[int]) -> tuple[set, list]:
+        """The codes it passes, every term's but its IRIs' (:func:`_iri_codes`),
+        none decoded, and the codes of no term, left undecided
+        (:func:`_not_terms`)."""
+        if not codes:
+            return set(), []
+        undecided = _not_terms(codes, store._opened().codes.kind_ranges)
+        return set(codes).difference(_iri_codes(store, self.spellings), undecided), undecided
+
+
 #: The term kinds in the order their codes run (literals, IRIs, blank nodes:
 #: their spellings start ``"``, ``<``, ``_:``).
 KIND_ORDER = (LITERAL, IRI, BLANK)
@@ -141,8 +164,15 @@ def keep_of(store, keep: IriIn | Kinds):
         ranges = store._opened().codes.kind_ranges
         bounds = [ranges.range(kind) for kind in keep.kinds]
         return min(lo for lo, _ in bounds), max(hi for _, hi in bounds)
-    found = boundary.codes_of(store, list(keep.spellings)) if keep.spellings else []
-    return U64Column(sorted({code for code in found if code is not None}))
+    return U64Column(sorted(_iri_codes(store, keep.spellings)))
+
+
+def _iri_codes(store, spellings: tuple[str, ...]) -> set[int]:
+    """The codes of the IRIs ``spellings`` spell, from one lookup
+    (:func:`boundary.codes_of`): an IRI the dictionary lacks or the native
+    parser refuses has none, as it can be no stored term."""
+    found = boundary.codes_of(store, list(spellings)) if spellings else []
+    return {code for code in found if code is not None}
 
 
 def keep_decides(store, keep: IriIn, codes: Collection[int]) -> tuple[set, list]:
@@ -339,9 +369,10 @@ def _iri_spelling(node, consts) -> str | None:
 
 
 def _iri_equality(left, right, var, consts) -> IriIn | None:
-    """``var = <iri>`` or ``<iri> = var`` (``=`` and ``sameTerm`` alike): true
-    for exactly that IRI — rdflib's ``eq`` and ``==`` are term equality for
-    an IRI, and no literal or blank node equals one."""
+    """The IRI of ``var = <iri>`` or ``<iri> = var`` (``=``, ``sameTerm`` and
+    ``!=`` alike): ``=`` is true for exactly that IRI — rdflib's ``eq`` and
+    ``==`` are term equality for an IRI, and no literal or blank node equals
+    one — and ``!=`` for every other term."""
     for side, other in ((left, right), (right, left)):
         if var_like(side) and side == var:
             spelling = _iri_spelling(other, consts)
@@ -350,9 +381,9 @@ def _iri_equality(left, right, var, consts) -> IriIn | None:
 
 
 def _iri_list(left, right, var, consts) -> IriIn | None:
-    """``var IN (<iri>, ...)``: true for exactly those IRIs. rdflib's parser
-    spells an empty list as rdf:nil, which its evaluator reads back as the
-    empty list."""
+    """The IRIs of ``var IN (<iri>, ...)``, true for exactly those IRIs, or of
+    ``var NOT IN (...)``, its negation. rdflib's parser spells an empty list
+    as rdf:nil, which its evaluator reads back as the empty list."""
     if not (var_like(left) and left == var):
         return None
     if not isinstance(right, list):
@@ -373,10 +404,11 @@ def _constant_term(node, consts: dict):
     return term if term_class(term) in (Literal, URIRef) else None
 
 
-def native_shape(expr, var, consts: dict) -> IriIn | FilterCodes | None:
+def native_shape(expr, var, consts: dict) -> IriIn | IriNotIn | FilterCodes | None:
     """The native decision ``expr`` is as a test of ``var`` alone — any other
     variable seen only through ``consts`` — an IRI equality as a keep on the
-    native match (:class:`IriIn`), a predicate ``filter_codes`` decides
+    native match (:class:`IriIn`), an IRI inequality decided by its IRIs'
+    codes (:class:`IriNotIn`), a predicate ``filter_codes`` decides
     (:class:`FilterCodes`), or ``None``. A test of the term's kind is
     neither: its kinds are read off the compiled predicate
     (``filters._compile_conjunct``).
@@ -386,7 +418,8 @@ def native_shape(expr, var, consts: dict) -> IriIn | FilterCodes | None:
     ``REGEX``, ``CONTAINS``, ``STRSTARTS`` and ``STRENDS`` of ``var`` or
     ``STR(var)``, either under ``LCASE``/``UCASE``, with a constant pattern or
     string; ``var = <iri>``, ``<iri> = var``, ``sameTerm`` of ``var`` and an
-    IRI, and ``var IN (<iri>, ...)``; and ``var`` compared with a well-formed
+    IRI, and ``var IN (<iri>, ...)``; ``var != <iri>``, ``<iri> != var`` and
+    ``var NOT IN (<iri>, ...)``; and ``var`` compared with a well-formed
     numeric literal by any of ``< <= > >= = !=`` (either way round). vortex-rdf
     answers each over the codes a query produced with rdflib's own rules
     wherever it gives a definite answer (``tests/test_native_filters.py`` pins
@@ -420,6 +453,9 @@ def native_shape(expr, var, consts: dict) -> IriIn | FilterCodes | None:
     op, left = field(expr, "op"), field(expr, "expr")
     if op == "IN":
         return _iri_list(left, right, var, consts)
+    if op == "NOT IN":
+        listed = _iri_list(left, right, var, consts)
+        return None if listed is None else IriNotIn(listed.spellings)
     if isinstance(right, list):
         return None
     if op == "=":
@@ -437,6 +473,10 @@ def native_shape(expr, var, consts: dict) -> IriIn | FilterCodes | None:
         iri = _iri_equality(left, right, var, consts)
         if iri is not None:
             return iri
+    if op == "!=":
+        iri = _iri_equality(left, right, var, consts)
+        if iri is not None:
+            return IriNotIn(iri.spellings)
     kind = _NUM_KINDS.get(op)
     if kind is None:
         return None

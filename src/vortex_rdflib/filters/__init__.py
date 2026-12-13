@@ -54,7 +54,7 @@ from .. import nodes
 from ..settings import SETTINGS
 from ..terms import TermView, parse_spelling, view_of
 from . import compiler, exprs, native, values  # noqa: F401 - filters.values is public
-from .native import FilterCodes, IriIn, Kinds
+from .native import FilterCodes, IriIn, IriNotIn, Kinds
 from .values import UNKNOWN
 
 
@@ -66,8 +66,8 @@ class Conjunct:
     while its switch is off: ``fast``, the fast route
     (``SETTINGS.fast_filters``), and for a single variable its
     ``decision`` over the codes a query produced — the term kinds a test of
-    its kind alone holds for (``code_predicates``), an IRI equality
-    (``native_filters`` and ``code_predicates``) or a predicate
+    its kind alone holds for (``code_predicates``), an IRI equality or
+    inequality (``native_filters`` and ``code_predicates``) or a predicate
     ``filter_codes`` decides (``native_filters``) — and ``keep``, the one of
     those a native match takes too (``native_filters``). Two conjuncts are
     two, however alike: a relation names the ones it applied by identity."""
@@ -77,7 +77,7 @@ class Conjunct:
     fast: Callable | None  # env -> True | False | UNKNOWN
     consts: dict = field(default_factory=dict)  # visible ctx-bound vars -> rdflib terms
     ctx: Any = None
-    decision: Kinds | IriIn | FilterCodes | None = None
+    decision: Kinds | IriIn | IriNotIn | FilterCodes | None = None
     keep: Kinds | IriIn | None = None
 
     def decide(self, views: tuple | None, key: Sequence, decode: Callable | None = None) -> bool:
@@ -169,8 +169,9 @@ def _compile_conjunct(expr, variables: tuple, consts: dict, ctx) -> Conjunct:
     no term view or the expression is outside the whitelist); for a single
     variable, the kinds it is true for when it reads the variable's kind
     alone (evaluated once per kind), and its native decision — a keep (an
-    IRI equality, or kinds that run together) or a ``filter_codes``
-    predicate (:func:`.native.native_shape`)."""
+    IRI equality, or kinds that run together), an IRI inequality, decided
+    by codes but no keep, or a ``filter_codes`` predicate
+    (:func:`.native.native_shape`)."""
     fast = compiler.compile_fast(expr, variables, consts) if SETTINGS.fast_filters else None
     decision = keep = None
     if len(variables) == 1:
@@ -183,7 +184,9 @@ def _compile_conjunct(expr, variables: tuple, consts: dict, ctx) -> Conjunct:
             if isinstance(shape, FilterCodes):
                 decision = shape
             elif shape is not None and SETTINGS.code_predicates:
-                decision = keep = shape
+                decision = shape
+                if isinstance(shape, IriIn):
+                    keep = shape
     return Conjunct(expr, variables, fast, consts, ctx, decision, keep)
 
 
@@ -223,8 +226,8 @@ def analyze_expr(expr, block_vars, ctx, visible: dict) -> FilterPlan:
 def specialize(conjunct: Conjunct, var, consts: dict) -> Conjunct | None:
     """``conjunct`` as a test of ``var`` alone, its other variables fixed to
     the terms ``consts`` gives them, compiled as any conjunct is
-    (:func:`_compile_conjunct`) — or ``None`` when vortex-rdf decides it no
-    way (no keep, no ``filter_codes`` predicate). Its generic route is
+    (:func:`_compile_conjunct`) — or ``None`` when it takes neither a keep
+    nor a ``filter_codes`` predicate. Its generic route is
     rdflib's evaluator over the same constants."""
     special = _compile_conjunct(conjunct.expr, (var,), consts, conjunct.ctx)
     if special.keep is not None or isinstance(special.decision, FilterCodes):
@@ -241,8 +244,8 @@ def evaluate_column(store, conjuncts: list, codes) -> set:
     """The subset of ``codes`` (distinct codes of one variable) passing every
     conjunct — ``codes`` itself when it is a set and no conjunct runs.
     A conjunct's decision splits the codes still in play (term kinds decide
-    each code by its kind, none decoded; an IRI equality or a
-    ``filter_codes`` predicate is answered by vortex-rdf), only the codes it
+    each code by its kind, none decoded; an IRI equality or inequality, or a
+    ``filter_codes`` predicate, is answered by vortex-rdf), only the codes it
     leaves undecided going on; the others decode the surviving codes once,
     in one batch, and parse their spellings."""
     remaining = codes if isinstance(codes, set) else set(codes)
@@ -418,13 +421,13 @@ def tuple_fast_reject_predicate(
 
 def restriction_counts(conjuncts) -> dict:
     """The trace fields that say how a variable's conjuncts are decided: how
-    many there are, and how many vortex-rdf decides (an IRI equality or a
-    ``filter_codes`` predicate), have a fast route, are decided by term kinds
-    alone, or by rdflib's evaluator alone."""
+    many there are, and how many vortex-rdf decides (an IRI equality or
+    inequality, or a ``filter_codes`` predicate), have a fast route, are
+    decided by term kinds alone, or by rdflib's evaluator alone."""
     return {
         "predicate_count": len(conjuncts),
         "native_predicate_count": sum(
-            isinstance(c.decision, (IriIn, FilterCodes)) for c in conjuncts
+            isinstance(c.decision, (IriIn, IriNotIn, FilterCodes)) for c in conjuncts
         ),
         "fast_predicate_count": sum(c.fast is not None for c in conjuncts),
         "kind_only_predicate_count": sum(isinstance(c.decision, Kinds) for c in conjuncts),

@@ -19,6 +19,7 @@ from tests.support import (
     RecordingTermDict,
     W,
     both_ways,
+    counting_term_dict,
     file_codes,
     filter_expr,
     kind_ranges,
@@ -89,7 +90,7 @@ EXTRA_SPELLINGS = [
 ALL_SPELLINGS = [s for s in SPELLINGS + EXTRA_SPELLINGS if s is not None]
 
 #: Expressions the mapping must take, each with the predicate it maps to.
-MAPPED: list[tuple[str, tuple | native.IriIn]] = [
+MAPPED: list[tuple[str, tuple | native.IriIn | native.IriNotIn]] = [
     ("datatype(?v) = xsd:integer", ("datatype", XSD + "integer")),
     ("xsd:integer = datatype(?v)", ("datatype", XSD + "integer")),
     ("datatype(?v) = xsd:string", ("datatype", XSD + "string")),
@@ -183,6 +184,22 @@ IRI_MAPPED = [
 ]
 MAPPED += IRI_MAPPED
 
+#: IRI inequality: true for every term but the listed IRIs, literals included
+#: (RDFterm-equal is an error only between two literals), decided by their
+#: codes alone; an IRI the dictionary lacks excludes none.
+IRI_NOT_MAPPED = [
+    ("?v != <http://ex.org/x>", native.IriNotIn(("<http://ex.org/x>",))),
+    ("<http://ex.org/x> != ?v", native.IriNotIn(("<http://ex.org/x>",))),
+    ("?v != <urn:x>", native.IriNotIn(("<urn:x>",))),
+    (
+        "?v NOT IN (<http://ex.org/x>, <urn:x>, <http://ex.org/x>)",
+        native.IriNotIn(("<http://ex.org/x>", "<urn:x>")),
+    ),
+    ("?v != <http://ex.org/absent>", native.IriNotIn(("<http://ex.org/absent>",))),
+    ("?v NOT IN ()", native.IriNotIn(())),
+]
+MAPPED += IRI_NOT_MAPPED
+
 #: Tests of a term's kind alone, and the kinds each is true for: decided by
 #: kind, and a keep when those kinds run together.
 KIND_MAPPED: list[tuple[str, set]] = [
@@ -248,11 +265,13 @@ UNMAPPED = [
     'strstarts(lcase(lcase(?v)), "a")',
     'contains(str(lcase(?v)), "a")',
     'contains(substr(?v, 1), "a")',
-    # IRI equality only: a literal constant compares by value (RDFterm-equal)
+    # IRI (in)equality only: a literal constant compares by value (RDFterm-equal)
     '?v IN (<http://ex.org/x>, "x")',
     'sameTerm(?v, "x")',
-    "?v != <http://ex.org/x>",
-    "?v NOT IN (<http://ex.org/x>)",
+    '?v != "x"',
+    '?v NOT IN (<http://ex.org/x>, "x")',
+    # an IRI without the native parser's form
+    "?v != <foo>",
     "?v = ?v",
 ]
 
@@ -278,7 +297,7 @@ def spelling_store(tmp_path_factory):
 
 @pytest.mark.parametrize(("sparql_expr", "expected"), MAPPED, ids=[m[0] for m in MAPPED])
 def test_expression_maps_to_its_native_predicate(sparql_expr, expected):
-    if not isinstance(expected, native.IriIn):
+    if not isinstance(expected, (native.IriIn, native.IriNotIn)):
         expected = FilterCodes(*expected)
     assert filters.native.native_shape(filter_expr(sparql_expr), V, {}) == expected
 
@@ -579,6 +598,7 @@ def test_an_iri_the_parser_refuses_names_no_term(spelling_store, refused):
     "shape",
     [
         native.IriIn(("<http://ex.org/x>", "<urn:x>")),
+        native.IriNotIn(("<http://ex.org/x>", "<urn:x>")),
         FilterCodes("num_ne", f'"5"^^<{XSD}integer>'),
         FilterCodes("num_lt", f'"5"^^<{XSD}integer>'),
         FilterCodes("str_prefix", "a", as_str=True),
@@ -587,6 +607,7 @@ def test_an_iri_the_parser_refuses_names_no_term(spelling_store, refused):
     ],
     ids=[
         "iri_in",
+        "iri_not_in",
         "num_ne",
         "num_lt",
         "str_prefix",
@@ -608,6 +629,41 @@ def test_a_code_that_is_no_term_is_left_undecided_under_every_shape(spelling_sto
     passed_with, undecided_with = _decide(spelling_store, shape, codes | not_terms)
     assert passed_with == passed
     assert sorted(undecided_with) == sorted([*undecided, *not_terms])
+
+
+def test_an_iri_inequality_is_decided_by_codes_and_is_no_keep(spelling_store, monkeypatch):
+    """``?v != <iri>`` passes every term's code but that IRI's, none decoded
+    and nothing sent but the IRI's lookup: an IRI the parser refuses, like
+    one the dictionary lacks, excludes no term. It is no keep on the native
+    match, whose keeps hold a set or a range of codes, and like an IRI
+    equality it needs both switches (vortex-rdf/vortex-rdflib#30)."""
+    expr = filter_expr("<http://ex.org/x> != ?v")
+    conjunct = filters._compile_conjunct(expr, (V,), {}, CTX)
+    assert conjunct.decision == native.IriNotIn(("<http://ex.org/x>",))
+    assert conjunct.keep is None
+    dictionary = file_codes(spelling_store).term_dict
+    x, urn = dictionary.encode("<http://ex.org/x>"), dictionary.encode("<urn:x>")
+    codes = _all_codes(spelling_store)
+    assert _decide(spelling_store, conjunct.decision, codes) == (codes - {x}, [])
+    refused = native.IriNotIn(("<http://x/%zz>", "<urn:x>"))
+    assert _decide(spelling_store, refused, codes) == (codes - {urn}, [])
+    for switch in ("code_predicates", "native_filters"):
+        with monkeypatch.context() as patched:
+            patched.setattr(SETTINGS, switch, False)
+            assert filters._compile_conjunct(expr, (V,), {}, CTX).decision is None
+
+
+def test_an_iri_inequality_decodes_none_of_the_values_it_decides(spelling_store):
+    """A query counting the rows ``FILTER(<iri> != ?v)`` keeps decodes no
+    value of ``?v``: their codes decide it (vortex-rdf/vortex-rdflib#30)."""
+    graph = Graph(store=VortexRdflibStore(spelling_store.path, in_memory=False))
+    register_sparql_pushdown()
+    count = "SELECT (COUNT(*) AS ?n) WHERE {{ ?s <http://ex.org/p> ?v {} }}"
+    total = int(run(graph, count.format(""))[0][0])
+    counting = counting_term_dict(graph)
+    kept = int(run(graph, count.format("FILTER(<http://ex.org/x> != ?v)"))[0][0])
+    assert kept == total - 1
+    assert counting.decoded == 0
 
 
 def test_ctx_bound_constant_side_is_evaluated_by_rdflib():
