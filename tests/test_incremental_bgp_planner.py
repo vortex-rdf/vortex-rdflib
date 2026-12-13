@@ -1,6 +1,15 @@
 import pytest
-from rdflib import Graph, URIRef
-from tests.support import both_ways, counting_native, counting_term_dict, trace_events
+from rdflib import Graph, Literal, URIRef
+from tests.support import (
+    both_ways,
+    counting_native,
+    counting_term_dict,
+    file_codes,
+    native_spy,
+    run,
+    spelled,
+    trace_events,
+)
 from vortex_rdf import serialize_rdf
 
 import vortex_rdflib.pushdown as pd
@@ -113,6 +122,89 @@ def test_a_probe_join_sends_no_probe_for_a_constant_the_store_lacks(tmp_path, mo
     assert counting.matches == 1
 
 
+def _native_patterns(spy) -> list[tuple]:
+    """The quad pattern of every count and match the spy saw, a batch call's
+    probes one by one."""
+    patterns = []
+    for (name, _), args in zip(spy.calls, spy.args, strict=True):
+        if name in ("count_quads", "match_codes", "match_code_chunks"):
+            patterns.append(tuple(args))
+        elif name in ("count_quads_many", "match_codes_many"):
+            for probe in args[0]:
+                patterns.append(
+                    tuple(probe[k] for k in "spog") if isinstance(probe, dict) else tuple(probe)
+                )
+    return patterns
+
+
+@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
+def test_a_query_sends_its_constants_as_codes(tmp_path, in_memory):
+    """Every count, match and probe binds each of its positions by a code —
+    the query's constants (the predicates, the anchor's literal) as the rows'
+    codes — so the native layer parses no term."""
+    graph = graph_of(tmp_path, in_memory=in_memory)
+    query = """SELECT ?s ?name ?tag WHERE {
+        ?s <http://ex/anchor> "yes" .
+        ?s <http://ex/name> ?name .
+        ?s <http://ex/tag> ?tag
+    }"""
+    pushed, rdflib = both_ways(graph, query)
+    assert pushed == rdflib and len(pushed) == 1
+    spy = native_spy(graph)
+    assert run(graph, query) == pushed
+    patterns = _native_patterns(spy)
+    assert len(patterns) >= 3
+    assert all(
+        isinstance(term, int) for pattern in patterns for term in pattern if term is not None
+    )
+
+
+def test_a_query_looks_each_term_up_once(tmp_path):
+    """Patterns that share a term look it up once per query: ``s1`` and
+    ``name`` are in two patterns each."""
+    graph = graph_of(tmp_path)
+    codes = file_codes(graph.store)
+    looked_up = []
+
+    class Recording:
+        def encode(self, spelling):
+            looked_up.append(spelling)
+            return dictionary.encode(spelling)
+
+        def __getattr__(self, name):
+            return getattr(dictionary, name)
+
+    graph.store._union_has_repeats()  # the file's one-time bookkeeping is not a query's cost
+    dictionary, codes.term_dict = codes.term_dict, Recording()
+    register_sparql_pushdown()
+    rows = run(
+        graph,
+        """SELECT ?n ?t ?x WHERE {
+        <http://ex/s1> <http://ex/name> ?n .
+        <http://ex/s1> <http://ex/tag> ?t .
+        ?x <http://ex/name> ?n
+    }""",
+    )
+    assert rows == [(Literal("name-1", lang="en"), URIRef("http://ex/t1"), URIRef("http://ex/s1"))]
+    assert {"<http://ex/s1>", "<http://ex/name>", "<http://ex/tag>"} <= set(looked_up)
+    assert len(looked_up) == len(set(looked_up))
+
+
+def test_a_constant_the_dictionary_lacks_is_never_counted(tmp_path):
+    """A pattern naming a term no quad holds selects nothing: its constant's
+    lookup answers that, so the block ends before any count or match."""
+    graph = graph_of(tmp_path)
+    query = """SELECT ?s ?tag WHERE {
+        ?s <http://ex/absent> ?o .
+        ?s <http://ex/tag> ?tag
+    }"""
+    pushed, rdflib = both_ways(graph, query)
+    assert pushed == rdflib == []
+    spy = native_spy(graph)
+    assert run(graph, query) == []
+    assert _native_patterns(spy) == []
+
+
 def test_incremental_probe_preserves_deferred_filter(tmp_path):
     graph = graph_of(tmp_path)
     register_sparql_pushdown()
@@ -194,7 +286,7 @@ def test_pattern_selecting_nothing_ends_the_block_before_any_match(
     rows = list(
         graph.query("""SELECT ?s ?name WHERE {
         ?s <http://ex/name> ?name .
-        ?s <http://ex/anchor> "no"
+        ?s <http://ex/anchor> "name-0"@en
     }""")
     )
     payloads = trace_events(capsys.readouterr().err)
@@ -332,7 +424,7 @@ def test_patterns_next_to_a_small_count_are_not_counted_when_planned(
     rows = list(graph.query(query))
     payloads = trace_events(capsys.readouterr().err)
     assert len(rows) == 1
-    assert [(args[1], limit) for args, limit in counting.count_calls] == [
+    assert [(spelled(graph, args[1]), limit) for args, limit in counting.count_calls] == [
         ("<http://ex/anchor>", None),
         ("<http://ex/name>", 101),
         ("<http://ex/tag>", 101),
@@ -364,7 +456,7 @@ def test_a_decision_count_under_its_cap_matches_and_hash_joins(tmp_path, monkeyp
     )
     payloads = trace_events(capsys.readouterr().err)
     assert len(rows) == 50
-    assert [(args[1], limit) for args, limit in counting.count_calls] == [
+    assert [(spelled(graph, args[1]), limit) for args, limit in counting.count_calls] == [
         ("<http://ex/anchor>", None),
         ("<http://ex/name>", 5001),
     ]
@@ -385,7 +477,10 @@ def test_a_scan_next_to_a_small_point_pattern_is_not_counted_when_planned(tmp_pa
         <http://ex/s5> <http://ex/name> ?n . ?x <http://ex/name> ?n . ?x <http://ex/tag> ?t }"""
     rows = list(graph.query(query))
     assert len(rows) == 1
-    assert [(args[0], args[1], limit) for args, limit in counting.count_calls] == [
+    assert [
+        (spelled(graph, args[0]), spelled(graph, args[1]), limit)
+        for args, limit in counting.count_calls
+    ] == [
         ("<http://ex/s5>", "<http://ex/name>", None),
         (None, "<http://ex/tag>", None),
         (None, "<http://ex/name>", 101),
@@ -401,10 +496,10 @@ def test_a_zero_point_count_still_ends_the_block_first(tmp_path):
     register_sparql_pushdown()
     rows = list(
         graph.query("""SELECT ?s ?name WHERE {
-        ?s <http://ex/name> ?name . ?s <http://ex/anchor> "no" }""")
+        ?s <http://ex/name> ?name . ?s <http://ex/anchor> "name-0"@en }""")
     )
     assert rows == []
-    assert [args[1] for args, _ in counting.count_calls] == ["<http://ex/anchor>"]
+    assert [spelled(graph, args[1]) for args, _ in counting.count_calls] == ["<http://ex/anchor>"]
 
 
 def test_the_mid_join_prune_weighs_only_the_patterns_that_have_a_count(tmp_path):

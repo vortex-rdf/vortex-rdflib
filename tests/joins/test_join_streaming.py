@@ -18,7 +18,7 @@ from tests.join_corpus import (
     _streams,
     _traced_both_ways,
 )
-from tests.support import both_ways, native_spy, run, run_ordered, trace_events
+from tests.support import both_ways, native_spy, run, run_ordered, spelled, trace_events
 from vortex_rdf import U64Column
 
 import vortex_rdflib.pushdown as pd
@@ -90,7 +90,7 @@ def test_a_large_unread_pattern_is_fed_in_chunks(graph, monkeypatch, capsys):
     reads = [
         (name, kwargs)
         for (name, kwargs), args in zip(spy.calls, spy.args, strict=True)
-        if name.startswith("match") and args[1] == f"<{EX}q>"
+        if name.startswith("match") and spelled(graph, args[1]) == f"<{EX}q>"
     ]
     assert reads == [("match_code_chunks", {"columns": ["s", "o"], "batch_rows": 8})]
     assert spy.pulls == [3]

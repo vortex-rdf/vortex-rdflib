@@ -6,7 +6,7 @@ import pytest
 from rdflib import Dataset, Graph, Literal, URIRef
 from tests.corpus import FIXTURE_NQ, FIXTURE_NT
 from tests.divergences import spec_corrected
-from tests.support import both_ways, file_codes, run
+from tests.support import both_ways, file_codes, run, spelled
 from vortex_rdf import serialize_rdf
 
 import vortex_rdflib.pushdown as pd
@@ -94,13 +94,14 @@ def test_a_graph_scope_over_named_graphs_only(tmp_path, in_memory):
 
 def test_graph_scope_reaches_the_native_match(dataset, monkeypatch):
     """The graph is the pattern's fourth position, not a filter over the
-    union: an absent graph matches nothing and never materializes a row."""
+    union: an absent graph matches nothing and never materializes a row —
+    its name has no code, so the pattern is unsatisfiable."""
     patterns = []
     original = pd.matching._pattern_terms
 
     def spy(*args, **kwargs):
         pattern = original(*args, **kwargs)
-        patterns.append(pattern.n3[3])
+        patterns.append((spelled(dataset, pattern.n3[3]), pattern.unsatisfiable))
         return pattern
 
     monkeypatch.setattr(pd.matching, "_pattern_terms", spy)
@@ -108,7 +109,11 @@ def test_graph_scope_reaches_the_native_match(dataset, monkeypatch):
     assert run(dataset, "SELECT * WHERE { GRAPH <http://ex.org/g/1> { ?s ?p ?o } }")
     assert run(dataset, "SELECT * WHERE { GRAPH <http://ex.org/absent> { ?s ?p ?o } }") == []
     assert run(dataset, "SELECT * WHERE { ?s ?p ?o }")
-    assert patterns == ["<http://ex.org/g/1>", "<http://ex.org/absent>", None]
+    assert patterns == [
+        ("<http://ex.org/g/1>", False),
+        ("<http://ex.org/absent>", True),
+        (None, False),
+    ]
 
 
 #: Graph names vortex-rdf's parser rejects, each next to a graph the file

@@ -53,7 +53,7 @@ def _substituted_patterns(rows, pat: Pattern, bound) -> list:
     return patterns
 
 
-def _probe_lookahead(store, batch_n3: Sequence[Sequence[str | None]]) -> int | None:
+def _probe_lookahead(store, batch_n3: Sequence[Sequence[int | str | None]]) -> int | None:
     """The ``lookahead`` of one batch call over these probes' quad patterns:
     ``None``, the binding's default, when every probe is a point lookup
     (``OpenFile.point_lookup``), else ``SETTINGS.scan_lookahead``."""

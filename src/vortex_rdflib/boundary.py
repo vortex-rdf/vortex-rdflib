@@ -105,6 +105,12 @@ def codes_of(store, spellings: list[str]) -> list[int | None]:
         return [_code_or_none(dictionary, spelling) for spelling in spellings]
 
 
+def code_of(store, spelling: str) -> int | None:
+    """:func:`codes_of` of one spelling: one ``encode``, which costs less
+    than a batch of one."""
+    return _code_or_none(term_dict(store), spelling)
+
+
 def _code_or_none(dictionary, spelling: str) -> int | None:
     try:
         return none_if_absent(dictionary.encode(spelling))

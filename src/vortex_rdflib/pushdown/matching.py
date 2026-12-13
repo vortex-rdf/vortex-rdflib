@@ -23,8 +23,10 @@ class Pattern:
     (:func:`_pattern_terms`), and what planning and matching learn about it.
 
     Its resolution is fixed when it is made. ``n3`` is the quad pattern the
-    native layer matches: each position's N-Triples spelling, ``None`` where
-    it is open; the fourth is the graph. ``varpos`` maps each variable-like
+    native layer matches: each bound position's dictionary code where the
+    store reads term codes — the form vortex-rdf answers without parsing a
+    term — else its N-Triples spelling, ``None`` where it is open; the
+    fourth is the graph. ``varpos`` maps each variable-like
     term to the position(s) it takes, ``positions`` lists those positions in
     order, and ``repeats`` says some variable takes two (``?x :p ?x``, which
     a match tests row by row, :func:`_materialize`). ``index`` is its place
@@ -32,7 +34,8 @@ class Pattern:
     union over every graph of a store where some triple is in several, so
     its match is made a set of triples (:func:`union.distinct_rows`).
     ``unsatisfiable`` says no quad can match (a literal in subject or
-    predicate position, an IRI the parser rejects, a keep left empty).
+    predicate position, a term the dictionary lacks or the parser rejects, a
+    keep left empty); one found so at resolution keeps ``n3`` spelled.
 
     ``nkeep`` narrows its native match per position (a code range, or an
     ascending code column); ``deferred`` maps variables to the conjuncts
@@ -236,8 +239,9 @@ def _limit_reaches_match(store, pat: Pattern, residual) -> bool:
 
 def _pattern_terms(ctx, store, s, p, o, scope, index: int | None = None) -> Pattern:
     """Resolve one triple pattern against the context, without matching:
-    the :class:`Pattern` of its positions as N-Triples strings (``None``
-    where variable), the position(s) each variable-like term occupies, and
+    the :class:`Pattern` of its positions as dictionary codes (:func:`_coded`;
+    N-Triples strings while the store reads no codes; ``None`` where
+    variable), the position(s) each variable-like term occupies, and
     whether it can match at all.
 
     ``n3`` is a *quad* pattern: its fourth position comes from ``scope`` —
@@ -257,13 +261,19 @@ def _pattern_terms(ctx, store, s, p, o, scope, index: int | None = None) -> Patt
 
     # rdflib joins can propagate a literal into subject or predicate
     # position; that pattern is unsatisfiable, not an error. So is one that
-    # names a term vortex-rdf's parser refuses (the graph's name included),
-    # which is no term of the file.
-    unsatisfiable = (
-        (rs is not None and term_class(rs) not in (URIRef, BNode))
-        or (rp is not None and term_class(rp) is not URIRef)
-        or boundary.any_refused(store, n3)
+    # names a term no quad holds (the graph's name included): one the
+    # dictionary lacks, or vortex-rdf's parser refuses.
+    unsatisfiable = (rs is not None and term_class(rs) not in (URIRef, BNode)) or (
+        rp is not None and term_class(rp) is not URIRef
     )
+    if not unsatisfiable:
+        if store._opened().codes is None:
+            unsatisfiable = boundary.any_refused(store, n3)
+        else:
+            coded = _coded(store, n3)
+            unsatisfiable = coded is None
+            if coded is not None:
+                n3 = coded
 
     varpos: dict = {}
     for idx, (term, value) in enumerate(zip((s, p, o), (rs, rp, ro), strict=True)):
@@ -278,6 +288,27 @@ def _pattern_terms(ctx, store, s, p, o, scope, index: int | None = None) -> Patt
     if scope.var is not None:
         _exclude_default_graph(store, pat)
     return pat
+
+
+def _coded(store, n3: tuple) -> tuple | None:
+    """``n3`` with each bound position's dictionary code in place of its
+    spelling, or ``None`` when one names a term no quad holds: the
+    dictionary lacks it, or vortex-rdf's parser refuses it
+    (:func:`boundary.code_of`). The query looks each spelling up once
+    (``QueryTerms.encode``)."""
+    known = store._terms().encode
+    coded = []
+    for spelling in n3:
+        if spelling is None:
+            coded.append(None)
+            continue
+        if spelling not in known:
+            known[spelling] = boundary.code_of(store, spelling)
+        code = known[spelling]
+        if code is None:
+            return None
+        coded.append(code)
+    return tuple(coded)
 
 
 def resolve(ctx, store, triple, scope, var_preds=None, index: int | None = None) -> Pattern:
