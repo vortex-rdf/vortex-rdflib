@@ -24,10 +24,16 @@
 #    built from it once with the secondary-by-copy index, file-backed and in
 #    memory, in two quartets of opposite order; a cell is flagged only when
 #    both quartets flag it.
+# 4. When $BSBM_BI_DIR names a directory `bench.bsbm.prepare --usecase bi`
+#    wrote, the BSBM BI cell: the stream `python -m bench.bsbm.cell bi-streams`
+#    cuts from its Business Intelligence streams, on a store built from its
+#    dataset (one store per dataset: the BSBM cell's, when they share it), run
+#    and judged as the BSBM cell is. Off unless asked for: it takes about
+#    30 minutes on BSBM 10K.
 #
 # Each run first waits until the 1-minute load average drops under
 # GATE_MAX_LOAD, however long that takes. Exits 1 on a standing regression or
-# page-fault shift, an answer that differs, or a failure. Results and both
+# page-fault shift, an answer that differs, or a failure. Results and the
 # reports land in $GATE_DIR.
 #
 # Env: GATE_DIR (bench/gate/<base>-<head>), GATE_ADAPTERS (the synthetic set's
@@ -35,6 +41,7 @@
 # slugs), CONFIRM_ROUNDS (2; even, 0 skips the confirmation), GATE_MAX_LOAD
 # (1.5), BENCH_HEAVY_ITERS (15), BENCH_HEAVY_BUDGET_S (5), BSBM_DIR
 # (bench/bsbm-data/p10000, which `scripts/refresh.sh --bsbm` prepares),
+# BSBM_BI_DIR (unset: no BI cell),
 # BASE_PATH / HEAD_PATH (PYTHONPATH entries after a side's snapshot,
 # for a side on another vortex-rdf: a directory from
 # `uv pip install --target DIR --no-deps vortex-rdf==VERSION`).
@@ -52,6 +59,7 @@ if [ -n "$HEAD" ]; then head_label=$(git rev-parse --short "$HEAD"); else head_l
 GATE_DIR=${GATE_DIR:-bench/gate/$base_label-$head_label}
 CONFIRM_ROUNDS=${CONFIRM_ROUNDS:-2}
 BSBM_DIR=${BSBM_DIR:-bench/bsbm-data/p10000}
+BSBM_BI_DIR=${BSBM_BI_DIR:-}
 GATE_MAX_LOAD=${GATE_MAX_LOAD:-1.5}
 export BENCH_HEAVY_ITERS=${BENCH_HEAVY_ITERS:-15}
 export BENCH_HEAVY_BUDGET_S=${BENCH_HEAVY_BUDGET_S:-5}
@@ -103,6 +111,9 @@ for side in base head; do
     *) echo "the $side side imports another vortex_rdflib: $found" >&2; exit 2 ;;
   esac
 done
+if [ -n "$BSBM_BI_DIR" ]; then  # cut now, so a directory of other streams fails before any run
+  "${PY[@]}" -m bench.bsbm.cell bi-streams "$BSBM_BI_DIR" "$GATE_DIR/bsbm-bi" > /dev/null
+fi
 
 quartets() {  # quartets ROUNDS OUTER INNER [FIRST]: "side round" lines, OUTER INNER INNER OUTER for every two rounds, numbered from FIRST
   local p r
@@ -151,47 +162,63 @@ if [ -n "$flagged_adapters" ] && [ "$CONFIRM_ROUNDS" -gt 0 ]; then
     "$(rounds confirm head "$CONFIRM_ROUNDS" "$flagged_adapters")")
 fi
 
-bsbm=0
-if [ -f "$BSBM_DIR/meta.json" ]; then
-  bsbm=1
-  store="$GATE_DIR/bsbm/store.vortex"
+bsbm_store() {  # bsbm_store DIR: the by-copy store of DIR's dataset, built once per dataset
+  local sha store
+  sha=$("${PY[@]}" -c 'import json, sys; print(json.load(open(sys.argv[1]))["dataset"]["sha256"][:16])' "$1/meta.json")
+  store="$GATE_DIR/bsbm/store-$sha.vortex"
   if [ ! -f "$store" ]; then
-    log "BSBM cell: building $store from $BSBM_DIR"
-    PYTHONPATH=$(side_path head) "${PY[@]}" -m bench.bsbm.cell prepare "$BSBM_DIR" "$store"
+    log "BSBM: building $store from $1" >&2
+    PYTHONPATH=$(side_path head) "${PY[@]}" -m bench.bsbm.cell prepare "$1" "$store" >&2
   fi
+  echo "$store"
+}
+bsbm_runs() {  # bsbm_runs CELL STORE STREAMS: per residency, two quartets of opposite order
+  local where side r
   for where in file in-memory; do
     while read -r side r; do
       quiet
-      log "BSBM cell, $where: $side, round $r"
-      PYTHONPATH=$(side_path "$side") measure -m bench.bsbm.run_stream "$store" "--$where" \
-        "$BSBM_DIR/warmup.json" "$BSBM_DIR/measured.json" "$RUNS/bsbm-$side-r$r-$where.json" \
-        --query-timeout 30 2> "$RUNS/bsbm-$side-r$r-$where.log"
+      log "$1 cell, $where: $side, round $r"
+      PYTHONPATH=$(side_path "$side") measure -m bench.bsbm.run_stream "$2" "--$where" \
+        "$3/warmup.json" "$3/measured.json" "$RUNS/$1-$side-r$r-$where.json" \
+        --query-timeout 30 2> "$RUNS/$1-$side-r$r-$where.log"
     done < <(quartets 2 base head 1; quartets 2 head base 3)
   done
+}
+
+cells=()  # the BSBM cells that ran
+if [ -f "$BSBM_DIR/meta.json" ]; then
+  store=$(bsbm_store "$BSBM_DIR")
+  bsbm_runs bsbm "$store" "$BSBM_DIR"
+  cells+=(bsbm)
 else
   log "no $BSBM_DIR/meta.json: the BSBM cell is skipped"
+fi
+if [ -n "$BSBM_BI_DIR" ]; then
+  store=$(bsbm_store "$BSBM_BI_DIR")
+  bsbm_runs bsbm-bi "$store" "$GATE_DIR/bsbm-bi"
+  cells+=(bsbm-bi)
 fi
 
 status=0
 echo
 "${PY[@]}" -m bench.compare "${main[@]}" ${confirm[@]+"${confirm[@]}"} --check \
   --json "$GATE_DIR/synthetic.json" | tee "$GATE_DIR/synthetic.txt" || status=1
-if [ "$bsbm" = 1 ]; then
+streams() {  # streams CELL SIDE: the side's runs of the cell, file-backed then in memory, rounds 1 to 4
+  local out="" where r
+  for where in file in-memory; do
+    for r in 1 2 3 4; do out+="${out:+,}$RUNS/$1-$2-r$r-$where.json"; done
+  done
+  echo "$out"
+}
+for cell in ${cells[@]+"${cells[@]}"}; do
   echo
-  streams() {  # streams SIDE: the side's BSBM runs, file-backed then in memory, rounds 1 to 4
-    local out="" where r
-    for where in file in-memory; do
-      for r in 1 2 3 4; do out+="${out:+,}$RUNS/bsbm-$1-r$r-$where.json"; done
-    done
-    echo "$out"
-  }
-  "${PY[@]}" -m bench.bsbm.cell compare "$(streams base)" "$(streams head)" --check \
-    --json "$GATE_DIR/bsbm.json" | tee "$GATE_DIR/bsbm.txt" || status=1
-fi
+  "${PY[@]}" -m bench.bsbm.cell compare "$(streams "$cell" base)" "$(streams "$cell" head)" \
+    --check --json "$GATE_DIR/$cell.json" | tee "$GATE_DIR/$cell.txt" || status=1
+done
 echo
 if [ "$status" = 0 ]; then
   log "gate: nothing flagged (reports in $GATE_DIR)"
 else
-  log "gate: FLAGGED, see $GATE_DIR/synthetic.txt and $GATE_DIR/bsbm.txt"
+  log "gate: FLAGGED, see the reports in $GATE_DIR"
 fi
 exit "$status"

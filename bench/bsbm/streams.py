@@ -17,6 +17,10 @@ from pathlib import Path
 #: it and Q5 runs twice. ``prepare`` reads the file; this copy is for tests.
 EXPLORE_QUERYMIX = "1 2 2 3 2 2 4 2 2 5 7 7 5 7 7 8 9 9 8 9 9 10 10 11 12"
 EXPLORE_MIX: tuple[int, ...] = tuple(int(q) for q in EXPLORE_QUERYMIX.split())
+#: ``queries/bi/querymix.txt``, the Business Intelligence mix, verbatim; its
+#: ``ignoreQueries.txt`` is empty. Also for tests.
+BI_QUERYMIX = "1 3 2 2 4 5 5 6 5 6 6 7 8 7 6"
+BI_MIX: tuple[int, ...] = tuple(int(q) for q in BI_QUERYMIX.split())
 PLACEHOLDER = re.compile(r"%[A-Za-z][A-Za-z0-9_]*%")
 
 

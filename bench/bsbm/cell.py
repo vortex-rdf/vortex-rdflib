@@ -1,19 +1,24 @@
-"""The perf gate's BSBM cell: the official Explore streams on the flagship
-configuration, a Dictionary store with the ``secondary-by-copy`` index.
+"""The perf gate's BSBM cells, on the flagship configuration, a Dictionary
+store with the ``secondary-by-copy`` index: the official Explore streams, and
+a stream cut from the official Business Intelligence ones (:func:`bi_streams`).
 
 usage:
   python -m bench.bsbm.cell prepare <prepared-dir> <store.vortex>
+  python -m bench.bsbm.cell bi-streams <bi-prepared-dir> <out-dir>
   python -m bench.bsbm.cell compare <a.json>[,<a2.json>...] <b.json>[,<b2.json>...]
       [--json OUT] [--check]
 
 ``prepare`` builds the store from the ``dataset.nt`` of a ``bench.bsbm.prepare``
-directory (the dashboard's has 10,000 products, 3,534,773 triples). A run is
-``python -m bench.bsbm.run_stream <store> --file|--in-memory <dir>/warmup.json
-<dir>/measured.json <out.json>``, each in a fresh process.
+directory (the dashboard's has 10,000 products, 3,534,773 triples).
+``bi-streams`` writes the BI cell's ``warmup.json`` and ``measured.json`` into
+``out-dir``, cut from the streams of a ``bench.bsbm.prepare --usecase bi``
+directory. A run is ``python -m bench.bsbm.run_stream <store>
+--file|--in-memory <dir>/warmup.json <dir>/measured.json <out.json>``, each in
+a fresh process.
 
 ``compare`` takes each side's runs in round order, file-backed and in-memory
 runs in any order, and pairs them by residency and round. A cell is a
-residency, an Explore template and a mode (``full``: prepare plus evaluate;
+residency, a template and a mode (``full``: prepare plus evaluate;
 ``exec``: evaluate alone); its figure in a round is the median over the
 template's measured instances. The rounds come in pairs, each pair in the
 reverse order of the one before (``scripts/perf-gate.sh``):
@@ -29,13 +34,24 @@ import argparse
 import json
 import statistics
 import sys
+from collections import Counter
 from pathlib import Path
 
 from ..compare import fmt_ns, judge, judge_faults, pct
-from .streams import dataset_path, read_meta
+from .streams import dataset_path, load_streams, read_meta
 
 MODES = ("full", "exec")
 INDEXES = ["secondary-by-copy"]
+
+#: The BI cell's templates (vortex-rdf/vortex-rdflib#31): the official
+#: Business Intelligence mix without Q6, whose nested average over a four-way
+#: UNION runs past the gate's 30 s query timeout, or Q8, whose ORDER BY key
+#: errs for some rows, as rdflib answers its first sub-select with no rows
+#: (Oxigraph answers some), and rdflib's sort raises on two keys that err.
+BI_TEMPLATES = (1, 2, 3, 4, 5, 7)
+#: The measured instances the BI cell keeps of a template, its first ones: Q2
+#: takes about 10 s an instance on BSBM 10K.
+BI_CAPS = {2: 5}
 
 
 def prepare(prepared: str, store: str) -> None:
@@ -43,6 +59,25 @@ def prepare(prepared: str, store: str) -> None:
 
     nt = dataset_path(prepared, read_meta(prepared))
     serialize_rdf(str(nt), store, format="ntriples", layout="dictionary", indexes=INDEXES)
+
+
+def bi_streams(warmup: list[dict], measured: list[dict]) -> tuple[list[dict], list[dict]]:
+    """The BI cell's warm-up and measured streams, cut from the official ones:
+    the instances of :data:`BI_TEMPLATES`, up to :data:`BI_CAPS` of a template,
+    and as warm-up each template's first instance. Each instance stays as it
+    was, its official ``i`` included."""
+    first: dict[int, dict] = {}
+    for q in warmup:
+        if q["q"] in BI_TEMPLATES:
+            first.setdefault(q["q"], q)
+    kept: list[dict] = []
+    taken: Counter = Counter()
+    for q in measured:
+        template, cap = q["q"], BI_CAPS.get(q["q"])
+        if template in BI_TEMPLATES and (cap is None or taken[template] < cap):
+            taken[template] += 1
+            kept.append(q)
+    return sorted(first.values(), key=lambda q: q["i"]), kept
 
 
 def residency(run: dict) -> str:
@@ -176,6 +211,9 @@ def main(argv: list[str] | None = None) -> int:
     p_prepare = sub.add_parser("prepare", help="build the by-copy store")
     p_prepare.add_argument("prepared", help="a directory bench.bsbm.prepare wrote")
     p_prepare.add_argument("store")
+    p_bi = sub.add_parser("bi-streams", help="write the BI cell's streams")
+    p_bi.add_argument("prepared", help="a directory bench.bsbm.prepare --usecase bi wrote")
+    p_bi.add_argument("out", help="where to write the cell's warmup.json and measured.json")
     p_compare = sub.add_parser("compare", help="pair two sides' stream runs by round")
     p_compare.add_argument("a", help="side a's run_stream files, comma-separated, in round order")
     p_compare.add_argument("b", help="side b's run_stream files, in the same order")
@@ -186,6 +224,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "prepare":
         prepare(args.prepared, args.store)
         print(f"{args.store}: {Path(args.store).stat().st_size / 1e6:,.0f} MB, indexes {INDEXES}")
+        return 0
+    if args.command == "bi-streams":
+        try:
+            usecase = read_meta(args.prepared).get("usecase", "explore")
+        except (OSError, ValueError):
+            parser.error(f"{args.prepared}: no readable meta.json")
+        if usecase != "bi":
+            parser.error(
+                f"{args.prepared} holds {usecase} streams: "
+                "prepare the BI ones with bench.bsbm.prepare --usecase bi"
+            )
+        warmup, measured = bi_streams(*load_streams(args.prepared))
+        out_dir = Path(args.out)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "warmup.json").write_text(json.dumps(warmup), encoding="utf-8")
+        (out_dir / "measured.json").write_text(json.dumps(measured), encoding="utf-8")
+        print(f"{out_dir}: {len(warmup)} warm-up and {len(measured)} measured instances")
         return 0
 
     def runs(arg: str) -> list[dict]:

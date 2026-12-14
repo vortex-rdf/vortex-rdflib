@@ -70,6 +70,13 @@ def file_codes(store) -> Codes:
     return codes
 
 
+def spelled(graph, term):
+    """A native call's pattern term as its N-Triples spelling: a code (the
+    pushdown sends each bound position as one) decoded through the store's
+    dictionary, a spelling or ``None`` as it is."""
+    return file_codes(graph.store).spelling(term) if isinstance(term, int) else term
+
+
 def kind_ranges(store) -> KindRanges:
     """The term kinds' code ranges of the file ``store`` has open."""
     return file_codes(store).kind_ranges

@@ -1,17 +1,21 @@
 """Prepare a BSBM run with the official tools: data, parameter pools, streams.
 
 usage: python -m bench.bsbm.prepare (--products N | --from DIR) --warmup-mixes W
-           --mixes M [--seed 808080] [--only-query Q] --out DIR
+           --mixes M [--seed 808080] [--usecase explore|bi] [--only-query Q] --out DIR
 
 Writes into DIR: ``dataset.nt`` and ``td_data/`` (``./generate -pc N -s nt``, no
 ``-fc``, deterministic per N); ``warmup.json`` and ``measured.json`` (what the
 unmodified test driver sends for W warm-up and M measured mixes with this seed,
 808080 being its own default, captured by ``bench.bsbm.capture``); and
-``meta.json`` (tools commit, products, seed, mixes, mix order, triple count,
-SHA-256, templates), written last so an interrupted run is never a cache hit.
+``meta.json`` (tools commit, products, seed, mixes, use case, mix order,
+triple count, SHA-256, templates), written last so an interrupted run is never
+a cache hit.
 
-``--only-query Q``: a use case of the official template Q alone (e.g. 6, the
-regex query the official mix leaves out). ``--from DIR``: reuse DIR's dataset
+``--usecase bi``: the official Business Intelligence use case (aggregates,
+GROUP BY, ORDER BY over aggregates) in place of Explore, its templates from
+``queries/bi``. ``--only-query Q``: a use case of the official template Q
+alone (e.g. 6, the regex query the official Explore mix leaves out), one of
+the chosen use case's templates. ``--from DIR``: reuse DIR's dataset
 and td_data (no regeneration, no copy: meta.json names them; symlinks where the
 platform allows) and only capture streams; products come from DIR's meta.json.
 The same parameters again are a cache hit; the same dataset with other stream
@@ -36,9 +40,17 @@ SCHEMA = 1
 
 
 def stream_params(
-    products: int, seed: int, warmup_mixes: int, mixes: int, only_query: int | None
+    products: int,
+    seed: int,
+    warmup_mixes: int,
+    mixes: int,
+    only_query: int | None,
+    usecase: str = "explore",
 ) -> dict:
-    return {
+    """What a directory's streams are made of. Explore's name no use case, as
+    they did before there was a choice, so the directories prepared then stay
+    cache hits."""
+    params = {
         "tools": tools.TOOLS_COMMIT,
         "products": products,
         "seed": seed,
@@ -46,6 +58,9 @@ def stream_params(
         "mixes": mixes,
         "only_query": only_query,
     }
+    if usecase != "explore":
+        params["usecase"] = usecase
+    return params
 
 
 def scan(path: Path) -> dict:
@@ -80,6 +95,7 @@ def write_meta(
         "warmup_mixes": params["warmup_mixes"],
         "mixes": params["mixes"],
         "only_query": params["only_query"],
+        "usecase": params.get("usecase", "explore"),
         "mix": mix,
         "dataset": dataset,
         "templates": {str(q): text for q, text in sorted(templates.items())},
@@ -98,15 +114,16 @@ def capture_streams(
     mixes: int,
     seed: int,
     only_query: int | None,
+    usecase: str = "explore",
 ) -> tuple[list[str], list[int], dict[int, str]]:
     """The driver's queries as the capture endpoint received them, the mix they
     follow, and the official templates they fill."""
     with tempfile.TemporaryDirectory(prefix="bsbm-capture-") as tmp:
         work = Path(tmp)
         if only_query is None:
-            usecase, mix_dir = tools.official_usecase(tools_dir)
+            usecase_file, mix_dir = tools.official_usecase(tools_dir, usecase)
         else:
-            usecase, mix_dir = tools.single_query_usecase(tools_dir, only_query, work)
+            usecase_file, mix_dir = tools.single_query_usecase(tools_dir, only_query, work, usecase)
         mix = streams.read_mix(mix_dir)
         with CaptureServer() as server:
             tools.run_testdriver(
@@ -116,15 +133,15 @@ def capture_streams(
                 warmup_mixes=warmup_mixes,
                 mixes=mixes,
                 seed=seed,
-                usecase=usecase,
+                usecase=usecase_file,
                 work_dir=work,
             )
         if server.missing:
             raise ToolsError(f"{server.missing} requests of the test driver carried no query")
         texts = list(server.queries)
-    explore = tools_dir / "queries" / "explore"
+    queries = tools.query_dir(tools_dir, usecase)
     templates = {
-        q: (explore / f"query{q}.txt").read_text(encoding="utf-8") for q in sorted(set(mix))
+        q: (queries / f"query{q}.txt").read_text(encoding="utf-8") for q in sorted(set(mix))
     }
     return texts, mix, templates
 
@@ -178,11 +195,12 @@ def prepare(
     warmup_mixes: int,
     mixes: int,
     only_query: int | None,
+    usecase: str = "explore",
     source: Path | None = None,
     source_meta: dict | None = None,
 ) -> dict:
     out.mkdir(parents=True, exist_ok=True)
-    params = stream_params(products, seed, warmup_mixes, mixes, only_query)
+    params = stream_params(products, seed, warmup_mixes, mixes, only_query, usecase)
     current = _read_meta(out)
     streams_ready = (out / "warmup.json").is_file() and (out / "measured.json").is_file()
     if (
@@ -225,7 +243,7 @@ def prepare(
             **scan(out / "dataset.nt"),
         }
     print(
-        f"capturing {warmup_mixes} warm-up + {mixes} measured mixes, seed {seed} "
+        f"capturing {warmup_mixes} warm-up + {mixes} measured {usecase} mixes, seed {seed} "
         "(official test driver)",
         file=sys.stderr,
     )
@@ -236,6 +254,7 @@ def prepare(
         mixes=mixes,
         seed=seed,
         only_query=only_query,
+        usecase=usecase,
     )
     try:
         warmup, measured = streams.split_streams(texts, mix, warmup_mixes, mixes)
@@ -260,6 +279,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--warmup-mixes", type=int, required=True)
     parser.add_argument("--mixes", type=int, required=True)
     parser.add_argument("--seed", type=int, default=DRIVER_SEED)
+    parser.add_argument(
+        "--usecase",
+        choices=sorted(tools.USECASES),
+        default="explore",
+        help="the official use case: explore (the default), or bi, Business Intelligence",
+    )
     parser.add_argument("--only-query", type=int, help="a mix of this official template alone")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -290,6 +315,7 @@ def main(argv: list[str] | None = None) -> int:
             warmup_mixes=args.warmup_mixes,
             mixes=args.mixes,
             only_query=args.only_query,
+            usecase=args.usecase,
             source=args.source,
             source_meta=source_meta,
         )
@@ -298,7 +324,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     print(
         f"products={meta['products']} triples={meta['dataset']['triples']}; wrote "
-        f"{meta['warmup_mixes']} warm-up and {meta['mixes']} measured mixes "
+        f"{meta['warmup_mixes']} warm-up and {meta['mixes']} measured {meta['usecase']} mixes "
         f"({len(meta['mix'])} queries per mix, seed {meta['seed']}) -> {args.out}",
         file=sys.stderr,
     )

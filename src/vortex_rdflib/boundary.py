@@ -30,7 +30,7 @@ No caller passes ``cancel=`` itself.
 import time
 from typing import Any, Protocol
 
-from vortex_rdf import Cancelled, CancelToken
+from vortex_rdf import Cancelled, CancelToken, VortexRdfStore
 
 from . import counters, query_scope, trace
 from .cancel import CANCEL_TOKEN, CANCELLED, check_cancelled
@@ -100,16 +100,29 @@ def codes_of(store, spellings: list[str]) -> list[int | None]:
     alone."""
     dictionary = term_dict(store)
     try:
-        return dictionary.encode_many(spellings)
+        return [none_if_absent(code) for code in dictionary.encode_many(spellings)]
     except ValueError:
         return [_code_or_none(dictionary, spelling) for spelling in spellings]
 
 
+def code_of(store, spelling: str) -> int | None:
+    """:func:`codes_of` of one spelling: one ``encode``, which costs less
+    than a batch of one."""
+    return _code_or_none(term_dict(store), spelling)
+
+
 def _code_or_none(dictionary, spelling: str) -> int | None:
     try:
-        return dictionary.encode(spelling)
+        return none_if_absent(dictionary.encode(spelling))
     except ValueError:
         return None
+
+
+def none_if_absent(code: int) -> int | None:
+    """``code`` as ``encode`` answers it, or ``None`` when that is
+    ``VortexRdfStore.ABSENT``, vortex-rdf's code for a term the dictionary
+    does not hold."""
+    return None if code == VortexRdfStore.ABSENT else code
 
 
 #: The subject of the call that asks vortex-rdf's own parser whether it takes

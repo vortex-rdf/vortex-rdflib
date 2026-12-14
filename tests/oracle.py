@@ -69,6 +69,9 @@ _IDENTITY = re.compile(r"\b(?:sameTerm|datatype|str)\(")
 #: A comparison: `=`, `!=`, an ordering, IN.
 _COMPARISON = re.compile(r"[=<>]|\bIN\b")
 
+#: NOT IN an empty list.
+_NOT_IN_NOTHING = re.compile(r"\bNOT\s+IN\s*\(\s*\)")
+
 #: The XML Schema types SPARQL 1.1 compares (the rest it leaves open).
 _COMPARED = {
     *_DERIVED,
@@ -118,6 +121,24 @@ def _tag(spelling: str | None) -> str | None:
     return tail[1:].lower() if tail.startswith("@") else None
 
 
+@functools.cache
+def _errs_on_empty_list(spelling: str) -> bool:
+    """Whether Oxigraph makes ``NOT IN ()`` an error over the term ``spelling``,
+    as it does ``IN ()`` over every term it gives no effective boolean value
+    (an IRI, a blank node, a language-tagged or ill-typed literal...). An
+    empty list compares nothing: SPARQL 1.1 makes ``NOT IN ()`` true for every
+    term (§17.4.1.10)."""
+    if spelling.startswith("_:"):
+        bind = f'BIND(BNODE("{spelling[2:]}") AS ?v)'
+    else:
+        bind = f"VALUES ?v {{ {spelling} }}"
+    query = f'SELECT ?r WHERE {{ {bind} BIND(COALESCE(?v NOT IN (), "error") AS ?r) }}'
+    solutions = _STORE.query(query)
+    assert isinstance(solutions, pyoxigraph.QuerySolutions)
+    [solution] = solutions
+    return str(solution["r"]) == '"error"'
+
+
 def departs(sparql_expr: str, *spellings: str | None) -> str | None:
     """Why Oxigraph's answer to ``sparql_expr`` over terms spelled
     ``spellings`` is not SPARQL 1.1's, or ``None`` when it is."""
@@ -141,6 +162,8 @@ def departs(sparql_expr: str, *spellings: str | None) -> str | None:
             return "Oxigraph makes an ordering with NaN an error; XPath makes it false"
         if _tag(spelling) is not None and sparql_expr == "?v":
             return "Oxigraph errs on a language-tagged string's effective boolean value"
+        if _NOT_IN_NOTHING.search(sparql_expr) and _errs_on_empty_list(spelling):
+            return "Oxigraph errs on IN () over a term with no effective boolean value"
     tags = [_tag(spelling) for spelling in spellings]
     if len(tags) > 1 and tags[0] is not None and len(set(tags)) == 1:
         if _ORDERING.search(sparql_expr):

@@ -53,7 +53,7 @@ class Codes:
     def default_graph_code(self) -> int | None:
         """The dictionary code of the default graph's empty name; ``None``
         when the file holds no default-graph rows."""
-        return self.term_dict.encode(DEFAULT_GRAPH)
+        return boundary.none_if_absent(self.term_dict.encode(DEFAULT_GRAPH))
 
     def spelling(self, code: int) -> str:
         """The N-Triples spelling of ``code``; a code the dictionary does

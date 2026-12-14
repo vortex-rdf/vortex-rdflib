@@ -93,16 +93,34 @@ def deadline(seconds: float | None) -> Generator[Deadline]:
 #: literal), so the digest drops that datatype.
 _XSD_STRING = "^^<http://www.w3.org/2001/XMLSchema#string>"
 
+#: The floating-point datatypes. rdflib sums an aggregate in an order that
+#: follows Python's hash seed, so a value of theirs may differ past its
+#: fifteenth digit from one process to the next: the digest reads ten
+#: significant digits, past which two orders round apart about once in 10^5.
+_FLOATS = frozenset(
+    {"http://www.w3.org/2001/XMLSchema#double", "http://www.w3.org/2001/XMLSchema#float"}
+)
+
+
+def _digested(term) -> str:
+    """A term as the digest reads it: N3, an ``xsd:string`` literal as the
+    simple literal, a finite floating-point value to ten significant digits."""
+    if term is None:
+        return "UNDEF"
+    datatype = getattr(term, "datatype", None)
+    if datatype is not None and str(datatype) in _FLOATS:
+        value = term.value
+        if isinstance(value, float) and math.isfinite(value):
+            return f'"{value:.9e}"^^<{datatype}>'
+    return term.n3().removesuffix(_XSD_STRING)
+
 
 def answer_digest(rows: list) -> str:
-    """An answer's identity, row order aside: its terms in N3, ``xsd:string``
-    literals as simple literals, sorted (rdflib terms)."""
+    """An answer's identity, row order aside: its terms as :func:`_digested`
+    reads them, sorted (rdflib terms)."""
     if rows and isinstance(rows[0], bool):
         return hashlib.sha1(repr(rows).encode()).hexdigest()[:16]
-    canon = sorted(
-        tuple("UNDEF" if term is None else term.n3().removesuffix(_XSD_STRING) for term in row)
-        for row in rows
-    )
+    canon = sorted(tuple(_digested(term) for term in row) for row in rows)
     return hashlib.sha1(repr(canon).encode()).hexdigest()[:16]
 
 

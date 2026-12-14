@@ -1,4 +1,4 @@
-"""The vortex-rdf 0.14 API this package relies on, pinned where it relies on
+"""The vortex-rdf 0.16 API this package relies on, pinned where it relies on
 it. A failure here means the installed vortex-rdf differs from that API."""
 
 import ctypes
@@ -42,7 +42,7 @@ def _dictionary(store: VortexRdfStore) -> TermDict:
 
 def _encode(dictionary: TermDict, term: str) -> int:
     code = dictionary.encode(term)
-    assert code is not None
+    assert code != VortexRdfStore.ABSENT
     return code
 
 
@@ -81,14 +81,20 @@ def _address(column: U64Column) -> int:
         ctypes.pythonapi.PyBuffer_Release(ctypes.byref(view))
 
 
-def test_version_is_0_15():
-    assert vortex_rdf.__version__.split(".")[:2] == ["0", "15"]
+def test_version_is_0_16():
+    assert vortex_rdf.__version__.split(".")[:2] == ["0", "16"]
 
 
-#: The 0.15 names, and the members of each that the batch, chunk, cancel,
+#: The 0.16 names, and the members of each that the batch, chunk, cancel,
 #: join and union code of this package calls.
-_SURFACE_0_15 = {
-    "VortexRdfStore": ("match_codes_many", "count_quads_many", "match_code_chunks", "iter_quads"),
+_SURFACE_0_16 = {
+    "VortexRdfStore": (
+        "ABSENT",
+        "match_codes_many",
+        "count_quads_many",
+        "match_code_chunks",
+        "iter_quads",
+    ),
     "QuadIterator": ("__iter__", "__next__"),
     "ProbeAnswers": ("__iter__", "__next__", "__len__"),
     "CodeChunks": ("__iter__", "__next__", "columns", "batch_rows"),
@@ -100,8 +106,8 @@ _SURFACE_0_15 = {
 }
 
 
-def test_surface_is_0_15():
-    for name, members in _SURFACE_0_15.items():
+def test_surface_is_0_16():
+    for name, members in _SURFACE_0_16.items():
         assert hasattr(vortex_rdf, name), name
         for member in members:
             assert hasattr(getattr(vortex_rdf, name), member), f"{name}.{member}"

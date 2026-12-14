@@ -29,7 +29,9 @@ if TYPE_CHECKING:
 class QueryTerms:
     """One query's term state over one store.
 
-    ``decode`` maps codes to the rdflib terms they decode to; ``alias_*`` are
+    ``decode`` maps codes to the rdflib terms they decode to, and ``encode``
+    the spellings of the query's pattern terms to their codes (``None`` for
+    one no quad holds, ``pushdown.matching._coded``); ``alias_*`` are
     the literal codes classified for term aliasing (``pushdown.aliasing._alias_codes``):
     every code looked at, the code representing each typed term built, and
     the codes whose term another code represents; ``foreign`` and
@@ -40,6 +42,7 @@ class QueryTerms:
 
     __slots__ = (
         "decode",
+        "encode",
         "alias_classified",
         "alias_firsts",
         "alias_reps",
@@ -50,6 +53,7 @@ class QueryTerms:
 
     def __init__(self) -> None:
         self.decode: dict[int, Node] = {}
+        self.encode: dict[str, int | None] = {}
         self.alias_classified: set[int] = set()
         self.alias_firsts: dict[Node, int] = {}
         self.alias_reps: dict[int, int] = {}

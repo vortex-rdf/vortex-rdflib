@@ -65,6 +65,34 @@ def test_an_xsd_string_literal_digests_as_the_simple_literal():
     assert execute.answer_digest([(s, Literal("x", lang="en"))]) != simple
 
 
+# rdflib warns as it spells "x"^^xsd:double, an ill-typed number digested on purpose.
+@pytest.mark.filterwarnings("ignore:Serializing weird numerical:UserWarning")
+def test_a_floating_point_answer_digests_to_ten_significant_digits():
+    """An aggregate over doubles sums in an order that follows Python's hash
+    seed, so its value may differ past the fifteenth digit from one process
+    to the next: the digest reads an xsd:double or xsd:float to ten
+    significant digits, where the order no longer shows and another value
+    still does (vortex-rdf/vortex-rdflib#31)."""
+    from rdflib import XSD, Literal, URIRef
+
+    s = URIRef("http://example.org/s")
+
+    def digest(value, datatype) -> str:
+        return execute.answer_digest([(s, Literal(value, datatype=datatype))])
+
+    summed, resummed = 0.1 + 0.2 + 0.3, 0.3 + 0.2 + 0.1
+    assert summed != resummed
+    for datatype in (XSD.double, XSD.float):
+        assert digest(summed, datatype) == digest(resummed, datatype)
+        assert digest(0.6000001, datatype) != digest(resummed, datatype)
+    assert digest(summed, XSD.double) != digest(summed, XSD.float)
+    # Decimals sum exactly and digest as spelled, as does a float that has
+    # no value or no finite one.
+    assert digest("0.6000000000000001", XSD.decimal) != digest("0.6", XSD.decimal)
+    assert digest("x", XSD.double) != digest("y", XSD.double)
+    assert digest(float("inf"), XSD.double) != digest(float("-inf"), XSD.double)
+
+
 def test_rdflib_and_vortex_answers_have_one_digest(tiny_store):
     from rdflib import Graph
 

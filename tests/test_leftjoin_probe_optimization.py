@@ -7,6 +7,7 @@ from tests.support import (
     is_graph_name_check,
     native_spy,
     run,
+    spelled,
     store_file,
     trace_events,
 )
@@ -135,7 +136,7 @@ def test_exists_counts_its_pattern_only_as_far_as_the_probe_decision_needs(tmp_p
     }""")
     )
     assert rows == [(URIRef("http://ex/s0"),)]
-    assert [(args[1], limit) for args, limit in counting.count_calls] == [
+    assert [(spelled(graph, args[1]), limit) for args, limit in counting.count_calls] == [
         ("<http://ex/optional>", 101),
         ("<http://ex/optional>", 1),
     ]

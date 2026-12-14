@@ -95,7 +95,8 @@ def test_ask_over_one_pattern_counts_instead_of_matching(graph):
     register_sparql_pushdown()
     native = counting_native(graph)
     assert run(graph, "ASK { ?s <http://ex.org/knows> ?o }") is True
-    assert run(graph, "ASK { ?s <http://ex.org/nothing> ?o }") is False
+    # A term of the file that is no quad's predicate: counted, to zero.
+    assert run(graph, "ASK { ?s <http://ex.org/alice> ?o }") is False
     assert (native.counts, native.matches) == (2, 0)
 
 
@@ -201,7 +202,8 @@ def test_count_over_one_pattern_counts_instead_of_matching(graph):
     native = counting_native(graph)
     rows = run(graph, "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://ex.org/name> ?o }")
     assert rows == [(Literal(8),)]
-    rows = run(graph, "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://ex.org/nothing> ?o }")
+    # A term of the file that is no quad's predicate: counted, to zero.
+    rows = run(graph, "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://ex.org/alice> ?o }")
     assert rows == [(Literal(0),)]
     assert (native.counts, native.matches) == (2, 0)
 

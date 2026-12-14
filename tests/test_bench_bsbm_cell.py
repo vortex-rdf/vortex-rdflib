@@ -1,15 +1,16 @@
-"""The perf gate's BSBM cell (``bench.bsbm.cell``).
+"""The perf gate's BSBM cells (``bench.bsbm.cell``).
 
-The cell runs the official Explore streams on the flagship configuration, a
-store with the by-copy index. A template is flagged only when every pair of
-rounds flags it the same way, and any answer that differs between runs is a
-mismatch.
+The cells run the official Explore streams, and a reduced Business
+Intelligence stream, on the flagship configuration, a store with the by-copy
+index. A template is flagged only when every pair of rounds flags it the same
+way, and any answer that differs between runs is a mismatch.
 """
 
 import json
+from collections import Counter
 
 import pytest
-from bench.bsbm import cell
+from bench.bsbm import cell, streams
 from bench.bsbm.run_stream import run
 from bench.bsbm.streams import load_streams
 from tests.bsbm_tiny import write_prepared
@@ -40,6 +41,50 @@ def test_runs_over_the_store_compare_cleanly_with_themselves(tmp_path):
         for mode in cell.MODES
     }
     assert out["mismatches"] == [] and not cell.flagged(out)
+
+
+def official_bi(warmup_mixes: int, mixes: int) -> tuple[list[dict], list[dict]]:
+    """Streams of the official Business Intelligence mix, each text its query's number."""
+    mix = list(streams.BI_MIX)
+    texts = [f"query {k}" for k in range(len(mix) * (warmup_mixes + mixes))]
+    return streams.split_streams(texts, mix, warmup_mixes, mixes)
+
+
+def test_the_bi_cell_drops_q6_and_q8_cuts_q2_and_warms_up_once_per_template():
+    """The BI cell's streams are cut from the official ones: no Q6, which runs
+    past the 30 s query timeout, no Q8, whose ORDER BY rdflib cannot evaluate,
+    Q2 (about 10 s an instance) cut to its first five measured instances, and
+    each kept template's first warm-up instance (vortex-rdf/vortex-rdflib#31)."""
+    warmup, measured = official_bi(2, 10)
+    cell_warmup, cell_measured = cell.bi_streams(warmup, measured)
+    assert [(q["i"], q["q"]) for q in cell_warmup] == [
+        (0, 1),
+        (1, 3),
+        (2, 2),
+        (4, 4),
+        (5, 5),
+        (11, 7),
+    ]
+    assert Counter(q["q"] for q in cell_measured) == {1: 10, 2: 5, 3: 10, 4: 10, 5: 30, 7: 20}
+    # The official instances themselves, in their order.
+    kept = {q["i"] for q in cell_measured}
+    assert cell_measured == [q for q in measured if q["i"] in kept]
+    assert [q for q in cell_measured if q["q"] == 2] == [q for q in measured if q["q"] == 2][:5]
+
+
+def test_bi_streams_writes_the_cell_streams_of_a_bi_directory(tmp_path):
+    bi = write_prepared(tmp_path / "bi", warmup_mixes=2, mixes=10, usecase="bi")
+    out = tmp_path / "cell"
+    assert cell.main(["bi-streams", str(bi), str(out)]) == 0
+    assert load_streams(out) == cell.bi_streams(*load_streams(bi))
+
+
+def test_bi_streams_refuses_a_directory_of_another_use_case(tmp_path, capsys):
+    explore = write_prepared(tmp_path / "explore", warmup_mixes=1, mixes=1)
+    with pytest.raises(SystemExit):
+        cell.main(["bi-streams", str(explore), str(tmp_path / "cell")])
+    assert "--usecase bi" in capsys.readouterr().err
+    assert not (tmp_path / "cell").exists()
 
 
 def stream_run(in_memory: bool, ms: float, *, digest: str = "d", faults: int = 1000) -> dict:

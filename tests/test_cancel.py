@@ -17,7 +17,7 @@ from collections.abc import Callable
 import pytest
 from rdflib import Dataset, Graph, URIRef
 from rdflib.graph import DATASET_DEFAULT_GRAPH_ID
-from tests.support import native_spy, run, trace_events
+from tests.support import native_spy, run, spelled, trace_events
 from vortex_rdf import Cancelled, CancelToken, serialize_rdf
 
 import vortex_rdflib.pushdown as pd
@@ -113,8 +113,9 @@ def _store_calls(graph) -> None:
 
 
 def _call(name: str, *terms: str, **keywords) -> Callable[[str, tuple, dict], bool]:
-    """A test of a native call: its name, the first terms of its pattern, and
-    keywords it carries with these values (any value for ``...``)."""
+    """A test of a native call: its name, the first terms of its pattern (as
+    spelled, :func:`_spelled`), and keywords it carries with these values (any
+    value for ``...``)."""
 
     def test(called: str, args: tuple, kwargs: dict) -> bool:
         return (
@@ -138,7 +139,7 @@ def _call(name: str, *terms: str, **keywords) -> Callable[[str, tuple, dict], bo
 #: two batches, a count capped at one row, and a ground triple's count in the
 #: default graph.
 SHAPES = {
-    "probe-join": (PROBED, {}, _call("match_codes", f"<{EX}a0>"), "point"),
+    "probe-join": (PROBED, {}, _call("match_codes", f"<{EX}a0>", f"<{EX}link>"), "point"),
     "keep-scan": (KEEP_SCANNED, {}, _call("match_codes", keep=...), "scan"),
     "stream": (FANNED, {"pair_budget": 0}, _call("match_code_chunks"), "wait"),
     "tier3": (TIERED, {"pair_budget": 0}, _call("match_codes", f"<{EX}s0>", f"<{EX}u>"), "point"),
@@ -192,8 +193,18 @@ def _run_shape(graph, monkeypatch, shape: str) -> list[tuple[str, tuple, dict]]:
     else:
         run(graph, work)
     calls = [(name, args, kwargs) for (name, kwargs), args in zip(spy.calls, spy.args, strict=True)]
-    assert any(own(*call) for call in calls), calls
+    assert any(own(*_spelled(graph, call)) for call in calls), calls
     return calls
+
+
+def _spelled(graph, call: tuple[str, tuple, dict]) -> tuple[str, tuple, dict]:
+    """A one-shot call with the codes of its pattern spelled (the pushdown
+    sends each bound term as its code), for a shape's test to read; a batch
+    call as it is."""
+    name, args, kwargs = call
+    if name in ("count_quads_many", "match_codes_many"):
+        return call
+    return name, tuple(spelled(graph, term) for term in args), kwargs
 
 
 @pytest.mark.parametrize("shape", list(SHAPES))
@@ -214,7 +225,7 @@ def test_a_token_reaches_every_call_it_can_stop(graph, monkeypatch, shape):
     with cancel_scope(token):
         calls = _run_shape(graph, monkeypatch, shape)
     own, kind = SHAPES[shape][2:]
-    raced = {"cancel" in kwargs for name, args, kwargs in calls if own(name, args, kwargs)}
+    raced = {"cancel" in call[2] for call in calls if own(*_spelled(graph, call))}
     store = graph.store
     assert raced == {kind == "wait" or (kind == "scan" and not store.in_memory)}
     expected = [token if _races(store, *call) else None for call in calls]
@@ -468,7 +479,11 @@ def test_probes_stop_on_cancel(mem_graph):
     native = _CancelAfter(
         mem_graph.store._opened().native,
         token,
-        lambda name, args: name == "match_codes" and args[0] is not None and args[1] == f"<{EX}r>",
+        lambda name, args: (
+            name == "match_codes"
+            and args[0] is not None
+            and spelled(mem_graph, args[1]) == f"<{EX}r>"
+        ),
     )
     mem_graph.store._union_has_repeats()  # the file's one-time bookkeeping is not a query's cost
     mem_graph.store._opened().native = native
