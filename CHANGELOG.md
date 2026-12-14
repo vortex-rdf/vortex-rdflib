@@ -5,6 +5,51 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0](https://github.com/vortex-rdf/vortex-rdflib/compare/v0.5.0...v0.6.0) - 2026-12-14
+
+Requires vortex-rdf 0.16 (`vortex-rdf>=0.16.0,<0.17`, up from 0.15), whose
+pattern positions take a dictionary code as well as a term
+(vortex-rdf/vortex-rdf#208). Every count, match and probe the pushdown sends
+now binds its positions by code: a probe join passes its rows' codes as they
+are, where it decoded them to spellings that vortex-rdf then parsed and looked
+up again, and each of a query's constants is looked up once per query. So
+vortex-rdf parses no term per call, and answers a pattern of codes from a
+located run where one serves it. A constant the store's dictionary lacks, or
+one vortex-rdf's parser refuses, leaves its pattern unsatisfiable, so nothing
+is counted or matched for it; a store that reads no codes keeps the spellings.
+A probe join whose pattern has nothing to check per row (no repeated variable,
+keep column or row predicate) extends each probing row by its answer's columns
+whole, with no Python call per returned row (#29). `?v != <iri>`,
+`<iri> != ?v` and `?v NOT IN (<iri>, ...)` are decided by the IRIs' codes, with
+nothing decoded, where every candidate code was decoded and evaluated in
+Python (#30). For the benchmarks, the perf gate takes an opt-in BSBM Business
+Intelligence cell (`BSBM_BI_DIR`), and a floating-point answer is digested to
+ten significant digits, so a sum whose last digits follow Python's hash seed
+digests alike in every run (#31).
+
+### Breaking changes
+
+- vortex-rdf 0.15 is no longer supported: the dependency is
+  `vortex-rdf>=0.16.0,<0.17`. The pushdown passes dictionary codes in pattern
+  positions, which vortex-rdf 0.15 refuses, and reads
+  `VortexRdfStore.ABSENT`, which 0.16 added.
+
+### Added
+
+- A BSBM BI cell in the perf gate, opt-in (bench) ([`bb8cad3`](https://github.com/vortex-rdf/vortex-rdflib/commit/bb8cad3718a136693cdf00a25b8e6d8fd381c7a8) by @claude)
+
+### Changed
+
+- Probe joins pass their rows' codes (pushdown) ([`24d0dba`](https://github.com/vortex-rdf/vortex-rdflib/commit/24d0dbadace2b51bc86cf8d66f5429e52a8695fd) by @claude)
+- Patterns send their constants as codes (pushdown) ([`bc61305`](https://github.com/vortex-rdf/vortex-rdflib/commit/bc613052154aaa402f1bd07b2de87a5df89e09e3) by @claude)
+- Extend a row by a probe's answer whole (pushdown) ([`244e047`](https://github.com/vortex-rdf/vortex-rdflib/commit/244e0476537d4f07cfca0711a5ac4c0ef8569ac3) by @claude)
+- Decide an IRI inequality by its IRIs' codes (filters) ([`3f66fd1`](https://github.com/vortex-rdf/vortex-rdflib/commit/3f66fd1b214393c84f84834c7de17e089f3213a3) by @claude)
+
+### Fixed
+
+- Map vortex-rdf's ABSENT code back to None (boundary) ([`0c8a554`](https://github.com/vortex-rdf/vortex-rdflib/commit/0c8a554cf33888b545cf9aafe1f370042776dade) by @claude)
+- Digest a floating-point answer to ten significant digits (bench) ([`21d0e69`](https://github.com/vortex-rdf/vortex-rdflib/commit/21d0e69b52feae499411921701dda3bbf3c5c0b6) by @claude)
+
 ## [0.5.0](https://github.com/vortex-rdf/vortex-rdflib/compare/v0.4.0...v0.5.0) - 2026-11-08
 
 Requires vortex-rdf 0.15 (`vortex-rdf>=0.15.0,<0.16`, up from 0.13.1), and the
