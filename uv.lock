@@ -250,15 +250,15 @@ wheels = [
 
 [[package]]
 name = "vortex-rdf"
-version = "0.15.0"
+version = "0.16.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/27/bb/2dabe5b6956f9c62f046e187cbd24a47950ec64a91682a8a288f421ddeb3/vortex_rdf-0.15.0.tar.gz", hash = "sha256:cf3116dea805cb6505b8fb88aadb6ce459817d206150e9c78a1769fcd7303fcb", size = 1076763, upload-time = "2026-11-07T20:25:18.049Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f4/5c/707b930242aca6736239d85d198e2c3fc71a8518b4326c183a1a6e9350d8/vortex_rdf-0.16.0.tar.gz", hash = "sha256:ca9e020fe3e245ff1f45e23f963dcc0dd0942b38ce065de44b89ec98e829e1ba", size = 1151367, upload-time = "2026-12-14T13:02:23.141Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5c/85/0b10caed34712b052365c37e1c1a0a47ba3414bf320309a02b75de847452/vortex_rdf-0.15.0-cp311-abi3-macosx_10_12_x86_64.whl", hash = "sha256:bf0cd38c37fc5f2e7d1774915dc97e449e39b138e06e58be1b49474b138a26bd", size = 13645380, upload-time = "2026-11-07T20:25:06.936Z" },
-    { url = "https://files.pythonhosted.org/packages/1f/c2/9434a74b902891ef68d6e1e590d6d13f044ffd45f22ab58caaef94dbb09a/vortex_rdf-0.15.0-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:4776ecb065e47d1d8786f4d78862e7ae3f586aa0b5278bb75c2ee6fb01d639f8", size = 12800062, upload-time = "2026-11-07T20:25:09.351Z" },
-    { url = "https://files.pythonhosted.org/packages/cf/68/1b6dccdb764032976058fc3740f05a004bb1ab0a56e7e39630770bd7d1fe/vortex_rdf-0.15.0-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:80784ab3ed65fe787174f5ef360ce285c20681737bae9f9d1b2b83638b4980ea", size = 13683273, upload-time = "2026-11-07T20:25:11.542Z" },
-    { url = "https://files.pythonhosted.org/packages/b8/8e/f08d278f3b2ef97a1f9916b7c570d562cf23b287dd40a8508f7759728da9/vortex_rdf-0.15.0-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:37dfcf46d613d108720caf62ec8c3e4277a18a4902be52b55d243e90b0d3a6a1", size = 14521948, upload-time = "2026-11-07T20:25:13.669Z" },
-    { url = "https://files.pythonhosted.org/packages/b5/c9/85352cd2513d096e376130be8569610e4e09420c8918627a0207688ce7f3/vortex_rdf-0.15.0-cp311-abi3-win_amd64.whl", hash = "sha256:3ec9d930dc72e050a9aa8ca32048c491f8c2817994217d6d2505c2129e9b9e98", size = 14829198, upload-time = "2026-11-07T20:25:15.953Z" },
+    { url = "https://files.pythonhosted.org/packages/10/63/9b7a0b98976070456b15e6e57a478923b92b2f82012283555810693f0974/vortex_rdf-0.16.0-cp311-abi3-macosx_10_12_x86_64.whl", hash = "sha256:91c0f02f900e52530e44a195055bf742587e7c74f11a63049cd7b838f97c5c2a", size = 15219886, upload-time = "2026-12-14T13:02:11.324Z" },
+    { url = "https://files.pythonhosted.org/packages/7f/b9/fcb38d87784b8bdc235e3487e12b34a750d215ff71db08146a2c9ba3868e/vortex_rdf-0.16.0-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:e9fcf13321a19c3524f41d5934afdeb99f306d671ab5e1f666997fa1ca81d36a", size = 14224870, upload-time = "2026-12-14T13:02:13.895Z" },
+    { url = "https://files.pythonhosted.org/packages/b9/82/9c9a11da28eeef9a82fab3d771b6513c3ad3d53dfac55c0ccf496d4f9795/vortex_rdf-0.16.0-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:0479562ad404543a307da68ef2d137160e54d2dd47059dd5405f31d3d18feb81", size = 15292728, upload-time = "2026-12-14T13:02:15.969Z" },
+    { url = "https://files.pythonhosted.org/packages/2a/4d/11838c10a4055c60a67c6561cba264a59222c9450040da31c9049a10ae5d/vortex_rdf-0.16.0-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:e944d329de97fae83cd54a8c858975126ef60a83f112001852f31dc984a00657", size = 16205678, upload-time = "2026-12-14T13:02:18.381Z" },
+    { url = "https://files.pythonhosted.org/packages/ac/e9/7fb3379ed01b16ec3402a88ec4e5a4895f63957de16053bc15519693eb23/vortex_rdf-0.16.0-cp311-abi3-win_amd64.whl", hash = "sha256:d7236596b4c141633d7ed19374413f6b915d54c213a4bb0607a4cb4e777b46b2", size = 16567941, upload-time = "2026-12-14T13:02:20.848Z" },
 ]
 
 [[package]]
@@ -286,7 +286,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "rdflib", specifier = ">=7.6,<8" },
-    { name = "vortex-rdf", specifier = ">=0.15.0,<0.16" },
+    { name = "vortex-rdf", specifier = ">=0.16.0,<0.17" },
 ]
 
 [package.metadata.requires-dev]
