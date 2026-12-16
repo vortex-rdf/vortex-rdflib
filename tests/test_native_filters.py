@@ -23,6 +23,8 @@ from tests.support import (
     file_codes,
     filter_expr,
     kind_ranges,
+    predicates_one_by_one,
+    predicates_together,
     run,
     typed,
 )
@@ -627,6 +629,118 @@ def test_a_code_that_is_no_term_is_left_undecided_under_every_shape(spelling_sto
     codes = _all_codes(spelling_store)
     passed, undecided = _decide(spelling_store, shape, codes)
     passed_with, undecided_with = _decide(spelling_store, shape, codes | not_terms)
+    assert passed_with == passed
+    assert sorted(undecided_with) == sorted([*undecided, *not_terms])
+
+
+#: Conjunctions of one variable's predicates, with the filter_codes_all calls
+#: (each by its predicates' kinds) and the filter_codes calls that deciding
+#: them together makes: the predicates that read the same codes are one call.
+TOGETHER = [
+    (["?v > 4", "?v < 6"], [["num_gt", "num_lt"]], []),
+    (
+        ["?v >= 0", "?v <= 5.5", "datatype(?v) = xsd:integer"],
+        [["num_ge", "num_le", "datatype"]],
+        [],
+    ),
+    # != passes every IRI and blank node, which are never sent
+    (["?v != 5", "?v != 0"], [["num_ne", "num_ne"]], []),
+    # STR() reads an IRI as its string, and leaves a blank node undecided
+    (['contains(str(?v), "a")', 'strstarts(str(?v), "h")'], [["contains", "str_prefix"]], []),
+    (
+        ['lang(?v) = "en"', 'regex(?v, "^a", "i")', 'strends(?v, "c")'],
+        [["lang", "regex", "strends"]],
+        [],
+    ),
+    # each reads other codes: a call each; a kind test needs none
+    (
+        ["?v < 5", "?v != 3", 'regex(str(?v), "^4")', "isLiteral(?v)"],
+        [],
+        ["num_lt", "num_ne", "regex"],
+    ),
+    (["?v < 5", "?v != 3", "?v > 1", "?v != 4"], [["num_lt", "num_gt"], ["num_ne", "num_ne"]], []),
+]
+
+
+def _conjuncts(conjunction: list[str]) -> list:
+    return [filters._compile_conjunct(filter_expr(e), (V,), {}, CTX) for e in conjunction]
+
+
+@pytest.mark.parametrize(
+    ("conjunction", "batches", "calls"),
+    TOGETHER,
+    ids=[" && ".join(conjunction) for conjunction, _, _ in TOGETHER],
+)
+def test_predicates_decided_together_answer_as_one_by_one(
+    spelling_store, monkeypatch, conjunction, batches, calls
+):
+    """A variable's predicates that read the same codes are one
+    filter_codes_all call (vortex-rdf/vortex-rdflib#32), sent only the codes
+    they read, sorted and unique. The codes pass as they do through one call
+    per predicate: those it leaves undecided go through every predicate's
+    Python routes."""
+    conjuncts = _conjuncts(conjunction)
+    codes = _all_codes(spelling_store)
+    recording = RecordingTermDict(file_codes(spelling_store).term_dict)
+    monkeypatch.setattr(file_codes(spelling_store), "term_dict", recording)
+    predicates_one_by_one(monkeypatch)
+    one_by_one = filters.evaluate_column(spelling_store, conjuncts, set(codes))
+    assert one_by_one and recording.batches == []
+    recording.calls.clear()
+    predicates_together(monkeypatch)
+    assert filters.evaluate_column(spelling_store, conjuncts, set(codes)) == one_by_one
+    assert [[kind for kind, _, _ in batch] for batch, _ in recording.batches] == batches
+    assert [kind for kind, _, _, _ in recording.calls] == calls
+    ranges = kind_ranges(spelling_store)
+    for batch, sent in recording.batches:
+        read = {LITERAL, IRI} if batch[0][2]["as_str"] else {LITERAL}
+        assert sent == sorted(set(sent)) and {ranges.kind_of(code) for code in sent} <= read
+
+
+@pytest.mark.skipif(native.TERM_PREDICATE is None, reason="vortex-rdf 0.17's TermPredicate")
+def test_a_predicate_vortex_rdf_refuses_is_decided_alone(spelling_store, monkeypatch):
+    """TermPredicate refuses what filter_codes refuses: that predicate is its
+    own call, every candidate of which goes to the Python routes, and the
+    others are still one call."""
+    conjuncts = _conjuncts(['?v < "1e400"^^xsd:double', "?v > 4", "?v < 6"])
+    codes = _all_codes(spelling_store)
+    predicates_one_by_one(monkeypatch)
+    one_by_one = filters.evaluate_column(spelling_store, conjuncts, set(codes))
+    recording = RecordingTermDict(file_codes(spelling_store).term_dict)
+    monkeypatch.setattr(file_codes(spelling_store), "term_dict", recording)
+    predicates_together(monkeypatch)
+    assert filters.evaluate_column(spelling_store, conjuncts, set(codes)) == one_by_one
+    assert [[kind for kind, _, _ in batch] for batch, _ in recording.batches] == [
+        ["num_gt", "num_lt"]
+    ]
+    assert [kind for kind, _, _, _ in recording.calls] == ["num_lt"]
+
+
+@pytest.mark.parametrize(
+    "shapes",
+    [
+        (FilterCodes("num_lt", f'"5"^^<{XSD}integer>'), FilterCodes("regex", "a")),
+        (
+            FilterCodes("num_ne", f'"5"^^<{XSD}integer>'),
+            FilterCodes("num_ne", f'"0"^^<{XSD}integer>'),
+        ),
+        (FilterCodes("str_prefix", "a", as_str=True), FilterCodes("contains", '"b"', as_str=True)),
+    ],
+    ids=["literals", "num_ne", "as_str"],
+)
+def test_a_code_that_is_no_term_is_left_undecided_by_predicates_decided_together(
+    spelling_store, monkeypatch, shapes
+):
+    """As under each shape alone: the codes of no term go to the Python
+    routes, and the verdicts on the terms are what they are without them."""
+    dictionary = file_codes(spelling_store).term_dict
+    not_terms = {0, len(dictionary), len(dictionary) + 7, -1}
+    monkeypatch.setattr(file_codes(spelling_store), "term_dict", RecordingTermDict(dictionary))
+    predicates_together(monkeypatch)
+    together = native.AllOf(shapes, tuple(native.term_predicate(shape) for shape in shapes))
+    codes = _all_codes(spelling_store)
+    passed, undecided = _decide(spelling_store, together, codes)
+    passed_with, undecided_with = _decide(spelling_store, together, codes | not_terms)
     assert passed_with == passed
     assert sorted(undecided_with) == sorted([*undecided, *not_terms])
 
