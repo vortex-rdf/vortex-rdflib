@@ -45,7 +45,8 @@ for row in graph.query("""
 ```
 
 SPARQL evaluation is rdflib's engine; the store serves quad patterns from
-the Vortex file. The store is read-only; mutation support is on the roadmap.
+the Vortex file. The store is read-only: to change the data, build the
+`.vortex` file again (below).
 
 A `.vortex` file holds quads, so the store is context-aware. A `Dataset` gives
 the named graphs, and `GRAPH` works in SPARQL:
