@@ -13,6 +13,7 @@ from tests.support import (
     native_spy,
     products_file,
     run,
+    store_file,
 )
 from vortex_rdf import serialize_rdf
 
@@ -44,10 +45,57 @@ def test_limit_stops_a_single_pattern_match(tmp_path, monkeypatch, capsys, in_me
         assert match["returned_rows"] == limit, query
 
 
+def reversed_labels_file(tmp_path, index, n=300) -> str:
+    """`n` subjects, each with a label and one of three types, behind the
+    secondary index ``index``. The labels sort the other way round from
+    their subjects, so the index's order of the label run is the reverse of
+    base order: a window taken in one order answers other rows than one
+    taken in the other."""
+    lines = [
+        f'<http://ex.org/s{i:03d}> <http://ex.org/label> "{n - 1 - i:03d}" .\n' for i in range(n)
+    ]
+    lines += [
+        f"<http://ex.org/s{i:03d}> <http://ex.org/type> <http://ex.org/T{i % 3}> .\n"
+        for i in range(n)
+    ]
+    return store_file(tmp_path, lines, "reversed", [index])
+
+
+@pytest.mark.parametrize("index", ["secondary-by-copy", "secondary-by-reference"])
+@pytest.mark.parametrize("in_memory", [True, False], ids=["mem", "file"])
+def test_limit_stops_a_single_pattern_match_behind_an_index(
+    tmp_path, monkeypatch, capsys, index, in_memory
+):
+    """A secondary index leaves a match's window in the order the whole
+    match comes in, whether the index serves the pattern or not, so a
+    LIMIT over one pattern with no keep stops its match on an indexed store
+    too, and still answers rdflib's rows."""
+    store = VortexRdflibStore(reversed_labels_file(tmp_path, index), in_memory=in_memory)
+    graph = Graph(store=store)
+    register_sparql_pushdown()
+    store._union_has_repeats()  # the file's one-time bookkeeping is not a query's cost
+    monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
+    label, t1 = "<http://ex.org/label>", "<http://ex.org/T1>"
+    for query, limit in [
+        ("SELECT * WHERE { ?s ?p ?o } LIMIT 5", 5),
+        (f"SELECT * WHERE {{ ?s {label} ?o }} LIMIT 5", 5),
+        (f"SELECT * WHERE {{ ?s {label} ?o }} LIMIT 5 OFFSET 101", 106),
+        (f"SELECT ?s WHERE {{ ?s ?p {t1} }} LIMIT 4 OFFSET 3", 7),
+    ]:
+        capsys.readouterr()
+        with_pushdown, without_pushdown = both_ways(graph, query)
+        assert with_pushdown == without_pushdown, query
+        match = native_call_events(captured_trace(capsys), "match_codes")[0]
+        assert match["limit"] == limit, query
+        assert match["returned_rows"] == limit, query
+
+
 def test_limit_is_not_pushed_where_rows_are_dropped_in_python(tmp_path, monkeypatch, capsys):
     """A conjunct the native layer cannot decide, a repeated variable or a
-    secondary index (whose served match orders rows its own way) keep the
-    match whole: the LIMIT applies to the rows as before."""
+    keep on a store with a secondary index keep the match whole: the LIMIT
+    applies to the rows as before. vortex-rdf 0.16 can window a kept match
+    of an indexed store in another order than the whole kept match comes
+    in (a by-copy index, in memory)."""
     register_sparql_pushdown()
     monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
     stores = [
@@ -60,7 +108,7 @@ def test_limit_is_not_pushed_where_rows_are_dropped_in_python(tmp_path, monkeypa
     for graph, query in [
         (plain, 'SELECT ?s WHERE { ?s ?p ?o FILTER(regex(str(?o), "1")) } LIMIT 3'),
         (plain, "SELECT ?s WHERE { ?s ?p ?s } LIMIT 3"),
-        (indexed, "SELECT ?s WHERE { ?s <http://ex.org/label> ?o } LIMIT 3"),
+        (indexed, "SELECT ?s WHERE { ?s <http://ex.org/label> ?o FILTER(isLiteral(?o)) } LIMIT 3"),
     ]:
         capsys.readouterr()
         with_pushdown, without_pushdown = both_ways(graph, query)
