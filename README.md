@@ -45,7 +45,8 @@ for row in graph.query("""
 ```
 
 SPARQL evaluation is rdflib's engine; the store serves quad patterns from
-the Vortex file. The store is read-only; mutation support is on the roadmap.
+the Vortex file. The store is read-only: to change the data, build the
+`.vortex` file again (below).
 
 A `.vortex` file holds quads, so the store is context-aware. A `Dataset` gives
 the named graphs, and `GRAPH` works in SPARQL:
@@ -265,7 +266,7 @@ value it refuses raises `ValueError`, naming the variable.
 | `VORTEX_RDF_DISABLE_PUSHDOWN=1` | Keep rdflib's default evaluator for every operator (see [docs/pushdown.md](docs/pushdown.md)) |
 | `VORTEX_RDF_PUSHDOWN_OPS=<list>` | Only push down the listed algebra nodes (`BGP,Filter,Project,...`; `bgp` = basic graph patterns only) |
 | `VORTEX_RDF_FILTER_FAST=0` | Evaluate every FILTER value through rdflib's expression evaluator (still once per distinct value), with rdflib's semantics |
-| `VORTEX_RDF_NATIVE_FILTERS=0` | Evaluate no FILTER conjunct inside vortex-rdf (no `filter_codes` calls, no kind-test or IRI-equality keeps on the scans): every value goes through the Python routes |
+| `VORTEX_RDF_NATIVE_FILTERS=0` | Evaluate no FILTER conjunct inside vortex-rdf (no `filter_codes` or `filter_codes_all` calls, no kind-test or IRI-equality keeps on the scans): every value goes through the Python routes |
 | `VORTEX_RDF_PAIR_BUDGET=<n>` | The most row pairs one join step of a basic graph pattern builds at once: an integer of at least 0, 16,777,216 by default. A step over it is streamed, reordered around or left to rdflib (see [docs/pushdown.md](docs/pushdown.md#the-pair-budget)) |
 | `VORTEX_RDF_CODE_PREDICATES=0` | Ablation: answer kind tests, IRI equality and IRI inequality through decoded values, not as code ranges and code sets |
 | `VORTEX_RDF_COUNT_ORDER=0` | Ablation: order a pattern's joins by their bound positions, with no native counts, and probe every connected step |

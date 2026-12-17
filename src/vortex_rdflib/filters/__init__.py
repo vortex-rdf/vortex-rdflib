@@ -35,7 +35,9 @@ range into each probe and tests a code set on the rows the probe returns;
 and ``codes``, a predicate vortex-rdf answers over the distinct codes a
 query produced (:func:`.native.evaluate`, called from
 :func:`evaluate_column`), never over the whole dictionary, the codes it
-leaves undecided going down the two routes above.
+leaves undecided going down the two routes above. A variable's predicates
+that read the same codes are one native call where vortex-rdf decides them
+together (:class:`.native.AllOf`).
 
 The modules: :mod:`.exprs` walks expression trees, :mod:`.values` holds
 SPARQL's value semantics over term views, :mod:`.compiler` compiles the fast
@@ -246,24 +248,83 @@ def evaluate_column(store, conjuncts: list, codes) -> set:
     A conjunct's decision splits the codes still in play (term kinds decide
     each code by its kind, none decoded; an IRI equality or inequality, or a
     ``filter_codes`` predicate, is answered by vortex-rdf), only the codes it
-    leaves undecided going on; the others decode the surviving codes once,
-    in one batch, and parse their spellings."""
+    leaves undecided going on to its Python routes (:func:`_python_routes`);
+    the conjuncts without a decision send every code there. ``filter_codes``
+    predicates that vortex-rdf decides together are one step
+    (:func:`_steps`)."""
     remaining = codes if isinstance(codes, set) else set(codes)
     views: dict = {}
+    for members, decision in _steps(store, conjuncts):
+        if not remaining:
+            break
+        passed: set = set()
+        pending = remaining
+        if decision is not None:
+            passed, pending = decision.split(store, remaining)
+        if pending:
+            passed |= _python_routes(store, members, pending, views)
+        remaining = passed
+    return remaining
+
+
+def _steps(store, conjuncts: list) -> list[tuple[list, Any]]:
+    """``conjuncts`` as the steps :func:`evaluate_column` takes, in order:
+    each a list of conjuncts and the decision that splits the codes for all
+    of them. A conjunct is a step with its own decision, but where the
+    dictionary decides predicates together (:func:`.native.decides_together`)
+    the ``filter_codes`` predicates that read the same codes
+    (:attr:`.native.FilterCodes.partition`), two or more, are one step at the
+    first one's place, decided by one ``filter_codes_all`` call
+    (:class:`.native.AllOf`). Moving a predicate up changes which codes it
+    is sent, never which codes pass, as a code must pass every conjunct. A
+    predicate vortex-rdf refuses (:func:`.native.term_predicate`) stays a
+    step of its own."""
+    groups: dict = {}
+    if sum(isinstance(c.decision, FilterCodes) for c in conjuncts) > 1 and (
+        native.decides_together(store)
+    ):
+        for conjunct in conjuncts:
+            if isinstance(conjunct.decision, FilterCodes):
+                predicate = native.term_predicate(conjunct.decision)
+                if predicate is not None:
+                    group = groups.setdefault(conjunct.decision.partition, [])
+                    group.append((conjunct, predicate))
+    first: dict = {}  # a group's first conjunct -> the group's step
+    later: set = set()  # the group's other conjuncts
+    for group in groups.values():
+        if len(group) > 1:
+            members = [conjunct for conjunct, _ in group]
+            decision = native.AllOf(
+                tuple(conjunct.decision for conjunct in members),
+                tuple(predicate for _, predicate in group),
+            )
+            first[id(members[0])] = (members, decision)
+            later.update(id(conjunct) for conjunct in members[1:])
+    return [
+        first.get(id(conjunct), ([conjunct], conjunct.decision))
+        for conjunct in conjuncts
+        if id(conjunct) not in later
+    ]
+
+
+def _python_routes(store, conjuncts: list, codes, views: dict) -> set:
+    """The codes of ``codes`` passing every conjunct of ``conjuncts`` by the
+    Python routes, each conjunct over the codes the one before passed: its
+    fast route over their term views (decoded once, in one batch, and parsed
+    into ``views``), rdflib's evaluator for the codes that route leaves
+    unknown or where there is none."""
+    remaining = codes
     for conjunct in conjuncts:
         if not remaining:
             break
         fast = conjunct.fast
         passed: set = set()
         unknown: list = []
-        pending = remaining
-        if conjunct.decision is not None:
-            passed, pending = conjunct.decision.split(store, remaining)
         if fast is None:
-            unknown = list(pending)
-        elif pending:
-            decode_views(store, pending, views)
-            for code in pending:
+            unknown = list(remaining)
+        else:
+            decode_views(store, remaining, views)
+            for code in remaining:
                 r = fast((views[code],))
                 if r is True:
                     passed.add(code)
@@ -277,7 +338,7 @@ def evaluate_column(store, conjuncts: list, codes) -> set:
                 if conjunct.generic({var: terms[code]}):
                     passed.add(code)
         remaining = passed
-    return remaining
+    return remaining if isinstance(remaining, set) else set(remaining)
 
 
 def _code_views(store, views: dict) -> Callable[[tuple], tuple]:

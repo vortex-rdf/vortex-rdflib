@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 import vortex_rdf
+from tests.support import conjunction
 from vortex_rdf import TermDict, U64Column, VortexRdfStore, serialize_rdf
 
 XSD = "http://www.w3.org/2001/XMLSchema#"
@@ -168,6 +169,65 @@ def test_string_kinds(contract_store, kind, arg, options, text, expected):
     else:
         assert not len(undecided)
         assert (code in set(_codes(passed))) is expected
+
+
+#: vortex-rdf 0.17's filter_codes_all and its TermPredicate
+#: (vortex-rdf/vortex-rdf#227), which vortex-rdflib calls where the binding
+#: has them; this package's 0.16 types know neither.
+_DECIDES_TOGETHER = pytest.mark.skipif(
+    not hasattr(TermDict, "filter_codes_all"), reason="vortex-rdf 0.17's filter_codes_all"
+)
+TermPredicate: Any = getattr(vortex_rdf, "TermPredicate", None)
+
+
+@_DECIDES_TOGETHER
+@pytest.mark.parametrize(
+    "predicates",
+    [
+        [("lang", "en", {}), ("regex", "^a", {"flags": "i"})],
+        [("num_gt", f'"5"^^<{XSD}integer>', {}), ("num_lt", f'"100"^^<{XSD}integer>', {})],
+        [("num_ne", f'"5"^^<{XSD}integer>', {}), ("datatype", XSD + "integer", {})],
+        [("regex", "^ab", {"as_str": True}), ("contains", '"c"', {"as_str": True})],
+        [("strstarts", '"ab"', {"case": "lower"}), ("lang_matches", "EN", {})],
+    ],
+    ids=["lang-regex", "range", "ne-datatype", "as_str", "case-lang_matches"],
+)
+def test_filter_codes_all_answers_as_filter_codes_one_by_one(contract_store, predicates):
+    """What deciding a variable's predicates together relies on
+    (``filters.native.AllOf``): a code passes when every predicate passes it,
+    fails when one fails it, and is undecided otherwise, as the filter_codes
+    calls one by one answer it."""
+    dictionary = _dictionary(VortexRdfStore(contract_store))
+    every = U64Column(list(range(len(dictionary))))
+    built = [TermPredicate(kind, arg, **options) for kind, arg, options in predicates]
+    passed, undecided = dictionary.filter_codes_all(built, every)  # ty: ignore[unresolved-attribute]
+    one_passed, one_undecided = conjunction(dictionary, built, every)
+    assert (_codes(passed), _codes(undecided)) == (_codes(one_passed), _codes(one_undecided))
+
+
+@_DECIDES_TOGETHER
+def test_a_term_predicate_refuses_what_filter_codes_refuses(contract_store):
+    """A predicate is checked when it is built, so a predicate vortex-rdflib
+    cannot build is decided alone (``filters.native.term_predicate``)."""
+    dictionary = _dictionary(VortexRdfStore(contract_store))
+    code = _encode(dictionary, '"abc"')
+    for kind, arg in [("num_lt", f'"1e400"^^<{XSD}double>'), ("contains", '"\ud800"')]:
+        with pytest.raises(ValueError):
+            dictionary.filter_codes(kind, arg, U64Column([code]))
+        with pytest.raises(ValueError):
+            TermPredicate(kind, arg)
+    lang = TermPredicate("lang", "en")
+    assert (lang.kind, lang.arg, lang.flags, lang.case, lang.as_str) == (
+        "lang",
+        "en",
+        "",
+        None,
+        False,
+    )
+    with pytest.raises(ValueError, match="sorted and unique"):
+        dictionary.filter_codes_all([lang], U64Column([code, code - 1]))  # ty: ignore[unresolved-attribute]
+    with pytest.raises(ValueError):
+        dictionary.filter_codes_all([], U64Column([code]))  # ty: ignore[unresolved-attribute]
 
 
 def test_an_empty_keep_matches_nothing(contract_store):

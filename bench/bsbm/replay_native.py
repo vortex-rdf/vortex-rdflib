@@ -1,7 +1,8 @@
 """Replay a recorded native-call trace against the installed vortex-rdf.
 
 usage: python -m bench.bsbm.replay_native <store.vortex> <trace.jsonl>
-           (--file|--in-memory) [--skip filter_codes] [--passes 2] [--json OUT]
+           (--file|--in-memory) [--skip filter_codes,filter_codes_all]
+           [--passes 2] [--json OUT]
 
 Opens the store with ``vortex_rdf.VortexRdfStore`` (no vortex-rdflib) and
 re-issues every call in order, timing each; the first passes warm the page
@@ -10,7 +11,10 @@ iterator (``match_codes_many``, ``match_code_chunks``) is timed to the end of
 its pulls, since its work runs as they are made. A call the installed API
 rejects (a changed signature, an argument out of range, a missing method)
 counts under ``errors`` and is skipped; ``first_error`` keeps the first reason
-per method.
+per method. The FILTER calls (``filter_codes``, ``filter_codes_all``) are
+skipped unless ``--skip`` names others. A recorded ``TermPredicate`` the
+installed vortex-rdf cannot build stays its JSON form, which the call then
+rejects.
 """
 
 import argparse
@@ -40,8 +44,32 @@ def decode_value(value):
             return tuple(decode_value(v) for v in value["tuple"])
         if set(value) == {"codes"}:
             return U64Column(value["codes"])
+        if set(value) == {"predicate"}:
+            return _predicate(value)
         return {_key(k): decode_value(v) for k, v in value.items()}
     return value
+
+
+def _predicate(value: dict):
+    """A recorded ``TermPredicate`` built again, or ``value`` itself where the
+    installed vortex-rdf has no ``TermPredicate`` (before 0.17) or refuses
+    its arguments."""
+    import vortex_rdf
+
+    build = getattr(vortex_rdf, "TermPredicate", None)
+    if build is None:
+        return value
+    fields = value["predicate"]
+    try:
+        return build(
+            fields["kind"],
+            fields["arg"],
+            flags=fields["flags"],
+            case=fields["case"],
+            as_str=fields["as_str"],
+        )
+    except ValueError:
+        return value
 
 
 def _reject(stats: dict, reason: str) -> None:
@@ -119,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("store")
     parser.add_argument("trace")
     add_residency(parser)
-    parser.add_argument("--skip", default="filter_codes")
+    parser.add_argument("--skip", default="filter_codes,filter_codes_all")
     parser.add_argument("--passes", type=int, default=2)
     parser.add_argument("--json", dest="json_out")
     args = parser.parse_args(argv)

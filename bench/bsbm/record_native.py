@@ -21,8 +21,14 @@ import json
 import sys
 import time
 
+import vortex_rdf
+
 from .cli import add_residency, read_streams
 from .execute import run_instance
+
+#: What a ``TermPredicate`` is recorded by: ``filter_codes``' kind, argument
+#: and options, which it keeps readable.
+PREDICATE_FIELDS = ("kind", "arg", "flags", "case", "as_str")
 
 
 def encode_value(value):
@@ -37,6 +43,11 @@ def encode_value(value):
         return [encode_value(v) for v in value]
     if isinstance(value, dict):
         return {k: encode_value(v) for k, v in value.items()}
+    predicate = getattr(vortex_rdf, "TermPredicate", None)
+    if predicate is not None and isinstance(value, predicate):
+        # filter_codes_all's predicates (vortex-rdf 0.17), by the arguments
+        # they keep readable to be built again.
+        return {"predicate": {field: getattr(value, field) for field in PREDICATE_FIELDS}}
     try:
         return {"codes": memoryview(value).cast("Q").tolist()}
     except TypeError:

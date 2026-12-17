@@ -10,8 +10,10 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
+import vortex_rdf
 from bench.bsbm import cli, compare, execute, record_native, replay_native, run_stream, streams
 from tests.bsbm_tiny import tiny_streams, write_tiny_bsbm
 
@@ -641,6 +643,38 @@ def test_the_int_positions_of_a_keep_survive_the_json_trace():
     assert replay_native.decode_value(wire) == call
 
 
+#: vortex-rdf 0.17's TermPredicate (vortex-rdf/vortex-rdf#227), which this
+#: package's 0.16 types do not know.
+TermPredicate: Any = getattr(vortex_rdf, "TermPredicate", None)
+
+
+@pytest.mark.skipif(TermPredicate is None, reason="vortex-rdf 0.17's TermPredicate")
+def test_the_predicates_of_a_filter_codes_all_call_survive_the_json_trace():
+    """filter_codes_all's predicates are recorded by the arguments they keep
+    readable, and built again from them."""
+    predicate = TermPredicate("regex", "^a", flags="i", case="lower", as_str=True)
+    wire = json.loads(json.dumps(record_native.encode_value([(predicate,)])))
+    fields = {"kind": "regex", "arg": "^a", "flags": "i", "case": "lower", "as_str": True}
+    assert wire == [{"tuple": [{"predicate": fields}]}]
+    [(built,)] = replay_native.decode_value(wire)
+    assert isinstance(built, TermPredicate) and repr(built) == repr(predicate)
+
+
+def test_a_predicate_the_installed_api_cannot_build_stays_json(monkeypatch):
+    """A recorded TermPredicate that the installed vortex-rdf lacks, or
+    refuses, is passed on as recorded: the call then fails and is counted."""
+    wire = {"predicate": {"kind": "bogus", "arg": "x", "flags": "", "case": None, "as_str": False}}
+
+    class _Refusing:
+        def __init__(self, *args, **kwargs):
+            raise ValueError("refused")
+
+    monkeypatch.setattr(vortex_rdf, "TermPredicate", _Refusing, raising=False)
+    assert replay_native.decode_value(wire) == wire
+    monkeypatch.delattr(vortex_rdf, "TermPredicate")
+    assert replay_native.decode_value(wire) == wire
+
+
 @pytest.mark.parametrize("in_memory", [False, True])
 def test_a_recorded_stream_replays_without_a_rejected_call(tmp_path, tiny_store, in_memory):
     warmup, measured = tiny_streams(1, 2)
@@ -674,10 +708,10 @@ def test_the_command_lines_record_then_replay(tmp_path, tiny_store, capsys):
     assert f"over {len(measured)} queries (0 raised)" in capsys.readouterr().err
     assert replay_native.main([str(tiny_store), str(trace), "--file", "--json", str(report)]) == 0
     printed = capsys.readouterr().out
-    assert "skipped: filter_codes" in printed and "Q12" in printed
+    assert "skipped: filter_codes, filter_codes_all" in printed and "Q12" in printed
     assert "first:" not in printed  # no method erred
     out = json.loads(report.read_text())
-    assert "filter_codes" not in out["methods"]
+    assert not {"filter_codes", "filter_codes_all"} & set(out["methods"])
     assert set(out["templates"]) == {str(q) for q in streams.EXPLORE_MIX}
     with pytest.raises(SystemExit):  # one residency is required
         replay_native.main([str(tiny_store), str(trace)])

@@ -22,6 +22,8 @@ from tests.support import (
     native_call_events,
     native_spy,
     predicate_calls,
+    predicates_one_by_one,
+    predicates_together,
     products_file,
     run,
     store_file,
@@ -55,6 +57,18 @@ def _price_match(store):
 
 def _under(limit: int) -> int:
     return sum(1 for i in range(200) if (i * 37) % 1000 < limit)
+
+
+@pytest.fixture(params=["one-by-one", "together"])
+def predicates(request, monkeypatch) -> str:
+    """How a variable's ``filter_codes`` predicates are decided: each in a
+    call of its own, or together, in one ``filter_codes_all`` call (on
+    vortex-rdf 0.16, a spy's: ``tests.support.predicates_together``)."""
+    if request.param == "together":
+        predicates_together(monkeypatch)
+    else:
+        predicates_one_by_one(monkeypatch)
+    return request.param
 
 
 @pytest.mark.parametrize("in_memory", [True, False], ids=["mem", "file"])
@@ -110,9 +124,10 @@ def test_a_probe_join_evaluates_only_the_codes_its_probes_reached(tmp_path, monk
     assert rows == with_pushdown == without_pushdown
 
 
-def test_undecided_codes_take_the_python_routes(tmp_path):
+def test_undecided_codes_take_the_python_routes(tmp_path, predicates):
     """Whatever vortex-rdf leaves undecided, the fast route or rdflib answers,
-    so the result stands."""
+    so the result stands — under predicates decided together, every
+    predicate's routes."""
     store = VortexRdflibStore(products_file(tmp_path), in_memory=True)
     graph = Graph(store=store)
     register_sparql_pushdown()
@@ -122,15 +137,21 @@ def test_undecided_codes_take_the_python_routes(tmp_path):
             super().filter_codes(kind, arg, codes, **options)
             return U64Column([]), codes
 
+        def filter_codes_all(self, predicates, codes):
+            super().filter_codes_all(predicates, codes)
+            return U64Column([]), codes
+
     spy = _Undecided(file_codes(store).term_dict)
     file_codes(store).term_dict = spy
     for query in (
         f"SELECT ?s WHERE {{ ?s {PRICE} ?v FILTER(?v < 300) }}",
+        f"SELECT ?s WHERE {{ ?s {PRICE} ?v FILTER(?v < 300 && ?v >= 100) }}",
         'SELECT ?s WHERE { ?s <http://ex.org/label> ?l FILTER(langMatches(lang(?l), "en")) }',
     ):
         with_pushdown, without_pushdown = both_ways(graph, query)
         assert with_pushdown == without_pushdown
     assert spy.calls
+    assert bool(spy.batches) is (predicates == "together")
 
 
 @pytest.mark.parametrize(
@@ -160,7 +181,7 @@ def test_the_native_filters_switch_sends_no_candidates(
     monkeypatch.delenv("VORTEX_RDF_TRACE_QUERY")
     with_pushdown, without_pushdown = both_ways(graph, query)
     assert rows == with_pushdown == without_pushdown
-    assert spy.calls == []
+    assert spy.calls == [] and spy.batches == []
 
 
 def test_a_restricted_match_stays_columnar(tmp_path, monkeypatch):
@@ -179,10 +200,12 @@ def test_a_restricted_match_stays_columnar(tmp_path, monkeypatch):
     assert rel.cols is not None and rel.preds == () and rel.nrows == _under(300)
 
 
-def test_count_over_a_candidate_filter_matches_once(tmp_path):
+def test_count_over_a_candidate_filter_matches_once(tmp_path, predicates):
     """COUNT(*) over a FILTER vortex-rdf decides by candidates: one match of
-    the pattern, each conjunct over the codes still in play — the second over
-    the first one's survivors — and the count of the rows that pass."""
+    the pattern, the conjuncts over the codes still in play — one call each,
+    the second over the first one's survivors, or one call for both where
+    vortex-rdf decides them together — and the count of the rows that
+    pass."""
     graph = Graph(store=VortexRdflibStore(products_file(tmp_path), in_memory=True))
     register_sparql_pushdown()
     native = native_spy(graph)
@@ -192,18 +215,26 @@ def test_count_over_a_candidate_filter_matches_once(tmp_path):
         ?s {PRICE} ?v FILTER(?v < 300 && datatype(?v) = xsd:integer) }}"""
     assert run(graph, count) == [(Literal(_under(300)),)]
     assert native.names().count("match_codes") == 1
+    if predicates == "together":
+        [(calls, codes)] = filtered.batches
+        assert [kind for kind, _, _ in calls] == ["num_lt", "datatype"]
+        assert len(codes) == 200 and filtered.calls == []
+        return
     first, second = predicate_calls(filtered)
     assert (first[0], second[0]) == ("num_lt", "datatype")
     assert len(first[3]) == 200 and len(second[3]) == _under(300)
+    assert filtered.batches == []
 
 
 @pytest.mark.parametrize("in_memory", [True, False], ids=["mem", "file"])
 def test_band_around_an_anchor_is_evaluated_over_the_price_codes(
-    tmp_path, monkeypatch, capsys, in_memory
+    tmp_path, monkeypatch, capsys, in_memory, predicates
 ):
     """BSBM Explore Q5's band: once the anchor binds ?ref, the two-variable
     conjuncts are tests of ?v alone, evaluated by vortex-rdf over the price
-    codes the scan brings — decided there, the FILTER above evaluates nothing."""
+    codes the scan brings — one call per bound, or one call for the band
+    where vortex-rdf decides them together (vortex-rdf/vortex-rdflib#32) —
+    decided there, the FILTER above evaluates nothing."""
     store = VortexRdflibStore(products_file(tmp_path), in_memory=in_memory)
     graph = Graph(store=store)
     built = []
@@ -226,8 +257,18 @@ def test_band_around_an_anchor_is_evaluated_over_the_price_codes(
     assert sorted(rows) == expected
     specialized = [e for e in trace if e["event"] == "bgp_tuple_specialized"]
     assert sorted(e["native_predicate"] for e in specialized) == ["num_gt", "num_lt"]
-    assert sorted(call[0] for call in predicate_calls(spy)) == ["num_gt", "num_lt"]
-    assert all(len(call[3]) <= 200 for call in spy.calls)
+    decided = [e for e in trace if e["event"] == "native_filter_complete"]
+    if predicates == "together":
+        [(calls, codes)] = spy.batches
+        assert [kind for kind, _, _ in calls] == ["num_lt", "num_gt"]
+        assert len(codes) == 200 and spy.calls == []
+        [call] = decided
+        assert (call["kind"], call["kinds"]) == ("all", ["num_lt", "num_gt"])
+        assert (call["candidate_codes"], call["passed_codes"]) == (200, len(expected))
+    else:
+        assert sorted(call[0] for call in predicate_calls(spy)) == ["num_gt", "num_lt"]
+        assert all(len(call[3]) <= 200 for call in spy.calls)
+        assert sorted(e["kind"] for e in decided) == ["num_gt", "num_lt"]
     restriction = next(
         e for e in trace if e["event"] == "bgp_restriction_complete" and e["variable"] == "v"
     )

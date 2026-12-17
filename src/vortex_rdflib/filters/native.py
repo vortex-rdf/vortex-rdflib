@@ -8,6 +8,13 @@ dictionary, and nothing is remembered between calls. vortex-rdf answers each
 code passed, failed or undecided; the undecided ones go on to the Python
 routes (:func:`filters.evaluate_column`).
 
+Where the binding has ``TermDict.filter_codes_all`` (vortex-rdf 0.17), a
+variable's ``filter_codes`` predicates that read the same codes
+(:attr:`FilterCodes.partition`) are decided together, in one call that reads
+each code once (:class:`AllOf`): a code passes when every predicate passes it,
+fails when one fails it, and is otherwise left undecided, for every
+predicate's Python routes. That is what the calls one after another answer.
+
 Three kinds of decision never reach ``filter_codes``: a test of the term's
 kind alone is decided by the kinds it holds for (:class:`Kinds`), each code
 by its kind's range, and an IRI equality (``?v = <iri>``, ``sameTerm``,
@@ -39,6 +46,7 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import ClassVar, NamedTuple
 
+import vortex_rdf
 from rdflib.plugins.sparql.parserutils import CompValue
 from rdflib.term import Literal, URIRef
 from vortex_rdf import U64Column
@@ -58,6 +66,11 @@ from ..terms import (
 from . import values
 from .values import NUMERIC_TYPES, RDF_NIL
 
+#: vortex-rdf's ``TermPredicate`` (0.17, vortex-rdf/vortex-rdf#227), which
+#: ``TermDict.filter_codes_all`` takes; ``None`` on a binding without it, where
+#: each predicate is its own ``filter_codes`` call.
+TERM_PREDICATE = getattr(vortex_rdf, "TermPredicate", None)
+
 
 class FilterCodes(NamedTuple):
     """A FILTER conjunct as a predicate of one variable that vortex-rdf
@@ -74,10 +87,87 @@ class FilterCodes(NamedTuple):
     #: The text is ``STR(?v)`` rather than ``?v`` itself.
     as_str: bool = False
 
+    @property
+    def partition(self) -> tuple[bool, bool]:
+        """Which codes it reads and how it answers the others, as
+        :func:`_partition` takes them: ``(as_str, passes_non_literals)``.
+        Shapes with the same partition can be decided together
+        (:class:`AllOf`)."""
+        return self.as_str, self.kind == "num_ne"
+
     def split(self, store, codes: Collection[int]) -> tuple[set, list]:
         """The codes it passes and the codes it leaves undecided
         (:func:`evaluate`)."""
         return evaluate(store, self, codes)
+
+    def answer(self, dictionary, column) -> tuple:
+        """``filter_codes``' answer over ``column``: the codes passed and the
+        codes left undecided."""
+        return dictionary.filter_codes(
+            self.kind, self.arg, column, flags=self.flags, case=self.case, as_str=self.as_str
+        )
+
+    def trace_fields(self) -> dict:
+        """How its call is named in the query trace."""
+        return {"kind": self.kind}
+
+
+@dataclass(frozen=True, slots=True)
+class AllOf:
+    """``filter_codes`` predicates of one variable that read the same codes
+    (:attr:`FilterCodes.partition`), decided together by one
+    ``TermDict.filter_codes_all`` call: a code passes when every shape passes
+    it, fails when one fails it, and is left undecided otherwise. vortex-rdf
+    reads each code once for all of them, where each ``filter_codes`` call
+    reads its codes again."""
+
+    shapes: tuple[FilterCodes, ...]
+    #: Each shape's ``TermPredicate`` (:func:`term_predicate`), in order.
+    predicates: tuple
+    #: Its name in the query trace.
+    kind: ClassVar[str] = "all"
+
+    @property
+    def partition(self) -> tuple[bool, bool]:
+        """The partition its shapes share."""
+        return self.shapes[0].partition
+
+    def split(self, store, codes: Collection[int]) -> tuple[set, list]:
+        """The codes that pass every shape, and the codes left undecided,
+        none failing it (:func:`evaluate`)."""
+        return evaluate(store, self, codes)
+
+    def answer(self, dictionary, column) -> tuple:
+        """``filter_codes_all``'s answer over ``column``: the codes passed
+        and the codes left undecided."""
+        return dictionary.filter_codes_all(self.predicates, column)
+
+    def trace_fields(self) -> dict:
+        """How its call is named in the query trace: ``all``, and the kinds
+        of its shapes."""
+        return {"kind": self.kind, "kinds": [shape.kind for shape in self.shapes]}
+
+
+def term_predicate(shape: FilterCodes):
+    """``shape`` as vortex-rdf's ``TermPredicate``, or ``None`` where the
+    binding has none or refuses its argument. ``TermPredicate`` raises the
+    ``ValueError`` that ``filter_codes`` would raise, so a shape it refuses
+    is a call of its own, which leaves every candidate to the Python routes
+    (:func:`_filter_codes`)."""
+    if TERM_PREDICATE is None:
+        return None
+    try:
+        return TERM_PREDICATE(
+            shape.kind, shape.arg, flags=shape.flags, case=shape.case, as_str=shape.as_str
+        )
+    except ValueError:
+        return None
+
+
+def decides_together(store) -> bool:
+    """Whether the store's dictionary decides predicates together
+    (``filter_codes_all``, :class:`AllOf`)."""
+    return TERM_PREDICATE is not None and hasattr(boundary.term_dict(store), "filter_codes_all")
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,7 +290,7 @@ def _not_terms(codes: Collection[int], ranges: KindRanges) -> list:
     return [code for code in codes if not low <= code < high]
 
 
-def evaluate(store, shape: FilterCodes, codes: Collection[int]) -> tuple[set, list]:
+def evaluate(store, shape: FilterCodes | AllOf, codes: Collection[int]) -> tuple[set, list]:
     """Of ``codes`` — a collection of distinct codes of one variable, in any
     order — the set that passes ``shape`` and the codes left undecided, for
     the Python routes; every other code fails. A code that is no term's (the
@@ -208,12 +298,13 @@ def evaluate(store, shape: FilterCodes, codes: Collection[int]) -> tuple[set, li
     undecided under every shape.
 
     The codes ``filter_codes`` reads (:func:`_partition`) go to it in one
-    call. A numeric kind is that call alone: vortex-rdf compares numbers as
-    SPARQL 1.1 does and leaves undecided what an engine may decide otherwise
-    (vortex-rdf/vortex-rdf#141)."""
+    call, or, for shapes decided together (:class:`AllOf`), to
+    ``filter_codes_all``. A numeric kind is that call alone: vortex-rdf
+    compares numbers as SPARQL 1.1 does and leaves undecided what an engine
+    may decide otherwise (vortex-rdf/vortex-rdf#141)."""
     if not codes:
         return set(), []
-    passed, undecided, inside = _partition(store, codes, shape.as_str, shape.kind == "num_ne")
+    passed, undecided, inside = _partition(store, codes, *shape.partition)
     if inside:
         passed.update(_filter_codes(store, shape, inside, U64Column(inside), undecided))
     return passed, undecided
@@ -246,16 +337,15 @@ def _partition(store, codes: Collection[int], as_str: bool, passes_non_literals:
     return passed, undecided, inside
 
 
-def _filter_codes(store, shape: FilterCodes, inside: list, column, undecided: list) -> list:
+def _filter_codes(store, shape: FilterCodes | AllOf, inside: list, column, undecided: list) -> list:
     """The codes of ``column`` (``inside``, as a list) the one
-    ``filter_codes`` call passes; the codes it leaves undecided join
-    ``undecided`` — every one, for an argument vortex-rdf refuses (a
-    constant outside its value model)."""
+    ``filter_codes`` call passes (``filter_codes_all`` for shapes decided
+    together); the codes it leaves undecided join ``undecided`` — every one,
+    for an argument vortex-rdf refuses (a constant outside its value
+    model)."""
     elapsed = trace.stopwatch()
     try:
-        yes, maybe = boundary.term_dict(store).filter_codes(
-            shape.kind, shape.arg, column, flags=shape.flags, case=shape.case, as_str=shape.as_str
-        )
+        yes, maybe = shape.answer(boundary.term_dict(store), column)
     except ValueError:
         undecided.extend(inside)
         return []
@@ -263,7 +353,7 @@ def _filter_codes(store, shape: FilterCodes, inside: list, column, undecided: li
     undecided.extend(memoryview(maybe).cast("Q").tolist())
     trace.event(
         "native_filter_complete",
-        kind=shape.kind,
+        **shape.trace_fields(),
         candidate_codes=len(inside),
         passed_codes=len(yes),
         undecided_codes=len(maybe),

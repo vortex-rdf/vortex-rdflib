@@ -5,11 +5,12 @@ small stores, and FILTER expressions as rdflib's parser builds them."""
 import json
 import weakref
 
+import vortex_rdf
 from rdflib import Dataset, Graph, Variable
 from rdflib.plugins.sparql.algebra import translateQuery
 from rdflib.plugins.sparql.parser import parseQuery
 from rdflib.plugins.sparql.sparql import QueryContext
-from vortex_rdf import serialize_rdf
+from vortex_rdf import U64Column, serialize_rdf
 
 from vortex_rdflib import (
     VortexRdflibStore,
@@ -17,6 +18,7 @@ from vortex_rdflib import (
     trace,
     unregister_sparql_pushdown,
 )
+from vortex_rdflib.filters import native
 from vortex_rdflib.open_file import Codes
 from vortex_rdflib.terms import KindRanges
 
@@ -302,19 +304,72 @@ def filter_expr(sparql_expr: str):
 CTX = QueryContext(graph=Graph(), initBindings={})
 
 
+class StandInPredicate:
+    """vortex-rdf's ``TermPredicate`` on a binding without one (0.16): its
+    arguments, readable as the binding's are, for a :class:`RecordingTermDict`
+    to answer ``filter_codes_all`` with (:func:`conjunction`). It checks
+    nothing: a predicate vortex-rdf refuses fails the call, not its
+    construction, and the whole call is then left to the Python routes."""
+
+    __slots__ = ("arg", "as_str", "case", "flags", "kind")
+
+    def __init__(self, kind, arg, *, flags="", case=None, as_str=False):
+        self.kind, self.arg, self.flags, self.case, self.as_str = kind, arg, flags, case, as_str
+
+
+def predicates_together(monkeypatch) -> None:
+    """Decide a variable's ``filter_codes`` predicates together
+    (``filters.native.AllOf``): with vortex-rdf's ``TermPredicate`` where the
+    binding has ``filter_codes_all`` (0.17), else with a
+    :class:`StandInPredicate`, which a :class:`RecordingTermDict` answers
+    (:func:`filter_spy`)."""
+    binding = getattr(vortex_rdf, "TermPredicate", None)
+    monkeypatch.setattr(native, "TERM_PREDICATE", binding or StandInPredicate)
+
+
+def predicates_one_by_one(monkeypatch) -> None:
+    """Decide each ``filter_codes`` predicate in a call of its own, as on a
+    binding without ``filter_codes_all`` (vortex-rdf 0.16)."""
+    monkeypatch.setattr(native, "TERM_PREDICATE", None)
+
+
+def _predicate_call(predicate) -> tuple:
+    """A ``TermPredicate`` as a recorded call: ``(kind, arg, options)``."""
+    options = {"flags": predicate.flags, "case": predicate.case, "as_str": predicate.as_str}
+    return predicate.kind, predicate.arg, options
+
+
+def conjunction(dictionary, predicates, codes) -> tuple:
+    """``filter_codes_all``'s answer from one ``filter_codes`` call per
+    predicate: the codes every predicate passes, and the codes that none
+    fails and one leaves undecided, each a ``U64Column``."""
+    every = set(memoryview(codes).cast("Q").tolist())
+    passed, failed = set(every), set()
+    for kind, arg, options in map(_predicate_call, predicates):
+        yes, maybe = dictionary.filter_codes(kind, arg, codes, **options)
+        yes = set(memoryview(yes).cast("Q").tolist())
+        passed &= yes
+        failed |= every - yes - set(memoryview(maybe).cast("Q").tolist())
+    return U64Column(sorted(passed)), U64Column(sorted(every - passed - failed))
+
+
 class RecordingTermDict:
     """A TermDict that records every filter_codes call as ``(kind, arg,
-    options, candidate codes)`` (or refuses every argument, with
-    ``refuse``)."""
+    options, candidate codes)`` and every filter_codes_all call in
+    ``batches``, as ``(predicates, candidate codes)``, each predicate
+    ``(kind, arg, options)`` (or refuses every argument, with ``refuse``). On
+    a binding without filter_codes_all (vortex-rdf 0.16) it answers one as
+    the calls one by one do (:func:`conjunction`)."""
 
     def __init__(self, inner, refuse: bool = False):
         self._inner = inner
         self.refuse = refuse
         self.calls: list[tuple] = []
+        self.batches: list[tuple] = []
 
     @property
     def sent(self) -> list[list[int]]:
-        """The candidate codes of each call."""
+        """The candidate codes of each filter_codes call."""
         return [codes for _, _, _, codes in self.calls]
 
     def filter_codes(self, kind, arg, codes, **options):
@@ -322,6 +377,17 @@ class RecordingTermDict:
         if self.refuse:
             raise ValueError(f"refused: {kind} {arg}")
         return self._inner.filter_codes(kind, arg, codes, **options)
+
+    def filter_codes_all(self, predicates, codes):
+        predicates = list(predicates)
+        calls = [_predicate_call(predicate) for predicate in predicates]
+        self.batches.append((calls, memoryview(codes).cast("Q").tolist()))
+        if self.refuse:
+            raise ValueError(f"refused: {calls}")
+        answer = getattr(self._inner, "filter_codes_all", None)
+        if answer is None:
+            return conjunction(self._inner, predicates, codes)
+        return answer(predicates, codes)
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -356,7 +422,8 @@ def predicate_calls(spy: RecordingTermDict) -> list[tuple]:
 
 
 def filter_spy(graph) -> RecordingTermDict:
-    """Record every ``filter_codes`` call the store's dictionary receives."""
+    """Record every ``filter_codes`` and ``filter_codes_all`` call the
+    store's dictionary receives."""
     spy = RecordingTermDict(file_codes(graph.store).term_dict)
     file_codes(graph.store).term_dict = spy
     return spy
