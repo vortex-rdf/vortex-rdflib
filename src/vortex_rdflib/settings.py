@@ -221,10 +221,11 @@ class Settings:
     #: pattern that matches more is read through ``match_code_chunks`` in
     #: chunks of at most this many rows, so a scan of a large store holds one
     #: chunk of codes, not its whole match. The match asks for one row more
-    #: than this, and vortex-rdf scans a store held in memory, with no index,
-    #: 1.3 to 2.3 times slower under a limit below the store's row count: a
-    #: smaller size would slow ``triples()`` on such stores of up to 65,536
-    #: rows.
+    #: than this. On a store held in memory with no index, a vortex-rdf match
+    #: runs 1.3 to 2.4 times slower under a limit below the store's row count
+    #: that its matches don't reach (vortex-rdf/vortex-rdf#247). Larger such
+    #: stores pay that already; a smaller size would slow ``triples()`` on
+    #: those of up to 65,536 rows too.
     triples_chunk_rows: int = 65_536
 
 
