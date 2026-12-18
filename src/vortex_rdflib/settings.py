@@ -220,11 +220,12 @@ class Settings:
     #: The most rows ``VortexRdflibStore.triples`` reads as one match: a
     #: pattern that matches more is read through ``match_code_chunks`` in
     #: chunks of at most this many rows, so a scan of a large store holds one
-    #: chunk of codes, not its whole match. The string fallback's
-    #: ``iter_quads`` streams chunks of this size too, and the union's walk
-    #: reads them. Smaller chunks hold fewer terms on the string fallback;
-    #: below this size, a pattern just over a chunk, and the walk, cost more.
-    triples_chunk_rows: int = 16_384
+    #: chunk of codes, not its whole match. The match asks for one row more
+    #: than this, and vortex-rdf scans a store held in memory, with no index,
+    #: 1.3 to 2.3 times slower under a limit below the store's row count: a
+    #: smaller size would slow ``triples()`` on such stores of up to 65,536
+    #: rows.
+    triples_chunk_rows: int = 65_536
 
 
 #: The settings every module reads.
