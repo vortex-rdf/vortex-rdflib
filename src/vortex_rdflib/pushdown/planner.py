@@ -85,7 +85,13 @@ def _count_patterns(store, patterns, counts: dict) -> int:
 
 
 def _join_incremental_bgp(
-    store, patterns, stats: _BgpStats, pushed: Pushed = NOTHING, finishable=False, triples=()
+    store,
+    patterns,
+    stats: _BgpStats,
+    pushed: Pushed = NOTHING,
+    finishable=False,
+    triples=(),
+    counted=None,
 ) -> Relation:
     """Seed with the smallest pattern, then extend one connected pattern at
     a time.
@@ -143,6 +149,11 @@ def _join_incremental_bgp(
     the active graph) and no FILTER conjunct was pushed into the patterns,
     which it would not apply. Otherwise the block goes back to rdflib
     (``NotImplementedError``).
+
+    Under an aggregate that reads only the variables ``counted`` names, a
+    last step that would probe a pattern binding none of them first tries
+    to count its probes instead (:func:`_probe_count_step`): the relation
+    returned then weighs its rows (``Relation.weights``).
     """
     counts: dict[tuple, int] = {}
     memo: dict[tuple, tuple] = {}
@@ -237,7 +248,7 @@ def _join_incremental_bgp(
         specialized = _specialize_tuple_conjuncts(store, work, rel, tuples) if tuples else ()
         step = _JoinStep(execution_index, work, running, pat.estimate, count_limit, len(shared))
         joined = None
-        for tier in _tiers(store, rel, work, shared, last=len(remaining) == 1):
+        for tier in _tiers(store, rel, work, shared, len(remaining) == 1, counted):
             joined = tier(store, rel, work, memo, step, stats)
             if joined is not None:
                 break
@@ -482,10 +493,15 @@ def probe_budget() -> int:
     return SETTINGS.pair_budget // 4
 
 
-def _tiers(store, rel: Relation, work: Pattern, shared: list, last: bool) -> tuple[Callable, ...]:
+def _tiers(
+    store, rel: Relation, work: Pattern, shared: list, last: bool, counted=None
+) -> tuple[Callable, ...]:
     """The strategies a join step tries, in order, until one joins within
     the budget: the step rule's (:func:`step_rule`), a probe step's
-    followed by a keep-scan. The last step sharing one variable streams
+    followed by a keep-scan, and led, in the last step of a BGP whose rows
+    are only counted (``counted``) where the pattern binds none of the
+    variables read, by its probes counted (:func:`_probe_count_step`). The
+    last step sharing one variable streams
     (tier 1, :func:`_stream_step`): from the start when its pattern is too
     large to read whole (:func:`streaming._read_in_chunks`), else once the
     others are over the budget."""
@@ -493,6 +509,9 @@ def _tiers(store, rel: Relation, work: Pattern, shared: list, last: bool) -> tup
     rule = step_rule(store, rel.nrows, work, shared)
     if rule == "probe":
         tiers: tuple[Callable, ...] = (_probe_step, _keep_scan_step)
+        if last and counted is not None:
+            if not any(v in counted for v in work.varpos if v not in rel.schema):
+                tiers = (_probe_count_step, *tiers)
     elif rule == "keep_scan":
         tiers = (_keep_scan_step,)
     elif streams and streaming._read_in_chunks(work, rel.nrows):
@@ -523,6 +542,32 @@ def _probe_step(store, rel: Relation, work: Pattern, memo, step, stats) -> Relat
         return None
     joined = Relation.from_rows(schema, rows)
     step.match_rows, step.restricted_rows = step.estimate, joined.nrows
+    return joined
+
+
+def _probe_count_step(store, rel: Relation, work: Pattern, memo, step, stats) -> Relation | None:
+    """Weigh each row of the relation by the rows its probe would make
+    (:func:`probes._probe_counts`), the rows that make none dropped: the
+    relation's own rows, weighted (``Relation.weights``). ``None`` where
+    only the rows tell, and the probe step follows."""
+    clock = trace.stopwatch()
+    rows = rel.row_list()
+    weights = probes._probe_counts(store, rel.schema, rows, work)
+    if weights is None:
+        return None
+    step.strategy, step.probe_calls = "probe_count", step.running
+    step.probe_ns = clock()
+    stats.probe_calls += step.probe_calls
+    stats.native_ns += step.probe_ns
+    kept = [i for i, weight in enumerate(weights) if weight]
+    joined = Relation(
+        rel.schema,
+        None,
+        [rows[i] for i in kept],
+        len(kept),
+        weights=[weights[i] for i in kept],
+    )
+    step.match_rows, step.restricted_rows = step.estimate, sum(weights)
     return joined
 
 

@@ -70,10 +70,16 @@ def test_a_checked_batch_answers_each_probe_once():
     assert stopped.closed
 
 
-#: A probe binding its object, and one binding its subject: the quad
-#: patterns ``_batches`` is given, each row's code in place.
+#: A probe binding its predicate and object, one binding its object alone,
+#: and one binding its subject: the quad patterns ``_batches`` is given,
+#: each row's code in place.
 _BY_OBJECT = [None, "<http://ex.org/p>", 7, None]
+_OBJECT_ALONE = [None, None, 7, None]
 _BY_SUBJECT = [7, "<http://ex.org/p>", None, None]
+
+#: The narrowing of a match or an uncapped count, and of a capped count.
+_UNCAPPED: dict = {}
+_CAPPED = {"limit": 1}
 
 #: Whether 1, 2, 3, 255 and 256 probes batch, file-backed and in memory:
 #: probes that scan, and lookups that read their rows by reference, from two
@@ -82,16 +88,19 @@ _BY_SUBJECT = [7, "<http://ex.org/p>", None, None]
 _LIKE_SCANS = {False: [False, True, True, True, True], True: [False, False, True, True, True]}
 _CHEAP = {False: [False, False, False, False, True], True: [False] * 5}
 
-#: Each kind of probe, by its store's indexes, its quad pattern and whether
-#: it counts (capped at one row) or reads its rows, and how it batches.
+#: Each kind of probe, by its store's indexes, its quad pattern, whether it
+#: counts or reads its rows, its narrowing, and how it batches.
 _PROBE_KINDS = [
-    ((), _BY_OBJECT, False, _LIKE_SCANS),  # a scan
-    ((), _BY_SUBJECT, False, _CHEAP),  # a bound subject
-    (("secondary-by-copy",), _BY_OBJECT, False, _CHEAP),  # a copy's run
-    (("secondary-by-reference",), _BY_OBJECT, False, _LIKE_SCANS),  # rows read by id
-    (("secondary-by-reference",), _BY_OBJECT, True, _CHEAP),  # a count stops at one row
-    (("secondary-by-reference",), _BY_SUBJECT, False, _CHEAP),  # the base's own order
-    (("secondary-by-copy", "secondary-by-reference"), _BY_OBJECT, False, _CHEAP),  # the copy
+    ((), _BY_OBJECT, False, _UNCAPPED, _LIKE_SCANS),  # a scan
+    ((), _BY_SUBJECT, False, _UNCAPPED, _CHEAP),  # a bound subject
+    (("secondary-by-copy",), _BY_OBJECT, False, _UNCAPPED, _CHEAP),  # a copy's run
+    (("secondary-by-reference",), _BY_OBJECT, False, _UNCAPPED, _LIKE_SCANS),  # rows read by id
+    (("secondary-by-reference",), _OBJECT_ALONE, False, _UNCAPPED, _LIKE_SCANS),  # rows read by id
+    (("secondary-by-reference",), _BY_OBJECT, True, _CAPPED, _CHEAP),  # stops at its first rows
+    (("secondary-by-reference",), _BY_OBJECT, True, _UNCAPPED, _LIKE_SCANS),  # checks every row
+    (("secondary-by-reference",), _OBJECT_ALONE, True, _UNCAPPED, _CHEAP),  # its run's length
+    (("secondary-by-reference",), _BY_SUBJECT, False, _UNCAPPED, _CHEAP),  # the base's own order
+    (("secondary-by-copy", "secondary-by-reference"), _BY_OBJECT, False, _UNCAPPED, _CHEAP),  # copy
 ]
 
 
@@ -115,17 +124,20 @@ def test_probes_batch_by_their_kind(tmp_path, in_memory):
     plain calls (``_batches``), by their kind. A batch pays a fixed cost
     before its probes run concurrently: probes that scan repay it from two
     on a file and three in memory, and so do lookups through a
-    ``secondary-by-reference`` index, which read each row from the base at
-    its id. A cheap lookup — a bound subject, a run of the
-    ``secondary-by-copy`` index (which serves first when a file holds both),
-    or a count, which stops at its first row — repays it only on a file and
-    from 256 on."""
+    ``secondary-by-reference`` index that read each row from the base at
+    its id — a match, and an uncapped count binding predicate and object,
+    which checks one on every row of the other's run. A cheap lookup — a
+    bound subject, a run of the ``secondary-by-copy`` index (which serves
+    first when a file holds both), a capped count, which stops at its first
+    rows, or an uncapped count of one bound slot, its run's length — repays
+    it only on a file and from 256 on."""
     from vortex_rdflib.pushdown.probes import _batches
 
     stores = _kind_stores(tmp_path, in_memory)
-    for indexes, n3, count, expected in _PROBE_KINDS:
-        batched = [_batches(stores[indexes], [n3] * n, count) for n in (1, 2, 3, 255, 256)]
-        assert batched == expected[in_memory], (indexes, n3, count)
+    for indexes, n3, count, narrowing, expected in _PROBE_KINDS:
+        probes = [(n3, narrowing)]
+        batched = [_batches(stores[indexes], probes * n, count) for n in (1, 2, 3, 255, 256)]
+        assert batched == expected[in_memory], (indexes, n3, count, narrowing)
 
 
 @pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
@@ -142,8 +154,8 @@ def test_the_probe_batch_switch_batches_every_probe(tmp_path, monkeypatch, in_me
     for field in switched.__slots__:
         monkeypatch.setattr(SETTINGS, field, getattr(switched, field))
     stores = _kind_stores(tmp_path, in_memory)
-    for indexes, n3, count, _ in _PROBE_KINDS:
-        assert _batches(stores[indexes], [n3], count), (indexes, n3, count)
+    for indexes, n3, count, narrowing, _ in _PROBE_KINDS:
+        assert _batches(stores[indexes], [(n3, narrowing)], count), (indexes, n3, count)
 
 
 def test_a_left_probe_join_takes_no_deferred_restriction():

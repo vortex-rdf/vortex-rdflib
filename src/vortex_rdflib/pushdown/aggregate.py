@@ -1,6 +1,7 @@
 """``COUNT`` aggregates over a block (:func:`_eval_aggregate`): counted over
 the code columns, a column at a time by the native kernels where the body
-is columnar, with only the group keys decoded.
+is columnar, or over the weights of a body whose last join was counted
+rather than made, with only the group keys decoded.
 """
 
 from dataclasses import dataclass, field
@@ -23,7 +24,10 @@ def _eval_aggregate(ctx, store, part):
     Groups whose decoded keys are equal terms are merged, as rdflib groups by
     decoded term. ``Aggregate_Sample`` of a GROUP BY variable is the key
     itself (that is how rdflib carries the group variable into the row);
-    every other aggregate is rdflib's.
+    every other aggregate is rdflib's. Where no COUNT is DISTINCT, the block
+    is solved knowing that only its group keys and the variables its COUNTs
+    name are read (``_Frame.counted``): a last join that binds none of them
+    may weigh its rows rather than make them.
     """
     group = nodes.field(part, "p")
     if getattr(group, "name", None) != "Group":
@@ -58,7 +62,10 @@ def _eval_aggregate(ctx, store, part):
             n = Literal(matching._exact_count(store, pat))
             return iter([FrozenBindings(ctx, {res: n for res, _, _ in counts})])
 
-    rel = blocks._solve_block(ctx, store, block, blocks._Frame(scope))
+    counted = None
+    if not any(distinct for _, _, distinct in counts):
+        counted = frozenset(group_vars or ()) | {t for _, t, _ in counts if t != "*"}
+    rel = blocks._solve_block(ctx, store, block, blocks._Frame(scope, counted=counted))
     return _aggregate_rows(ctx, store, rel, group_vars or [], counts, samples, keys is None)
 
 
@@ -219,7 +226,9 @@ def _aggregate_rows(ctx, store, rel: Relation, group_vars, counts, samples, impl
         return _Group(rows, [new_tally() for new_tally in new_tallies])
 
     groups: dict[tuple, _Group] = {}
-    if rel.cols is not None and not rel.preds and len(key_cols) <= 1:
+    if rel.weights is not None:
+        groups = _weighted_groups(rel, key_cols, cases, new_group)
+    elif rel.cols is not None and not rel.preds and len(key_cols) <= 1:
         groups = _columnar_groups(rel, key_cols, cases, new_group)
     else:
         row_sets, column_tallies = cases.row_sets, cases.column_tallies
@@ -296,6 +305,29 @@ def _aggregate_rows(ctx, store, rel: Relation, group_vars, counts, samples, impl
             yield FrozenBindings(ctx, row)
 
     return solutions()
+
+
+def _weighted_groups(rel: Relation, key_cols, cases: _Counts, new_group) -> dict:
+    """The groups of a weighted body (``Relation.weights``): each row adds
+    its weight — the rows it stands for — to its group's rows, and to the
+    count of each ``COUNT(?v)`` it binds. Nothing distinct is counted over
+    such a body (``_Frame.counted``)."""
+    assert rel.rows is not None and rel.weights is not None, "a weighted body is rows"
+    assert not cases.row_sets, "COUNT(DISTINCT *) reads the rows"
+    groups: dict = {}
+    column_tallies = cases.column_tallies
+    for row, weight in zip(rel.rows, rel.weights, strict=True):
+        key = tuple(row[i] for i in key_cols)
+        group = groups.get(key)
+        if group is None:
+            group = groups[key] = new_group()
+        group.rows += weight
+        tallies = group.tallies
+        for k, i, distinct in column_tallies:
+            assert not distinct, "COUNT(DISTINCT ?v) reads the rows"
+            if row[i] is not None:
+                tallies[k] += weight
+    return groups
 
 
 def _columnar_groups(rel: Relation, key_cols, cases: _Counts, new_group) -> dict:

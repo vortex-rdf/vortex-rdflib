@@ -59,7 +59,12 @@ class _Frame:
     relation goes straight to :func:`solutions._yield_solutions`: it reaches
     a BGP through FILTER and GRAPH nodes only, where rdflib may finish the
     patterns a join over the pair budget leaves
-    (:func:`planner._join_incremental_bgp`).
+    (:func:`planner._join_incremental_bgp`). ``counted`` says the rows are
+    only counted, by an aggregate that reads no variable but these (its
+    group keys and the variables its COUNTs name): a join whose last
+    pattern binds none of them may weigh each row it joins by the rows it
+    would make (``Relation.weights``). It reaches that join through GRAPH
+    nodes, and FILTER nodes that leave nothing to test on the rows.
     """
 
     scope: algebra._GraphScope
@@ -67,12 +72,13 @@ class _Frame:
     pushed: Pushed = NOTHING
     limit: int | None = None
     stream: bool = False
+    counted: frozenset | None = None
 
     def side(self, **changes) -> "_Frame":
         """The frame of a group join's side, or of an OPTIONAL's or a
         MINUS's left side: this one with ``changes`` (an ``env``, the
-        ``pushed`` conjuncts), every row read."""
-        return replace(self, limit=None, stream=False, **changes)
+        ``pushed`` conjuncts), every row read, and its rows made."""
+        return replace(self, limit=None, stream=False, counted=None, **changes)
 
     def right(self, bound=frozenset()) -> "_Frame":
         """The frame of an OPTIONAL's or a MINUS's right side: nothing
@@ -102,7 +108,14 @@ def _solve_block(ctx, store, node: Block, frame: _Frame) -> Relation:
 def _solve_bgp(ctx, store, node: algebra.Bgp, frame: _Frame) -> Relation:
     """A BGP: :func:`bgp._solve_bgp` under the frame."""
     return bgp._solve_bgp(
-        ctx, store, node.triples, frame.scope, frame.pushed, frame.limit, frame.stream
+        ctx,
+        store,
+        node.triples,
+        frame.scope,
+        frame.pushed,
+        frame.limit,
+        frame.stream,
+        frame.counted,
     )
 
 
@@ -205,7 +218,8 @@ def _solve_filter(ctx, store, node: algebra.Filter, frame: _Frame) -> Relation:
     them, the rest filters the solved rows but those the block reports
     applied (``Relation.applied``). A ``limit`` reaches the block only when
     nothing is left to filter above it, and ``stream`` when the filter holds
-    no EXISTS. Where rdflib still finishes the block's rows
+    no EXISTS, and ``counted`` when nothing is left to test on the rows.
+    Where rdflib still finishes the block's rows
     (``rest``), a conjunct over the variables those rows bind tests them
     before it does; one over a variable only the rest binds cannot, and the
     FILTER goes back to rdflib.
@@ -252,6 +266,7 @@ def _solve_filter(ctx, store, node: algebra.Filter, frame: _Frame) -> Relation:
             pushed=pushed,
             limit=None if residual or plan.exists else frame.limit,
             stream=frame.stream and not plan.exists,
+            counted=None if residual or plan.exists else frame.counted,
         ),
     )
     residual = [conjunct for conjunct in residual if conjunct not in rel.applied]
@@ -405,8 +420,10 @@ def _reject_forgotten_exists(ctx, conjuncts, kept) -> None:
 def _solve_join(ctx, store, node: algebra.Join, frame: _Frame) -> Relation:
     """A group join: both sides solved, then a hash join on the shared
     variables — or, for a lazy join whose right side is one pattern, the
-    join :func:`_plan_side` plans. rdflib deduplicates the right side of a
-    non-lazy join."""
+    join :func:`_plan_side` plans, which under an aggregate that reads none
+    of the pattern's new variables (``frame.counted``) may weigh the left
+    rows rather than extend them (:func:`_join_side`). rdflib deduplicates
+    the right side of a non-lazy join."""
     lazy, scope, p2 = node.lazy, frame.scope, node.right
     left = _solve_block(ctx, store, node.left, frame.side())
     left_rows = relation._rows_of(left)
@@ -418,11 +435,23 @@ def _solve_join(ctx, store, node: algebra.Join, frame: _Frame) -> Relation:
     single = p2.single
     if lazy and single is not None:
         pat, strategy = _plan_side(ctx, store, single, scope, left, left_rows, frame.pushed.per_var)
-        side = _join_side(store, pat, strategy, left, left_rows)
+        counted = frame.counted
+        counts = counted is not None and not any(
+            v in counted for v in pat.varpos if v not in left.schema
+        )
+        side = _join_side(store, pat, strategy, left, left_rows, counts=counts)
         _trace_side_join("join_plan_complete", side, left, left_rows)
         if side.rows is not None:
             rows = side.rows
-            return Relation(side.schema, None, rows, len(rows), left.nullable, applied=left.applied)
+            return Relation(
+                side.schema,
+                None,
+                rows,
+                len(rows),
+                left.nullable,
+                applied=left.applied,
+                weights=side.weights,
+            )
         right = side.right
         assert right is not None, "a side not probed is matched"
     else:
@@ -675,8 +704,9 @@ def _plan_side(
 class _SideJoin:
     """How a one-pattern side joined the left rows (:func:`_join_side`): the
     ``strategy`` that did and the probes sent; a probe join's rows
-    (``schema``, ``rows``), or the side matched, as the relation the caller
-    joins (``right``)."""
+    (``schema``, ``rows``), or the left rows the side weighs and their
+    ``weights``; and the side, where it was matched (``right``): the
+    relation the caller joins, unless the rows were weighed."""
 
     pat: Pattern
     strategy: str
@@ -684,10 +714,11 @@ class _SideJoin:
     schema: tuple = ()
     rows: list | None = None
     right: Relation | None = None
+    weights: list | None = None
 
 
 def _join_side(
-    store, pat: Pattern, strategy: str, left: Relation, left_rows, **options
+    store, pat: Pattern, strategy: str, left: Relation, left_rows, *, counts=False, **options
 ) -> _SideJoin:
     """The planned side (:func:`_plan_side`) joined to the left rows: probed
     per row (:func:`probes._probe_join`, with ``options``) while its rows
@@ -698,8 +729,20 @@ def _join_side(
     matched whole, each with its deferred restrictions applied
     (:func:`matching.restricted`). A block's join has no pair budget: the
     match is whole, where a BGP's keep-scan stops one row past the
-    budget."""
+    budget.
+
+    With ``counts`` nothing reads the variables the side adds, so it may
+    weigh each left row by the rows it would make (:class:`_SideJoin`'s
+    ``weights``), and drop the rows it makes none: by its probes' counts
+    (:func:`probes._probe_counts`), or by the side's rows per code of the
+    one variable it shares (:func:`_key_weights`). Where only the rows tell,
+    they are made."""
     calls = 0
+    if strategy == "probe" and counts:
+        weights = probes._probe_counts(store, left.schema, left_rows, pat)
+        if weights is not None:
+            rows, weights = _weighed(left_rows, weights)
+            return _SideJoin(pat, "probe_count", len(left_rows), left.schema, rows, weights=weights)
     if strategy == "probe":
         try:
             schema, rows = probes._probe_join(
@@ -712,7 +755,42 @@ def _join_side(
     if strategy == "keep_scan":
         matching.narrow_to(pat, Relation.from_rows(left.schema, left_rows))
     matching._match_resolved_pattern(store, pat)
-    return _SideJoin(pat, strategy, calls, right=matching.restricted(store, pat, left.schema))
+    right = matching.restricted(store, pat, left.schema)
+    if counts:
+        weights = _key_weights(right, left.schema, left_rows)
+        if weights is not None:
+            rows, weights = _weighed(left_rows, weights)
+            return _SideJoin(
+                pat, f"{strategy}_count", calls, left.schema, rows, right, weights=weights
+            )
+    return _SideJoin(pat, strategy, calls, right=right)
+
+
+def _key_weights(right: Relation, schema, rows) -> list | None:
+    """Per row, the rows of ``right`` — a matched side — that hold its code
+    of the one variable they share: the side's tally of that column
+    (``value_counts``). ``None`` where it shares several, or its rows were
+    made one by one (a variable at two positions)."""
+    shared = [v for v in right.schema if v in schema]
+    if len(shared) != 1 or right.cols is None or right.preds:
+        return None
+    (var,) = shared
+    values, tallies = right.native_column(right.schema.index(var)).value_counts()
+    weight = dict(
+        zip(
+            memoryview(values).cast("Q").tolist(),
+            memoryview(tallies).cast("Q").tolist(),
+            strict=True,
+        )
+    )
+    index = schema.index(var)
+    return [weight.get(row[index], 0) for row in rows]
+
+
+def _weighed(rows, weights) -> tuple[list, list]:
+    """The rows that make at least one, and their weights."""
+    kept = [i for i, weight in enumerate(weights) if weight]
+    return [rows[i] for i in kept], [weights[i] for i in kept]
 
 
 def _trace_side_join(
@@ -722,7 +800,8 @@ def _trace_side_join(
     ``left_join_plan_complete``): its strategy, its probes, and its output —
     a probe join's rows, and for an OPTIONAL the left rows they matched and
     left unmatched (told apart where a row is padded with the free
-    variables, unbound in an unmatched row); else the side's rows."""
+    variables, unbound in an unmatched row), or the weighed rows' weights;
+    and the side's rows where it was matched."""
     if trace.active() is None:
         return
     left_join = event == "left_join_plan_complete"
@@ -731,7 +810,7 @@ def _trace_side_join(
         "input_rows": len(left_rows),
         "estimated_right_rows": side.pat.estimate,
     }
-    if side.rows is None:
+    if side.right is not None:
         fields["right_rows"] = side.pat.nrows
     if left_join:
         matched = side.rows is None and not side.pat.unsatisfiable
@@ -743,7 +822,7 @@ def _trace_side_join(
             unmatched = sum(row[-1] is None for row in side.rows) if padded else 0
             fields["matched_left_rows"] = len(left_rows) - unmatched
             fields["unmatched_left_rows"] = unmatched
-        fields["output_rows"] = len(side.rows)
+        fields["output_rows"] = len(side.rows) if side.weights is None else sum(side.weights)
     if elapsed_ns is not None:
         fields["elapsed_ns"] = elapsed_ns
     trace.event(event, **fields)

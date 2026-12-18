@@ -1,6 +1,7 @@
 """Probing a pattern per row of a relation: the native calls a probe join
 makes — one at a time, or in concurrent batches when that pays — and the
-join they make (:func:`_probe_join`), and the existence probes of
+join they make (:func:`_probe_join`), the rows it would make, counted
+(:func:`_probe_counts`), and the existence probes of
 ``FILTER (NOT) EXISTS``.
 """
 
@@ -30,6 +31,43 @@ def _probe_exists(store, schema, rows, pat: Pattern) -> list:
         answers = iter(_run_probes(store, probes, count=True))
         out.extend(n3 is not None and next(answers) > 0 for n3 in batch)
     return out
+
+
+def _probe_counts(store, schema, rows, pat: Pattern) -> list | None:
+    """Per row, how many rows :func:`_probe_join` would extend it into,
+    counted natively and none made: each probe an uncapped count
+    (``count_quads``, ``count_quads_many`` in batches) that the pattern's
+    code ranges narrow as they narrow its match, and a probe with no free
+    position counted up to one row, as the join keeps its row once.
+
+    ``None`` where only the rows tell: a free variable at two positions, a
+    keep column on a free position (tested on the rows a probe returns), a
+    deferred restriction of a free variable, and a ``distinct`` pattern,
+    whose count would count a triple once per graph that holds it. A
+    variable the relation binds was restricted where it was bound."""
+    free = {v: pos for v, pos in pat.varpos.items() if v not in schema}
+    if any(len(pos) > 1 for pos in free.values()) or any(v in free for v in pat.deferred):
+        return None
+    if free and pat.distinct:
+        return None
+    needed = {idx for pos in free.values() for idx in pos}
+    keep = {}
+    for position, spec in pat.nkeep.items():
+        if position in needed:
+            if not is_range(spec):
+                return None
+            keep[position] = spec
+    pat.deferred = {}
+    bound = [(schema.index(v), pos) for v, pos in pat.varpos.items() if v in schema]
+    narrowing = matching._narrowing(keep, limit=None if free else 1)
+    patterns = _substituted_patterns(rows, pat, bound)
+    weights = []
+    for start in range(0, len(rows), SETTINGS.probe_batch):
+        batch = patterns[start : start + SETTINGS.probe_batch]
+        probes = [(n3, narrowing) for n3 in batch if n3 is not None]
+        answers = iter(_run_probes(store, probes, count=True))
+        weights.extend(0 if n3 is None else next(answers) for n3 in batch)
+    return weights
 
 
 def _substituted_patterns(rows, pat: Pattern, bound) -> list:
@@ -63,24 +101,41 @@ def _probe_lookahead(store, batch_n3: Sequence[Sequence[int | str | None]]) -> i
     return SETTINGS.scan_lookahead
 
 
-def _batches(store, patterns, count: bool) -> bool:
-    """Whether :func:`_run_probes` sends a join's probes — of one shape
-    (:func:`_probe_shape`), so all or none of them scan — through one batch
-    call, by how many there are. Probes that scan, and point lookups that
-    return the rows they read by reference (``OpenFile.reads_by_reference``),
-    batch from ``SETTINGS.scan_batch_min`` on a file-backed store and from
-    ``SETTINGS.memory_scan_batch_min`` in memory. Other point lookups — a
-    bound subject, a ``secondary-by-copy`` run, a count by reference, which
-    stops at its first row — batch from ``SETTINGS.cheap_batch_min`` on a
-    file-backed store and from ``SETTINGS.memory_cheap_batch_min`` in
-    memory: never, unless it is set."""
+def _batches(store, probes, count: bool) -> bool:
+    """Whether :func:`_run_probes` sends a join's ``(n3, narrowing)``
+    probes — of one shape (:func:`_probe_shape`) and one narrowing, so all
+    or none of them scan — through one batch call, by how many there are.
+    Probes that scan, and point lookups that read their rows by reference
+    (:func:`_reads_by_reference`), batch from ``SETTINGS.scan_batch_min`` on
+    a file-backed store and from ``SETTINGS.memory_scan_batch_min`` in
+    memory. Other point lookups — a bound subject, a ``secondary-by-copy``
+    run, the other counts by reference — batch from
+    ``SETTINGS.cheap_batch_min`` on a file-backed store and from
+    ``SETTINGS.memory_cheap_batch_min`` in memory: never, unless it is set."""
     opened = store._opened()
-    first = patterns[0]
-    if opened.point_lookup(first) and (count or not opened.reads_by_reference(first)):
+    first, narrowing = probes[0]
+    if opened.point_lookup(first) and not _reads_by_reference(opened, first, narrowing, count):
         minimum = SETTINGS.memory_cheap_batch_min if opened.in_memory else SETTINGS.cheap_batch_min
     else:
         minimum = SETTINGS.memory_scan_batch_min if opened.in_memory else SETTINGS.scan_batch_min
-    return minimum is not None and len(patterns) >= minimum
+    return minimum is not None and len(probes) >= minimum
+
+
+def _reads_by_reference(opened, n3, narrowing: dict, count: bool) -> bool:
+    """Whether the point lookup ``n3`` reads its rows from the base at
+    their ids, through a ``secondary-by-reference`` run
+    (``OpenFile.reads_by_reference``). A match does, to return them. So
+    does an uncapped count that binds both predicate and object, as a
+    COUNT's last join sends (:func:`_probe_counts`): it walks the run of
+    one, checking the other on every row. A count capped by a ``limit``
+    (``FILTER EXISTS``) stops once it finds its first rows, and a count
+    binding one of them alone takes its run's length, reading rows only to
+    test a keep."""
+    if not opened.reads_by_reference(n3):
+        return False
+    if not count:
+        return True
+    return "limit" not in narrowing and n3[1] is not None and n3[2] is not None
 
 
 class _Answers:
@@ -125,7 +180,7 @@ def _run_probes(store, probes, count: bool) -> _Answers:
     """
     answers = _Answers()
     native = boundary.native(store)
-    batched = bool(probes) and _batches(store, [n3 for n3, _ in probes], count)
+    batched = bool(probes) and _batches(store, probes, count)
     if count:
         if batched:
             counts = native.count_quads_many(

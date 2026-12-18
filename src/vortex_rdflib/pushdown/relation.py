@@ -16,9 +16,12 @@ from ..settings import SETTINGS
 def _relation_rows(rel: "Relation") -> int | None:
     """The relation's row count where it is known without reading the
     rows: ``None`` for a columnar body still to be filtered, for a streamed
-    one, and for one rdflib still finishes (``rest``)."""
+    one, and for one rdflib still finishes (``rest``). A weighted body
+    counts its weights."""
     if rel.rest:
         return None
+    if rel.weights is not None:
+        return sum(rel.weights)
     if rel.rows is not None:
         return len(rel.rows)
     if rel.cols is not None and not rel.preds:
@@ -53,6 +56,15 @@ class Relation:
     tuple conjuncts a BGP turned into restrictions of its patterns
     (:func:`_specialize_tuple_conjuncts`), reported up through the joins,
     so the FILTER that pushed them evaluates them no more.
+
+    ``weights``, where set, weighs a row body: row ``i`` stands for
+    ``weights[i]`` rows of the block, which bind the schema's variables as
+    it does and others the schema leaves out, since nothing reads them. A
+    join whose last pattern binds only such variables makes one, under an
+    aggregate that only counts its rows (``_Frame.counted``): it counts
+    that pattern per row instead of matching it. Only the aggregate reads
+    it (:func:`aggregate._aggregate_rows`); every other reader of a body
+    refuses it.
     """
 
     schema: tuple
@@ -64,6 +76,7 @@ class Relation:
     pieces: Iterator[tuple] | None = None
     rest: tuple = ()
     applied: frozenset = frozenset()
+    weights: list[int] | None = None
 
     @classmethod
     def from_rows(cls, schema, rows):
@@ -77,6 +90,7 @@ class Relation:
     def with_rows(self, rows: list) -> "Relation":
         """The relation over ``rows`` instead of its body: the same schema,
         nullable variables, ``rest`` and applied conjuncts."""
+        assert self.weights is None, "a weighted body is the aggregate's alone"
         return Relation(
             self.schema,
             None,
@@ -92,6 +106,7 @@ class Relation:
         the body as held, so the relation has no row predicate still to apply
         and no pattern rdflib still finishes (:func:`_rows_of` reads those)."""
         assert not self.preds and not self.rest, "the body is not the relation's rows"
+        assert self.weights is None, "a weighted body is the aggregate's alone"
         if self.cols is not None:
             return _cols_to_rows(self.cols)
         assert self.rows is not None, "a streamed body has no rows to list"
@@ -102,6 +117,7 @@ class Relation:
         one behind a columnar body's view, or one built from the rows. The
         body as held, as :meth:`row_list` reads it."""
         assert not self.preds and not self.rest, "the body is not the relation's rows"
+        assert self.weights is None, "a weighted body is the aggregate's alone"
         if self.cols is not None:
             return _native_column(self.cols[index])
         assert self.rows is not None, "a streamed body has no columns"
@@ -113,6 +129,7 @@ def _rows_of(rel: Relation) -> list:
     rows, its ``preds`` applied, and the relation keeps them as its body, so
     a second call returns the same list."""
     assert not rel.rest, "rdflib finishes this relation's rows: only the emitter reads them"
+    assert rel.weights is None, "a weighted body is the aggregate's alone"
     if rel.rows is not None:
         return rel.rows
     rows = list(_code_rows(rel))
@@ -410,6 +427,7 @@ def _code_rows(rel: Relation) -> Iterator[tuple]:
 def _body_rows(rel: Relation) -> Iterator[tuple]:
     """The code tuples of the relation's body, its ``preds`` applied: its
     rows, or the rows rdflib still finishes when it has a ``rest``."""
+    assert rel.weights is None, "a weighted body is the aggregate's alone"
     if rel.rows is not None:
         rows = iter(rel.rows)
     elif rel.pieces is not None:
