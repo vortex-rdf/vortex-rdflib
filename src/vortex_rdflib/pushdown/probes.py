@@ -101,20 +101,24 @@ def _probe_lookahead(store, batch_n3: Sequence[Sequence[int | str | None]]) -> i
     return SETTINGS.scan_lookahead
 
 
-def _batches(store, patterns) -> bool:
+def _batches(store, patterns, count: bool) -> bool:
     """Whether :func:`_run_probes` sends a join's probes — of one shape
     (:func:`_probe_shape`), so all or none of them scan — through one batch
-    call: probes that scan, when there are enough of them
-    (``SETTINGS.scan_batch_min``, ``SETTINGS.memory_scan_batch_min``), and
-    point lookups, when enough of them probe a file-backed store
-    (``SETTINGS.cheap_batch_min``)."""
+    call, by how many there are. Probes that scan, and point lookups that
+    return the rows they read by reference (``OpenFile.reads_by_reference``),
+    batch from ``SETTINGS.scan_batch_min`` on a file-backed store and from
+    ``SETTINGS.memory_scan_batch_min`` in memory. Other point lookups — a
+    bound subject, a ``secondary-by-copy`` run, a count by reference, which
+    stops at its first row — batch from ``SETTINGS.cheap_batch_min`` on a
+    file-backed store and from ``SETTINGS.memory_cheap_batch_min`` in
+    memory: never, unless it is set."""
     opened = store._opened()
-    minimum = SETTINGS.memory_scan_batch_min if opened.in_memory else SETTINGS.scan_batch_min
-    if len(patterns) < minimum:
-        return False
-    if not opened.point_lookup(patterns[0]):
-        return True
-    return not opened.in_memory and len(patterns) >= SETTINGS.cheap_batch_min
+    first = patterns[0]
+    if opened.point_lookup(first) and (count or not opened.reads_by_reference(first)):
+        minimum = SETTINGS.memory_cheap_batch_min if opened.in_memory else SETTINGS.cheap_batch_min
+    else:
+        minimum = SETTINGS.memory_scan_batch_min if opened.in_memory else SETTINGS.scan_batch_min
+    return minimum is not None and len(patterns) >= minimum
 
 
 class _Answers:
@@ -159,7 +163,7 @@ def _run_probes(store, probes, count: bool) -> _Answers:
     """
     answers = _Answers()
     native = boundary.native(store)
-    batched = bool(probes) and _batches(store, [n3 for n3, _ in probes])
+    batched = bool(probes) and _batches(store, [n3 for n3, _ in probes], count)
     if count:
         if batched:
             counts = native.count_quads_many(

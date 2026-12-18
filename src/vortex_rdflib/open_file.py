@@ -104,6 +104,20 @@ class OpenFile:
         base), or a secondary index serves its bound predicate or object."""
         return n3[0] is not None or bool(self.indexes) and (n3[1] is not None or n3[2] is not None)
 
+    def reads_by_reference(self, n3) -> bool:
+        """Whether the point lookup ``n3`` (:meth:`point_lookup`) reads its
+        rows by reference: its subject is free, and the file's secondary
+        index is ``secondary-by-reference`` alone, whose run lists the row
+        ids of the matched quads, each read from the base at its id. A
+        ``secondary-by-copy`` run (the native layer's first choice when the
+        file holds both) and a subject's rows are read in one piece."""
+        return (
+            n3[0] is None
+            and (n3[1] is not None or n3[2] is not None)
+            and "secondary-by-reference" in self.indexes
+            and "secondary-by-copy" not in self.indexes
+        )
+
     def context_tuple(self, store, spelling: str) -> tuple:
         """The one-graph context tuple ``store.triples()`` yields for a graph
         of this file.
