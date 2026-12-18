@@ -1,6 +1,7 @@
 """Probing a pattern per row of a relation: the native calls a probe join
 makes — one at a time, or in concurrent batches when that pays — and the
-join they make (:func:`_probe_join`), and the existence probes of
+join they make (:func:`_probe_join`), the rows it would make, counted
+(:func:`_probe_counts`), and the existence probes of
 ``FILTER (NOT) EXISTS``.
 """
 
@@ -30,6 +31,43 @@ def _probe_exists(store, schema, rows, pat: Pattern) -> list:
         answers = iter(_run_probes(store, probes, count=True))
         out.extend(n3 is not None and next(answers) > 0 for n3 in batch)
     return out
+
+
+def _probe_counts(store, schema, rows, pat: Pattern) -> list | None:
+    """Per row, how many rows :func:`_probe_join` would extend it into,
+    counted natively and none made: each probe an uncapped count
+    (``count_quads``, ``count_quads_many`` in batches) that the pattern's
+    code ranges narrow as they narrow its match, and a probe with no free
+    position counted up to one row, as the join keeps its row once.
+
+    ``None`` where only the rows tell: a free variable at two positions, a
+    keep column on a free position (tested on the rows a probe returns), a
+    deferred restriction of a free variable, and a ``distinct`` pattern,
+    whose count would count a triple once per graph that holds it. A
+    variable the relation binds was restricted where it was bound."""
+    free = {v: pos for v, pos in pat.varpos.items() if v not in schema}
+    if any(len(pos) > 1 for pos in free.values()) or any(v in free for v in pat.deferred):
+        return None
+    if free and pat.distinct:
+        return None
+    needed = {idx for pos in free.values() for idx in pos}
+    keep = {}
+    for position, spec in pat.nkeep.items():
+        if position in needed:
+            if not is_range(spec):
+                return None
+            keep[position] = spec
+    pat.deferred = {}
+    bound = [(schema.index(v), pos) for v, pos in pat.varpos.items() if v in schema]
+    narrowing = matching._narrowing(keep, limit=None if free else 1)
+    patterns = _substituted_patterns(rows, pat, bound)
+    weights = []
+    for start in range(0, len(rows), SETTINGS.probe_batch):
+        batch = patterns[start : start + SETTINGS.probe_batch]
+        probes = [(n3, narrowing) for n3 in batch if n3 is not None]
+        answers = iter(_run_probes(store, probes, count=True))
+        weights.extend(0 if n3 is None else next(answers) for n3 in batch)
+    return weights
 
 
 def _substituted_patterns(rows, pat: Pattern, bound) -> list:

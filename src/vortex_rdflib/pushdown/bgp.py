@@ -10,7 +10,7 @@ from .tracing import _BgpStats, _trace_bgp_complete, _trace_pattern_complete, _t
 
 
 def _solve_bgp(
-    ctx, store, triples, scope, pushed: Pushed = NOTHING, limit=None, finishable=False
+    ctx, store, triples, scope, pushed: Pushed = NOTHING, limit=None, finishable=False, counted=None
 ) -> Relation:
     """Evaluate a BGP by matching one seed and probing connected patterns.
 
@@ -27,7 +27,9 @@ def _solve_bgp(
     block in the graph the context has made active — the graph rdflib's
     ``evalBGP`` reads — the planner may leave the patterns past a join over
     the pair budget to rdflib: the relation then carries their triples as
-    ``rest``.
+    ``rest``. Under an aggregate that reads only the variables ``counted``
+    names, its last join step may weigh the rows rather than extend them
+    (:func:`planner._probe_count_step`).
     """
     elapsed = trace.stopwatch()
     trace.event("bgp_start", pattern_count=len(triples), initial_bound_variable_count=0)
@@ -37,7 +39,7 @@ def _solve_bgp(
     elif len(triples) == 1:
         rel, stats = _solve_pattern(ctx, store, triples[0], scope, pushed.per_var, limit)
     else:
-        rel, stats = _solve_patterns(ctx, store, triples, scope, pushed, finishable)
+        rel, stats = _solve_patterns(ctx, store, triples, scope, pushed, finishable, counted)
     _trace_bgp_complete(len(triples), rel, stats, elapsed())
     return rel
 
@@ -59,7 +61,7 @@ def _solve_pattern(ctx, store, triple, scope, var_preds, limit) -> tuple[Relatio
 
 
 def _solve_patterns(
-    ctx, store, triples, scope, pushed: Pushed, finishable
+    ctx, store, triples, scope, pushed: Pushed, finishable, counted=None
 ) -> tuple[Relation, _BgpStats]:
     """A BGP of several patterns, joined by the incremental planner
     (:func:`_join_incremental_bgp`). Each pattern takes the conjuncts that
@@ -73,6 +75,8 @@ def _solve_patterns(
     stats = _BgpStats()
     clock = trace.stopwatch()
     finishable = finishable and scope == algebra._active_scope(ctx, store)
-    rel = planner._join_incremental_bgp(store, patterns, stats, pushed, finishable, triples)
+    rel = planner._join_incremental_bgp(
+        store, patterns, stats, pushed, finishable, triples, counted
+    )
     stats.join_ns = max(0, clock() - stats.native_ns - stats.restriction_ns)
     return rel, stats

@@ -132,7 +132,7 @@ def _trace_join_step(step: _JoinStep, rel: Relation, put_back: list, elapsed_ns:
     pattern's match."""
     if trace.active() is None:
         return
-    if step.strategy == "probe":
+    if step.strategy in ("probe", "probe_count"):
         source = "probed"
     else:
         source = "chunked" if step.feed == "chunks" else "matched"
@@ -153,11 +153,17 @@ def _trace_join_step(step: _JoinStep, rel: Relation, put_back: list, elapsed_ns:
         native_initial_match_count=int(source != "probed"),
         native_probe_call_count=step.probe_calls,
         native_probe_ns=step.probe_ns,
-        output_rows=None if rel.pieces is not None else rel.nrows,
+        output_rows=None if rel.pieces is not None else _step_rows(rel),
         output_columns=len(rel.schema),
         shared_variable_count=step.shared_count,
         elapsed_ns=elapsed_ns,
     )
+
+
+def _step_rows(rel: Relation) -> int:
+    """The rows a join step made: its relation's, or the weights of the
+    rows it weighed."""
+    return rel.nrows if rel.weights is None else sum(rel.weights)
 
 
 def _trace_over_budget(step: _JoinStep, pairs: int | None) -> None:
