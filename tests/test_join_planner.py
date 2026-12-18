@@ -96,8 +96,9 @@ _PROBE_KINDS = [
     (("secondary-by-copy",), _BY_OBJECT, False, _UNCAPPED, _CHEAP),  # a copy's run
     (("secondary-by-reference",), _BY_OBJECT, False, _UNCAPPED, _LIKE_SCANS),  # rows read by id
     (("secondary-by-reference",), _OBJECT_ALONE, False, _UNCAPPED, _LIKE_SCANS),  # rows read by id
-    (("secondary-by-reference",), _BY_OBJECT, True, _CAPPED, _CHEAP),  # stops at its first rows
+    (("secondary-by-reference",), _BY_OBJECT, True, _CAPPED, _LIKE_SCANS),  # its first 4,096 rows
     (("secondary-by-reference",), _BY_OBJECT, True, _UNCAPPED, _LIKE_SCANS),  # checks every row
+    (("secondary-by-reference",), _OBJECT_ALONE, True, _CAPPED, _CHEAP),  # its run's length
     (("secondary-by-reference",), _OBJECT_ALONE, True, _UNCAPPED, _CHEAP),  # its run's length
     (("secondary-by-reference",), _BY_SUBJECT, False, _UNCAPPED, _CHEAP),  # the base's own order
     (("secondary-by-copy", "secondary-by-reference"), _BY_OBJECT, False, _UNCAPPED, _CHEAP),  # copy
@@ -125,12 +126,13 @@ def test_probes_batch_by_their_kind(tmp_path, in_memory):
     before its probes run concurrently: probes that scan repay it from two
     on a file and three in memory, and so do lookups through a
     ``secondary-by-reference`` index that read each row from the base at
-    its id — a match, and an uncapped count binding predicate and object,
-    which checks one on every row of the other's run. A cheap lookup — a
-    bound subject, a run of the ``secondary-by-copy`` index (which serves
-    first when a file holds both), a capped count, which stops at its first
-    rows, or an uncapped count of one bound slot, its run's length — repays
-    it only on a file and from 256 on."""
+    its id — a match, and a count binding predicate and object, which
+    checks one on the rows of the other's run: every row uncapped, and the
+    run's first 4,096 rows capped at one row, as ``FILTER EXISTS`` probes.
+    A cheap lookup — a bound subject, a run of the ``secondary-by-copy``
+    index (which serves first when a file holds both), or a count of one
+    bound slot, capped or not, its run's length — repays it only on a file
+    and from 256 on."""
     from vortex_rdflib.pushdown.probes import _batches
 
     stores = _kind_stores(tmp_path, in_memory)

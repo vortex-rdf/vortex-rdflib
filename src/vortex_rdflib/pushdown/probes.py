@@ -109,33 +109,34 @@ def _batches(store, probes, count: bool) -> bool:
     (:func:`_reads_by_reference`), batch from ``SETTINGS.scan_batch_min`` on
     a file-backed store and from ``SETTINGS.memory_scan_batch_min`` in
     memory. Other point lookups — a bound subject, a ``secondary-by-copy``
-    run, the other counts by reference — batch from
+    run, a count by reference of predicate or object alone — batch from
     ``SETTINGS.cheap_batch_min`` on a file-backed store and from
     ``SETTINGS.memory_cheap_batch_min`` in memory: never, unless it is set."""
     opened = store._opened()
-    first, narrowing = probes[0]
-    if opened.point_lookup(first) and not _reads_by_reference(opened, first, narrowing, count):
+    first = probes[0][0]
+    if opened.point_lookup(first) and not _reads_by_reference(opened, first, count):
         minimum = SETTINGS.memory_cheap_batch_min if opened.in_memory else SETTINGS.cheap_batch_min
     else:
         minimum = SETTINGS.memory_scan_batch_min if opened.in_memory else SETTINGS.scan_batch_min
     return minimum is not None and len(probes) >= minimum
 
 
-def _reads_by_reference(opened, n3, narrowing: dict, count: bool) -> bool:
+def _reads_by_reference(opened, n3, count: bool) -> bool:
     """Whether the point lookup ``n3`` reads its rows from the base at
     their ids, through a ``secondary-by-reference`` run
     (``OpenFile.reads_by_reference``). A match does, to return them. So
-    does an uncapped count that binds both predicate and object, as a
-    COUNT's last join sends (:func:`_probe_counts`): it walks the run of
-    one, checking the other on every row. A count capped by a ``limit``
-    (``FILTER EXISTS``) stops once it finds its first rows, and a count
-    binding one of them alone takes its run's length, reading rows only to
-    test a keep."""
+    does a count that binds both predicate and object: it walks the run of
+    one, checking the other row by row. Uncapped, as a COUNT's last join
+    sends it (:func:`_probe_counts`), it checks every row. Capped at one
+    row, as ``FILTER EXISTS`` sends it (:func:`_probe_exists`), it checks
+    the run's first 4,096 rows, all of a shorter run, before the cap can
+    stop it (vortex-rdf/vortex-rdf#252). A count binding one of them alone
+    takes its run's length, reading rows only to test a keep."""
     if not opened.reads_by_reference(n3):
         return False
     if not count:
         return True
-    return "limit" not in narrowing and n3[1] is not None and n3[2] is not None
+    return n3[1] is not None and n3[2] is not None
 
 
 class _Answers:

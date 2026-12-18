@@ -194,8 +194,8 @@ class Settings:
     #: through a ``secondary-by-reference`` index, which reads each row from
     #: the base at its id), which batch as scans do. It does not for a
     #: handful of cheap point lookups — a bound subject, a
-    #: ``secondary-by-copy`` run, a count capped at one row — which plain
-    #: calls in a loop answer in less time than the batch costs. Those are
+    #: ``secondary-by-copy`` run, a count by reference of one slot — which
+    #: plain calls in a loop answer in less time than the batch costs. Those are
     #: batched on a file-backed store from this many on, where overlapping
     #: their reads wins.
     cheap_batch_min: int = 256
