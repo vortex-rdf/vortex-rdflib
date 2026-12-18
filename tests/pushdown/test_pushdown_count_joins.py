@@ -74,8 +74,10 @@ def test_a_count_over_a_values_join_builds_no_row(
 ):
     """The objects are joined to a 1,000-row predicate. With an index each
     is counted natively and no row is matched; without one, the keep-scan's
-    match is tallied per object. No join row is built either way, and the
-    answer is rdflib's."""
+    match is tallied per object. By reference, each count checks the
+    predicate on every row of its object's run, and the three go through
+    one batch call, on a file and in memory. No join row is built either
+    way, and the answer is rdflib's."""
     graph = _big_graph(tmp_path, index, in_memory)
     sparql = f"SELECT {head} WHERE {{ {_JOIN} }} {tail}"
     built = _row_builders(monkeypatch)
@@ -84,15 +86,48 @@ def test_a_count_over_a_values_join_builds_no_row(
     answer = run(graph, sparql)
     assert not built
     matches = [name for name in spy.names() if name.startswith("match_codes")]
-    counts = [kwargs for name, kwargs in spy.calls if name == "count_quads"]
+    counts = [kwargs.get("limit") for name, kwargs in spy.calls if name == "count_quads"]
+    batches = [
+        [probe.get("limit") if isinstance(probe, dict) else None for probe in args[0]]
+        for (name, _), args in zip(spy.calls, spy.args, strict=True)
+        if name == "count_quads_many"
+    ]
     if index is None:
         assert matches == ["match_codes"]
     else:
         assert not matches
         # The step's own count, capped, then one uncapped count per object
         # the store holds.
-        assert [kwargs.get("limit") for kwargs in counts] == [401, None, None, None]
+        expected_counts = {
+            "secondary-by-copy": ([401, None, None, None], []),
+            "secondary-by-reference": ([401], [[None, None, None]]),
+        }
+        assert (counts, batches) == expected_counts[index]
     assert answer == sorted(expected, key=row_key)
+    assert both_ways(graph, sparql) == (answer, answer)
+
+
+@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
+def test_a_count_of_an_object_alone_is_its_run_length(tmp_path, monkeypatch, in_memory):
+    """With the predicate free, a count by reference of an object's rows is
+    its run's length, read nowhere: the three objects the store holds are
+    counted by plain calls, on a file and in memory, and the answer is
+    rdflib's."""
+    graph = _big_graph(tmp_path, "secondary-by-reference", in_memory)
+    sparql = f"SELECT (COUNT(*) AS ?n) WHERE {{ VALUES ?o {{ {_OBJECTS} }} ?s ?p ?o }}"
+    built = _row_builders(monkeypatch)
+    spy = native_spy(graph)
+    register_sparql_pushdown()
+    answer = run(graph, sparql)
+    assert not built
+    counts = [
+        kwargs.get("limit")
+        for (name, kwargs), args in zip(spy.calls, spy.args, strict=True)
+        if name == "count_quads" and args[2] is not None
+    ]
+    assert counts == [None, None, None]
+    assert "count_quads_many" not in spy.names()
+    assert answer == [(Literal(750),)]
     assert both_ways(graph, sparql) == (answer, answer)
 
 
