@@ -106,7 +106,13 @@ SWITCHES = [
     (
         "VORTEX_RDF_PROBE_BATCH",
         "3",
-        {"probe_batch": 3, "cheap_batch_min": 1, "scan_batch_min": 1, "memory_scan_batch_min": 1},
+        {
+            "probe_batch": 3,
+            "cheap_batch_min": 1,
+            "memory_cheap_batch_min": 1,
+            "scan_batch_min": 1,
+            "memory_scan_batch_min": 1,
+        },
     ),
 ]
 
