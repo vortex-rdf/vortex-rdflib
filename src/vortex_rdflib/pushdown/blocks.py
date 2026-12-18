@@ -672,9 +672,10 @@ def _plan_side(
     least ``SETTINGS.probe_fanout`` times smaller than its count and each
     probe is a point lookup, and keep-scanned where each probe would scan;
     any other side is matched whole. An existence probe is a count capped
-    at one row: it holds no row and stops at its first quad, so an EXISTS
-    probes even where each probe would scan, unless a free variable takes
-    two positions, which a count cannot test.
+    at one row: it holds no row and stops once it finds one (by reference,
+    binding predicate and object, after its run's first 4,096 rows), so an
+    EXISTS probes even where each probe would scan, unless a free variable
+    takes two positions, which a count cannot test.
 
     A shared variable the left side may leave unbound needs rdflib's
     compatibility semantics (unbound matches anything), and is left to it.
