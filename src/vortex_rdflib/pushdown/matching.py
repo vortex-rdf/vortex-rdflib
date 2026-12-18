@@ -185,9 +185,9 @@ def _match_resolved_pattern(store, pat: Pattern, memo=None, limit=None) -> tuple
     native calls made (0 when ``memo`` — keyed by :func:`_pattern_key` —
     already held the columns, or the pattern is unsatisfiable) and the time
     they took when tracing. ``limit`` takes only the first rows of the
-    match, in base order — the order an unlimited match returns them where
-    no index serves it (see :func:`_limit_reaches_match`); a limited match
-    neither reads nor fills the memo. A ``distinct`` pattern's match is made a
+    match, in the order an unlimited match returns them (see
+    :func:`_limit_reaches_match`); a limited match neither reads nor fills
+    the memo. A ``distinct`` pattern's match is made a
     set of triples, unless the limit cut it: a cut match keeps its rows, so
     its caller can tell it was cut by its ``limit`` rows (:func:`_keep_scan`
     drops one).
@@ -227,14 +227,18 @@ def _limit_reaches_match(store, pat: Pattern, residual) -> bool:
     one, in the match's own order — so a LIMIT may stop the match itself.
 
     Nothing may be left to drop in Python (a residual conjunct, a repeated
-    variable's equality), and the store must hold no secondary index: the
-    native layer windows a match in base order, which is the order an
-    unlimited match returns only when no index serves it — and rdflib, which
-    reads the pattern through ``triples()``, sees that order. A ``distinct``
-    pattern's rows are its match's made a set, so a limit on the match would
-    cut short the rows it keeps.
+    variable's equality). The native layer windows a match in the order the
+    whole match comes in, which is the order rdflib sees through
+    ``triples()``: a secondary index's own order for a pattern a by-copy
+    index serves, else base order. A keep on a store with a secondary index
+    is the exception: vortex-rdf 0.16 can window such a match in another
+    order than the whole of it (a by-copy index, in memory), so its match
+    is read whole. A ``distinct`` pattern's rows are its match's made a
+    set, so a limit on the match would cut short the rows it keeps.
     """
-    return not residual and not pat.distinct and not store._opened().indexes and not pat.repeats
+    if residual or pat.distinct or pat.repeats:
+        return False
+    return not pat.nkeep or not store._opened().indexes
 
 
 def _pattern_terms(ctx, store, s, p, o, scope, index: int | None = None) -> Pattern:
