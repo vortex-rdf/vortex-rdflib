@@ -179,8 +179,11 @@ class Settings:
     probe_fanout: int = 100
     #: The most rows of its fed side a streamed join step takes at a time: a
     #: slice of a side it holds, or a chunk of a match it reads in chunks. A
-    #: piece over the pair budget is halved before it is gathered.
-    piece_rows: int = 65_536
+    #: piece over the pair budget is halved before it is gathered. A step
+    #: holds one piece, and a consumer that stops early (``LIMIT``, ``ASK``)
+    #: gathers only the pieces it pulls: a smaller piece holds less and
+    #: answers sooner, while draining every piece costs no more.
+    piece_rows: int = 8192
 
     #: Probes per native batch call: bounds the columns one batch holds.
     probe_batch: int = 4096
@@ -225,7 +228,12 @@ class Settings:
     #: The most rows ``VortexRdflibStore.triples`` reads as one match: a
     #: pattern that matches more is read through ``match_code_chunks`` in
     #: chunks of at most this many rows, so a scan of a large store holds one
-    #: chunk of codes, not its whole match.
+    #: chunk of codes, not its whole match. The match asks for one row more
+    #: than this. On a store held in memory with no index, a vortex-rdf match
+    #: runs 1.3 to 2.4 times slower under a limit below the store's row count
+    #: that its matches don't reach (vortex-rdf/vortex-rdf#247). Larger such
+    #: stores pay that already; a smaller size would slow ``triples()`` on
+    #: those of up to 65,536 rows too.
     triples_chunk_rows: int = 65_536
 
 
