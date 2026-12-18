@@ -179,8 +179,11 @@ class Settings:
     probe_fanout: int = 100
     #: The most rows of its fed side a streamed join step takes at a time: a
     #: slice of a side it holds, or a chunk of a match it reads in chunks. A
-    #: piece over the pair budget is halved before it is gathered.
-    piece_rows: int = 65_536
+    #: piece over the pair budget is halved before it is gathered. A step
+    #: holds one piece, and a consumer that stops early (``LIMIT``, ``ASK``)
+    #: gathers only the pieces it pulls: a smaller piece holds less and
+    #: answers sooner, while draining every piece costs no more.
+    piece_rows: int = 8192
 
     #: Probes per native batch call: bounds the columns one batch holds.
     probe_batch: int = 4096
@@ -217,8 +220,11 @@ class Settings:
     #: The most rows ``VortexRdflibStore.triples`` reads as one match: a
     #: pattern that matches more is read through ``match_code_chunks`` in
     #: chunks of at most this many rows, so a scan of a large store holds one
-    #: chunk of codes, not its whole match.
-    triples_chunk_rows: int = 65_536
+    #: chunk of codes, not its whole match. The string fallback's
+    #: ``iter_quads`` streams chunks of this size too, and the union's walk
+    #: reads them. Smaller chunks hold fewer terms on the string fallback;
+    #: below this size, a pattern just over a chunk, and the walk, cost more.
+    triples_chunk_rows: int = 16_384
 
 
 #: The settings every module reads.
