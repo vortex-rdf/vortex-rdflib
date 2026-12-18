@@ -70,6 +70,82 @@ def test_a_checked_batch_answers_each_probe_once():
     assert stopped.closed
 
 
+#: A probe binding its object, and one binding its subject: the quad
+#: patterns ``_batches`` is given, each row's code in place.
+_BY_OBJECT = [None, "<http://ex.org/p>", 7, None]
+_BY_SUBJECT = [7, "<http://ex.org/p>", None, None]
+
+#: Whether 1, 2, 3, 255 and 256 probes batch, file-backed and in memory:
+#: probes that scan, and lookups that read their rows by reference, from two
+#: on a file and three in memory; cheap lookups from 256 on a file, never in
+#: memory.
+_LIKE_SCANS = {False: [False, True, True, True, True], True: [False, False, True, True, True]}
+_CHEAP = {False: [False, False, False, False, True], True: [False] * 5}
+
+#: Each kind of probe, by its store's indexes, its quad pattern and whether
+#: it counts (capped at one row) or reads its rows, and how it batches.
+_PROBE_KINDS = [
+    ((), _BY_OBJECT, False, _LIKE_SCANS),  # a scan
+    ((), _BY_SUBJECT, False, _CHEAP),  # a bound subject
+    (("secondary-by-copy",), _BY_OBJECT, False, _CHEAP),  # a copy's run
+    (("secondary-by-reference",), _BY_OBJECT, False, _LIKE_SCANS),  # rows read by id
+    (("secondary-by-reference",), _BY_OBJECT, True, _CHEAP),  # a count stops at one row
+    (("secondary-by-reference",), _BY_SUBJECT, False, _CHEAP),  # the base's own order
+    (("secondary-by-copy", "secondary-by-reference"), _BY_OBJECT, False, _CHEAP),  # the copy
+]
+
+
+def _kind_stores(tmp_path, in_memory: bool) -> dict:
+    """A one-triple store per set of indexes :data:`_PROBE_KINDS` names."""
+    from vortex_rdflib import VortexRdflibStore
+
+    line = "<http://ex.org/s> <http://ex.org/p> <http://ex.org/o> .\n"
+    return {
+        indexes: VortexRdflibStore(
+            store_file(tmp_path / ("-".join(indexes) or "none"), [line], indexes=indexes),
+            in_memory=in_memory,
+        )
+        for indexes in dict.fromkeys(kind[0] for kind in _PROBE_KINDS)
+    }
+
+
+@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
+def test_probes_batch_by_their_kind(tmp_path, in_memory):
+    """How many of a join's probes go through one batch call rather than
+    plain calls (``_batches``), by their kind. A batch pays a fixed cost
+    before its probes run concurrently: probes that scan repay it from two
+    on a file and three in memory, and so do lookups through a
+    ``secondary-by-reference`` index, which read each row from the base at
+    its id. A cheap lookup — a bound subject, a run of the
+    ``secondary-by-copy`` index (which serves first when a file holds both),
+    or a count, which stops at its first row — repays it only on a file and
+    from 256 on."""
+    from vortex_rdflib.pushdown.probes import _batches
+
+    stores = _kind_stores(tmp_path, in_memory)
+    for indexes, n3, count, expected in _PROBE_KINDS:
+        batched = [_batches(stores[indexes], [n3] * n, count) for n in (1, 2, 3, 255, 256)]
+        assert batched == expected[in_memory], (indexes, n3, count)
+
+
+@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
+def test_the_probe_batch_switch_batches_every_probe(tmp_path, monkeypatch, in_memory):
+    """``VORTEX_RDF_PROBE_BATCH`` batches every probe step, a lone probe of
+    each kind included, on a file and in memory."""
+    from vortex_rdflib import settings
+    from vortex_rdflib.pushdown.probes import _batches
+    from vortex_rdflib.settings import SETTINGS, Settings
+
+    monkeypatch.setenv("VORTEX_RDF_PROBE_BATCH", "3")
+    switched = Settings()
+    settings.apply_switches(switched)
+    for field in switched.__slots__:
+        monkeypatch.setattr(SETTINGS, field, getattr(switched, field))
+    stores = _kind_stores(tmp_path, in_memory)
+    for indexes, n3, count, _ in _PROBE_KINDS:
+        assert _batches(stores[indexes], [n3], count), (indexes, n3, count)
+
+
 def test_a_left_probe_join_takes_no_deferred_restriction():
     """A left join keeps the rows a probe does not extend, padded: deferred
     restrictions, evaluated over the joined rows, would drop them, so a
