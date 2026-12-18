@@ -23,7 +23,13 @@ from vortex_rdflib.settings import SETTINGS
 
 def _batched(n: int) -> dict:
     """``VORTEX_RDF_PROBE_BATCH=n``: ``n`` probes a call, every step batched."""
-    return {"probe_batch": n, "cheap_batch_min": 1, "scan_batch_min": 1, "memory_scan_batch_min": 1}
+    return {
+        "probe_batch": n,
+        "cheap_batch_min": 1,
+        "memory_cheap_batch_min": 1,
+        "scan_batch_min": 1,
+        "memory_scan_batch_min": 1,
+    }
 
 
 #: Each ablation, by the switch that sets it: the settings it changes.

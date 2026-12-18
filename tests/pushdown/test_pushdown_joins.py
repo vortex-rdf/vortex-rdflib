@@ -10,7 +10,9 @@ from tests.support import (
     counting_native,
     counting_term_dict,
     file_codes,
+    native_spy,
     run,
+    store_file,
     three_predicate_graph,
 )
 from vortex_rdf import serialize_rdf
@@ -126,6 +128,42 @@ def test_an_existence_probe_asks_for_one_row(probe_quads, monkeypatch, case):
     run(dataset, sparql)
     asked = [limit for args, limit in native.count_calls if None not in args[:3]]
     assert asked and set(asked) == {expected}
+
+
+@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
+@pytest.mark.parametrize("index", ["secondary-by-copy", "secondary-by-reference"])
+def test_a_join_batches_its_lookups_by_reference(tmp_path, in_memory, index):
+    """A `VALUES` table of three objects joined to a 400-row predicate is
+    probed one object at a time, under the real threshold. Through a
+    ``secondary-by-reference`` index each probe reads its rows from the base
+    at their ids, so the three go through one ``match_codes_many`` call that
+    runs them concurrently, on a file and in memory. Through a
+    ``secondary-by-copy`` index each reads one run of the copy, and the three
+    are plain ``match_codes`` calls. Both answer as rdflib does."""
+    lines = [
+        f"<http://ex.org/s{i}> <http://ex.org/big> <http://ex.org/o{i % 4}> .\n" for i in range(400)
+    ]
+    graph = Graph(
+        store=VortexRdflibStore(store_file(tmp_path, lines, indexes=[index]), in_memory=in_memory)
+    )
+    sparql = (
+        "SELECT ?s ?o WHERE { VALUES ?o { <http://ex.org/o0> <http://ex.org/o1> "
+        "<http://ex.org/o2> } ?s <http://ex.org/big> ?o }"
+    )
+    spy = native_spy(graph)
+    register_sparql_pushdown()
+    answer = run(graph, sparql)
+    matches = [
+        (name, len(args[0]) if name.endswith("_many") else 1)
+        for (name, _), args in zip(spy.calls, spy.args, strict=True)
+        if name.startswith("match_codes")
+    ]
+    expected = {
+        "secondary-by-copy": [("match_codes", 1)] * 3,
+        "secondary-by-reference": [("match_codes_many", 3)],
+    }
+    assert matches == expected[index]
+    assert len(answer) == 300 and both_ways(graph, sparql) == (answer, answer)
 
 
 def test_hash_joined_bgp_keeps_a_columnar_body(graph, monkeypatch):

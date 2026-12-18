@@ -189,11 +189,19 @@ class Settings:
     probe_batch: int = 4096
     #: A batch call (``count_quads_many``/``match_codes_many``) pays a fixed
     #: cost of native task scheduling before its probes run concurrently.
-    #: That pays off for probes that scan the store, but not for a handful of
-    #: point lookups, which plain calls in a loop answer in less time than
-    #: the batch costs. Point lookups are batched only on a file-backed store
-    #: and from this many on, where overlapping their reads wins.
+    #: That pays off for probes that scan the store, and for point lookups
+    #: that read their rows by reference (``OpenFile.reads_by_reference``:
+    #: through a ``secondary-by-reference`` index, which reads each row from
+    #: the base at its id), which batch as scans do. It does not for a
+    #: handful of cheap point lookups — a bound subject, a
+    #: ``secondary-by-copy`` run, a count capped at one row — which plain
+    #: calls in a loop answer in less time than the batch costs. Those are
+    #: batched on a file-backed store from this many on, where overlapping
+    #: their reads wins.
     cheap_batch_min: int = 256
+    #: In memory, cheap point lookups are never batched (``None``): a loop
+    #: of them takes less time than a batch at any count.
+    memory_cheap_batch_min: int | None = None
     #: Scanning probes batch from two on a file-backed store, whose scans
     #: overlap their reads.
     scan_batch_min: int = 2
@@ -202,8 +210,8 @@ class Settings:
     memory_scan_batch_min: int = 3
     #: The ``lookahead`` of a batch call whose probes scan the store: a scan
     #: per core, eight at most. The native layer runs at most twice that many
-    #: probes ahead of the caller's pulls. A batch of point lookups names
-    #: none and runs under the binding's default.
+    #: probes ahead of the caller's pulls. A batch of point lookups, by
+    #: reference too, names none and runs under the binding's default.
     scan_lookahead: int = field(default_factory=_scan_lookahead)
 
     #: Rows are read and decoded in slices that grow geometrically, from
@@ -293,7 +301,8 @@ def apply_switches(target: Settings | None = None) -> None:
         target.chunk_start = target.chunk_max = decode_chunk
     if probe_batch is not None:  # this many probes a call, every step batched
         target.probe_batch = probe_batch
-        target.cheap_batch_min = target.scan_batch_min = target.memory_scan_batch_min = 1
+        target.cheap_batch_min = target.memory_cheap_batch_min = 1
+        target.scan_batch_min = target.memory_scan_batch_min = 1
 
 
 def in_memory_by_default() -> bool:
