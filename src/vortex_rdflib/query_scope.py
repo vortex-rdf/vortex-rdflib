@@ -65,15 +65,17 @@ class QueryTerms:
 class QueryScope:
     """The term state of one query, per store it reads (one, in practice);
     the query's cancel token (``cancel.cancel_scope``), ``None`` for a query
-    started outside a block; and its trace (:mod:`vortex_rdflib.trace`),
-    ``None`` for a query not traced."""
+    started outside a block; its trace (:mod:`vortex_rdflib.trace`),
+    ``None`` for a query not traced; and the solutions of its sub-SELECTs,
+    each solved once per active graph (``pushdown.subselect._solved``)."""
 
-    __slots__ = ("_by_store", "cancel", "trace", "__weakref__")
+    __slots__ = ("_by_store", "cancel", "trace", "subselects", "__weakref__")
 
     def __init__(self) -> None:
         self._by_store: dict[int, tuple[object, QueryTerms]] = {}
         self.cancel: CancelToken | None = None
         self.trace: QueryTrace | None = None
+        self.subselects: dict[tuple, object] = {}
 
     def terms(self, store) -> QueryTerms:
         entry = self._by_store.get(id(store))
@@ -85,6 +87,7 @@ class QueryScope:
         """Drop everything the query learned, its cancel token and its
         trace."""
         self._by_store.clear()
+        self.subselects.clear()
         self.cancel = None
         self.trace = None
 

@@ -1,8 +1,9 @@
 """The pushdown must be observationally identical to rdflib's default
 evaluator — every query shape is run both ways and compared exactly, on a
 file-backed and on an in-memory store — except where rdflib breaks SPARQL 1.1
-on a FILTER or an OPTIONAL, where the pushdown gives the specification's
-answer (``tests/divergences.py``, ``RDFLIB_DIVERGES``)."""
+on a FILTER, an OPTIONAL, a group join or a sub-SELECT, where the pushdown
+gives the specification's answer (``tests/divergences.py``,
+``RDFLIB_DIVERGES``)."""
 
 from dataclasses import dataclass
 from typing import Any
@@ -66,21 +67,29 @@ class Forcing:
     (:data:`_CORPORA`) over the views it names (``graph-file`` and
     ``graph-mem`` over the triples, ``dataset-*`` over the quads, as a
     union-default ``Dataset``). Where the path leaves every FILTER
-    (``rdflib_filters``) or every OPTIONAL (``rdflib_optionals``) to rdflib's
-    evaluator, rdflib's semantics apply to it, so rdflib's answer is the
-    expected one even where it breaks SPARQL 1.1 there."""
+    (``rdflib_filters``), every OPTIONAL (``rdflib_optionals``), every group
+    join (``rdflib_joins``) or every sub-SELECT (``rdflib_subselects``) to
+    rdflib's evaluator, rdflib's semantics apply to it, so rdflib's answer is
+    the expected one even where it breaks SPARQL 1.1 there."""
 
     settings: dict
     runs: tuple
     point: bool | None = None
     rdflib_filters: bool = False
     rdflib_optionals: bool = False
+    rdflib_joins: bool = False
+    rdflib_subselects: bool = False
 
     @property
     def corrected(self) -> frozenset:
         """The operators whose divergences from rdflib the path corrects:
         those it does not leave to rdflib (:func:`~tests.divergences.spec_corrected`)."""
-        to_rdflib = {"filter": self.rdflib_filters, "optional": self.rdflib_optionals}
+        to_rdflib = {
+            "filter": self.rdflib_filters,
+            "optional": self.rdflib_optionals,
+            "join": self.rdflib_joins,
+            "subselect": self.rdflib_subselects,
+        }
         return frozenset([of for of, left in to_rdflib.items() if not left])
 
 
@@ -117,6 +126,8 @@ FORCINGS = {
         _FILE_AND_GRAPHS,
         rdflib_filters=True,
         rdflib_optionals=True,
+        rdflib_joins=True,
+        rdflib_subselects=True,
     ),
     # The native term predicates off: every conjunct they would decide runs
     # on the Python fast route.

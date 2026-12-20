@@ -15,8 +15,9 @@ class Divergence:
     fixture: the rows the specification drops from rdflib's answer and the
     rows it adds (each a tuple of N-Triples spellings, ``""`` for unbound),
     or the ASK answer; why (docs/pushdown.md, "SPARQL semantics"); and the
-    operator rdflib breaks it on, ``of``: a FILTER's value (``"filter"``) or
-    an OPTIONAL's row (``"optional"``)."""
+    operator rdflib breaks it on, ``of``: a FILTER's value (``"filter"``),
+    an OPTIONAL's row (``"optional"``), a group join's row (``"join"``) or
+    a sub-SELECT's (``"subselect"``)."""
 
     why: str
     drop: tuple = ()
@@ -44,6 +45,25 @@ _FRANK, _ALICE, _CAROL = (f"<http://ex.org/{name}>" for name in ("frank", "alice
 
 
 _INT42, _INT7 = typed("42", "integer"), typed("7", "integer")
+
+
+_HANK = "<http://ex.org/hank>"
+
+
+_ONE, _TWO = typed("1", "integer"), typed("2", "integer")
+
+
+_PER_ROW = (
+    "a sub-SELECT is solved on its own and joined on the variables it projects; the "
+    "others are private to it (§18.2.1); rdflib solves it once per row of the "
+    "enclosing {}, under the row's bindings, so "
+)
+
+
+_KNOWS_COUNTS = (
+    _PER_ROW + "each row's ?y narrows the count to itself: alice, dave and hank "
+    "know two people each"
+)
 
 
 _VALUES_RECHECK = (
@@ -188,10 +208,76 @@ RDFLIB_DIVERGES: dict[str, Divergence] = {
         add=((_ALICE, _BOB, _INT42), (_CAROL, _DAVE, _INT42), (_DAVE, _BOB, _INT42)),
         of="optional",
     ),
+    "SELECT ?x ?n WHERE { ?x <http://ex.org/knows> ?y . { SELECT ?x (COUNT(?y) AS ?n) "
+    "WHERE { ?x <http://ex.org/knows> ?y } GROUP BY ?x } }": Divergence(
+        _KNOWS_COUNTS.format("lazy join"),
+        drop=tuple((who, _ONE) for who in (_ALICE, _DAVE, _HANK) for _ in range(2)),
+        add=tuple((who, _TWO) for who in (_ALICE, _DAVE, _HANK) for _ in range(2)),
+        of="subselect",
+    ),
+    "SELECT ?x ?n WHERE { ?x <http://ex.org/name> ?m { SELECT (COUNT(*) AS ?n) "
+    "WHERE { ?x <http://ex.org/knows> ?y } } }": Divergence(
+        _PER_ROW.format("lazy join")
+        + "each row's ?x narrows the count of all nine knows triples to its own",
+        drop=tuple(
+            zip(
+                (_ALICE, _BOB, _CAROL, _DAVE, _ERIN, _FRANK, _GINA, "_:b0"),
+                (_TWO, _ONE, _ONE, _TWO, *(typed("0", "integer"),) * 3, _ONE),
+                strict=True,
+            )
+        ),
+        add=tuple(
+            (who, typed("9", "integer"))
+            for who in (_ALICE, _BOB, _CAROL, _DAVE, _ERIN, _FRANK, _GINA, "_:b0")
+        ),
+        of="subselect",
+    ),
+    "SELECT ?x ?n WHERE { ?x <http://ex.org/knows> ?y OPTIONAL { SELECT ?x (COUNT(?y) AS ?n) "
+    "WHERE { ?x <http://ex.org/knows> ?y } GROUP BY ?x } }": Divergence(
+        _KNOWS_COUNTS.format("OPTIONAL"),
+        drop=tuple((who, _ONE) for who in (_ALICE, _DAVE, _HANK) for _ in range(2)),
+        add=tuple((who, _TWO) for who in (_ALICE, _DAVE, _HANK) for _ in range(2)),
+        of="subselect",
+    ),
+    "SELECT ?x ?a WHERE { ?x <http://ex.org/name> ?n OPTIONAL { SELECT ?x ?a "
+    "WHERE { ?x <http://ex.org/age> ?a } ORDER BY ?x LIMIT 1 } }": Divergence(
+        _PER_ROW.format("OPTIONAL")
+        + "its LIMIT keeps one age per row where the specification keeps bob's alone",
+        drop=(
+            (_DAVE, _INT42),
+            (_ERIN, _ABC),
+            (_FRANK, typed("-3", "integer")),
+            (_GINA, _BYTE7),
+        ),
+        add=((_DAVE, ""), (_ERIN, ""), (_FRANK, ""), (_GINA, "")),
+        of="subselect",
+    ),
+    "SELECT ?x WHERE { { ?x <http://ex.org/age> ?a . { ?x <http://ex.org/name> ?n } } "
+    "{ { ?x <http://ex.org/name> ?m } UNION { ?x <http://ex.org/name> ?m } } }": Divergence(
+        "a join keeps its sides' duplicates (§18.5), and the UNION holds each name twice; "
+        "rdflib puts the right side of a join it does not evaluate lazily in a set",
+        add=((_BOB,), (_DAVE,), (_ERIN,), (_FRANK,), (_GINA,)),
+        of="join",
+    ),
+    "SELECT ?x ?n WHERE { { ?x <http://ex.org/rating> ?k . { ?x <http://ex.org/weight> ?w } } "
+    "{ SELECT ?k (COUNT(*) AS ?n) WHERE { ?s <http://ex.org/rating> ?r } GROUP BY ?k } }": (
+        Divergence(
+            "the sub-SELECT's one group leaves ?k unbound, which is compatible with every "
+            "rating (§18.5); rdflib carries it as None and its join compares None as a term",
+            add=tuple(
+                (f"<http://ex.org/{who}>", typed("3", "integer")) for who in ("ivan", "jane", "kim")
+            ),
+            of="join",
+        )
+    ),
 }
 
 
-def spec_corrected(sparql: str, answer, of: frozenset = frozenset({"filter", "optional"})):
+#: Every operator a divergence is about.
+EVERY_OPERATOR = frozenset({"filter", "optional", "join", "subselect"})
+
+
+def spec_corrected(sparql: str, answer, of: frozenset = EVERY_OPERATOR):
     """The SPARQL 1.1 answer to a corpus query over the fixture, from
     rdflib's evaluator's ``answer`` (as :func:`~tests.support.run` or
     :func:`~tests.support.run_ordered` gives it): unchanged unless rdflib
