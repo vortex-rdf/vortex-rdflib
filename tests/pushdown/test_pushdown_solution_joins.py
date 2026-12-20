@@ -138,12 +138,19 @@ def _traced(monkeypatch, capsys) -> None:
 
 
 @pytest.mark.parametrize(
-    "shape", ["private-variables", "optional-private-variable", "optional-limit"]
+    "shape",
+    [
+        "private-variables",
+        "optional-private-variable",
+        "optional-limit",
+        "not-exists-private-variable",
+    ],
 )
 def test_a_sub_select_is_solved_once_per_query(quads_file, monkeypatch, capsys, shape):
-    """rdflib evaluates the sub-SELECT once per row of the lazy join or the
-    OPTIONAL; it is solved on the first, and the others read its
-    solutions."""
+    """rdflib evaluates the sub-SELECT once per row of the lazy join, the
+    OPTIONAL or the EXISTS; it is solved once, and the other evaluations
+    read its solutions. A first evaluation that an EXISTS leaves at its
+    first row keeps nothing, and the second solves the sub-SELECT whole."""
     dataset = _dataset(quads_file)
     _traced(monkeypatch, capsys)
     _rows(dataset, SPEC_SHAPES[shape])
@@ -152,6 +159,18 @@ def test_a_sub_select_is_solved_once_per_query(quads_file, monkeypatch, capsys, 
 
 def _integer(value: int) -> str:
     return f'"{value}"^^{_INT}'
+
+
+@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
+def test_a_sub_select_read_once_is_streamed(quads_file, monkeypatch, capsys, in_memory):
+    """A sub-SELECT is read as rdflib solves it on its first evaluation:
+    under an outer LIMIT, the query stops before its end, and nothing is
+    kept or solved whole."""
+    dataset = _dataset(quads_file, in_memory)
+    _traced(monkeypatch, capsys)
+    sparql = "SELECT ?s WHERE { { SELECT ?s WHERE { ?s ?p ?o } } } LIMIT 1"
+    assert len(_rows(dataset, sparql)) == 1
+    assert _events(capsys, "subselect_solved") == []
 
 
 @pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
@@ -232,14 +251,16 @@ def test_a_query_drops_its_sub_selects_solutions(quads_file, monkeypatch):
     """The solutions are kept in the query's scope, which drops them when
     the query's results are read."""
     scopes: list = []
-    original = subselect._solved
 
-    def solved(ctx, store, part, inner):
-        scopes.append(query_scope.current())
-        return original(ctx, store, part, inner)
+    class Recorded(subselect._Solved):
+        __slots__ = ()
 
-    monkeypatch.setattr(subselect, "_solved", solved)
-    _rows(_dataset(quads_file), SPEC_SHAPES["private-variables"])
+        def __init__(self, part, inner) -> None:
+            scopes.append(query_scope.current())
+            super().__init__(part, inner)
+
+    monkeypatch.setattr(subselect, "_Solved", Recorded)
+    _rows(_dataset(quads_file), SPEC_SHAPES["optional-private-variable"])
     assert scopes
     assert all(scope.subselects == {} for scope in scopes)
 

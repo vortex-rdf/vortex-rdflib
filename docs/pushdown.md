@@ -83,7 +83,7 @@ current around each of its steps
 | `SelectQuery`, `AskQuery`, `ConstructQuery`, `DescribeQuery`, offered first, with no scope current | [`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L104): opens the query's scope, then hands the node back to rdflib's `evalPart`, which offers it again |
 | `BGP`, `Filter`, `LeftJoin`, `Minus`, `Graph` | [`_eval_block_node`](../src/vortex_rdflib/pushdown/blocks.py#L24) |
 | `Join` | [`_eval_join`](../src/vortex_rdflib/pushdown/solution_joins.py#L33): a block, else the join of its sides' solutions |
-| `ToMultiSet` | [`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L40): a `VALUES` table as a block, a sub-SELECT from its solutions |
+| `ToMultiSet` | [`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L44): a `VALUES` table as a block, a sub-SELECT from its solutions |
 | `Project`, `Slice`, `Distinct`, `OrderBy` | [`_eval_head`](../src/vortex_rdflib/pushdown/head.py#L72) |
 | `AggregateJoin` | [`_eval_aggregate`](../src/vortex_rdflib/pushdown/aggregate.py#L20) |
 | `AskQuery`, offered again inside the scope | [`_eval_ask`](../src/vortex_rdflib/pushdown/head.py#L299) |
@@ -1084,15 +1084,21 @@ a sub-SELECT there sees all of them, its private variables included: above,
 each offer's average would cover that offer's own price alone.
 
 - **Sub-SELECT**
-  ([`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L40)): solved
-  on its first evaluation, once per query and active graph
-  ([`_solved`](../src/vortex_rdflib/pushdown/subselect.py#L68)), in a context
-  that keeps only the query's `initBindings`, and kept in the query's scope.
+  ([`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L44)): solved
+  once per query and active graph, in a context that keeps only the query's
+  `initBindings` ([`_alone`](../src/vortex_rdflib/pushdown/subselect.py#L87)).
   Each evaluation rdflib asks for is answered with the solutions compatible
-  with the context's bindings of the variables the sub-SELECT projects, found
-  through an index on them built on first use: the rows a join with the
-  context's row keeps. Under `GRAPH ?g`, rdflib makes each named graph active
-  in turn, and the sub-SELECT is solved once in each.
+  with the context's bindings of the variables the sub-SELECT projects: the
+  rows a join with the context's row keeps. The first evaluation reads the
+  solutions as rdflib makes them
+  ([`_Solved.streamed`](../src/vortex_rdflib/pushdown/subselect.py#L129)), so
+  a sub-SELECT evaluated once is streamed, and keeps them in the query's
+  scope once it has read them to their end. The later evaluations read the
+  kept solutions, through an index on the projected variables the context
+  binds, built on first use. A first evaluation left before its end (an outer
+  `LIMIT`, an `EXISTS` that found its row) keeps nothing, and the next one
+  solves the sub-SELECT whole. Under `GRAPH ?g`, rdflib makes each named
+  graph active in turn, and the sub-SELECT is solved once in each.
 - **Join over solutions**
   ([`_eval_join`](../src/vortex_rdflib/pushdown/solution_joins.py#L33)): a
   `Join` the block solver declines, where rdflib would solve each side once (a
@@ -1436,9 +1442,10 @@ shapes under
   [Sub-SELECTs and joins over solutions](#sub-selects-and-joins-over-solutions)
   that rdflib answers against the specification, against Oxigraph,
   file-backed and in memory; that a sub-SELECT is solved once per query and
-  active graph, under the query's `initBindings`, and dropped with the
-  query's scope; and the hash join against a nested loop over random
-  solutions with unbound values, and its cancel checks.
+  active graph, under the query's `initBindings`, streamed when it is
+  evaluated once, and dropped with the query's scope; and the hash join
+  against a nested loop over random solutions with unbound values, and its
+  cancel checks.
 - [`tests/support.py`](../tests/support.py) holds what the test modules share:
   [`both_ways`](../tests/support.py#L48), the trace reader, and the spies over
   the native store and its term dictionary.

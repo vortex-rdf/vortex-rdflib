@@ -67,7 +67,7 @@ class QueryScope:
     the query's cancel token (``cancel.cancel_scope``), ``None`` for a query
     started outside a block; its trace (:mod:`vortex_rdflib.trace`),
     ``None`` for a query not traced; and the solutions of its sub-SELECTs,
-    each solved once per active graph (``pushdown.subselect._solved``)."""
+    each solved once per active graph (``pushdown.subselect._eval_multiset``)."""
 
     __slots__ = ("_by_store", "cancel", "trace", "subselects", "__weakref__")
 
