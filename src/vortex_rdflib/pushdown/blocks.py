@@ -422,8 +422,9 @@ def _solve_join(ctx, store, node: algebra.Join, frame: _Frame) -> Relation:
     variables — or, for a lazy join whose right side is one pattern, the
     join :func:`_plan_side` plans, which under an aggregate that reads none
     of the pattern's new variables (``frame.counted``) may weigh the left
-    rows rather than extend them (:func:`_join_side`). rdflib deduplicates
-    the right side of a non-lazy join."""
+    rows rather than extend them (:func:`_join_side`). Both sides keep their
+    duplicates, as SPARQL's join does (§18.5); rdflib drops the right side's
+    in a join it does not evaluate lazily."""
     lazy, scope, p2 = node.lazy, frame.scope, node.right
     left = _solve_block(ctx, store, node.left, frame.side())
     left_rows = relation._rows_of(left)
@@ -460,8 +461,6 @@ def _solve_join(ctx, store, node: algebra.Join, frame: _Frame) -> Relation:
         env = frame.env | frozenset(algebra._scoped_vars(node.left, scope)) if lazy else frame.env
         right = _solve_block(ctx, store, p2, frame.side(env=env, pushed=pushed))
     right_rows = relation._rows_of(right)
-    if not lazy:
-        right_rows = list(dict.fromkeys(right_rows))
     shared = [v for v in right.schema if v in left.schema]
     relation._shared_key_ok(left, right, shared)
     schema, rows = relation._join(left.schema, left_rows, right.schema, right_rows)

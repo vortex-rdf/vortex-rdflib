@@ -467,6 +467,28 @@ QUERIES = [
     "SELECT * WHERE { ?s ?p ?o } ORDER BY ?p ?s LIMIT 5",
     """SELECT ?x ?a WHERE { VALUES ?x { <http://ex.org/bob> <http://ex.org/gina> }
         ?x <http://ex.org/age> ?a } ORDER BY ?a""",
+    # --- sub-SELECTs, solved once on their own (rdflib solves one per row of a lazy
+    # join or an OPTIONAL, under the row's bindings: RDFLIB_DIVERGES), on either side
+    """SELECT ?x ?n WHERE { ?x <http://ex.org/knows> ?y .
+        { SELECT ?x (COUNT(?y) AS ?n) WHERE { ?x <http://ex.org/knows> ?y } GROUP BY ?x } }""",
+    """SELECT ?x ?n WHERE { ?x <http://ex.org/name> ?m
+        { SELECT (COUNT(*) AS ?n) WHERE { ?x <http://ex.org/knows> ?y } } }""",
+    """SELECT ?x ?n WHERE { ?x <http://ex.org/knows> ?y
+        OPTIONAL { SELECT ?x (COUNT(?y) AS ?n) WHERE { ?x <http://ex.org/knows> ?y }
+                   GROUP BY ?x } }""",
+    """SELECT ?x ?a WHERE { ?x <http://ex.org/name> ?n
+        OPTIONAL { SELECT ?x ?a WHERE { ?x <http://ex.org/age> ?a } ORDER BY ?x LIMIT 1 } }""",
+    """SELECT ?y ?c WHERE {
+        { SELECT ?y (COUNT(?x) AS ?c) WHERE { ?x <http://ex.org/knows> ?y } GROUP BY ?y }
+        ?y <http://ex.org/name> ?n }""",
+    # --- group joins rdflib solves side by side (a Join below makes them non-lazy):
+    # duplicates kept, and an unbound GROUP BY key compatible with any term
+    """SELECT ?x WHERE { { ?x <http://ex.org/age> ?a . { ?x <http://ex.org/name> ?n } }
+        { { ?x <http://ex.org/name> ?m } UNION { ?x <http://ex.org/name> ?m } } }""",
+    """SELECT ?x ?n WHERE { { ?x <http://ex.org/rating> ?k . { ?x <http://ex.org/weight> ?w } }
+        { SELECT ?k (COUNT(*) AS ?n) WHERE { ?s <http://ex.org/rating> ?r } GROUP BY ?k } }""",
+    """SELECT ?x ?o WHERE { { ?x <http://ex.org/knows> ?o . { ?x <http://ex.org/name> ?n } }
+        { { ?x <http://ex.org/knows> ?o } UNION { ?x <http://ex.org/likes> ?o } } }""",
 ]
 
 
@@ -717,6 +739,9 @@ GRAPH_QUERIES = [
         ?s <http://ex.org/name> ?n
         OPTIONAL { ?s <http://ex.org/knows> ?k
                    FILTER EXISTS { ?s <http://ex.org/age> ?a } } }""",
+    # a sub-SELECT in each named graph rdflib makes active: solved once per graph
+    """SELECT ?g ?s ?n WHERE { GRAPH ?g { ?s <http://ex.org/name> ?m
+        { SELECT ?s (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?s } } }""",
     # a two-variable FILTER over a graph block: its fast conjunct reaches the
     # BGP inside, as the single-variable ones do
     """SELECT ?x ?y WHERE {
