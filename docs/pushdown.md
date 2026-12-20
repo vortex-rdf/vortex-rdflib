@@ -18,6 +18,8 @@ feature, and where in the code each step happens.
 | &nbsp;&nbsp;[`head.py`](../src/vortex_rdflib/pushdown/head.py) | `Project`, `DISTINCT`, `ORDER BY` and `LIMIT`/`OFFSET` above a block; |
 | &nbsp;&nbsp;[`aggregate.py`](../src/vortex_rdflib/pushdown/aggregate.py) | `COUNT` aggregates; |
 | &nbsp;&nbsp;[`blocks.py`](../src/vortex_rdflib/pushdown/blocks.py) | `FILTER`, group joins, `OPTIONAL`, `MINUS`, `EXISTS`, `VALUES`, `GRAPH`; |
+| &nbsp;&nbsp;[`solution_joins.py`](../src/vortex_rdflib/pushdown/solution_joins.py) | a group join the block solver declines, hash-joined over its sides' solutions; |
+| &nbsp;&nbsp;[`subselect.py`](../src/vortex_rdflib/pushdown/subselect.py) | sub-SELECTs, each solved once per query and active graph; |
 | &nbsp;&nbsp;[`bgp.py`](../src/vortex_rdflib/pushdown/bgp.py) | basic graph patterns: one pattern matched whole, several handed to the planner; |
 | &nbsp;&nbsp;[`planner.py`](../src/vortex_rdflib/pushdown/planner.py) | the incremental join planner: counts, the seed, each step's probes, keep-scan or hash join within the pair budget; |
 | &nbsp;&nbsp;[`pushed.py`](../src/vortex_rdflib/pushdown/pushed.py) | the FILTER conjuncts a FILTER hands down into its block; |
@@ -79,7 +81,9 @@ current around each of its steps
 | Algebra node | Handler |
 | --- | --- |
 | `SelectQuery`, `AskQuery`, `ConstructQuery`, `DescribeQuery`, offered first, with no scope current | [`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L104): opens the query's scope, then hands the node back to rdflib's `evalPart`, which offers it again |
-| `BGP`, `Filter`, `Join`, `LeftJoin`, `Minus`, `ToMultiSet` (`VALUES`), `Graph` | [`_eval_block_node`](../src/vortex_rdflib/pushdown/blocks.py#L24) |
+| `BGP`, `Filter`, `LeftJoin`, `Minus`, `Graph` | [`_eval_block_node`](../src/vortex_rdflib/pushdown/blocks.py#L24) |
+| `Join` | [`_eval_join`](../src/vortex_rdflib/pushdown/solution_joins.py#L38): a block, else the join of its sides' solutions |
+| `ToMultiSet` | [`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L44): a `VALUES` table as a block, a sub-SELECT from its solutions |
 | `Project`, `Slice`, `Distinct`, `OrderBy` | [`_eval_head`](../src/vortex_rdflib/pushdown/head.py#L72) |
 | `AggregateJoin` | [`_eval_aggregate`](../src/vortex_rdflib/pushdown/aggregate.py#L20) |
 | `AskQuery`, offered again inside the scope | [`_eval_ask`](../src/vortex_rdflib/pushdown/head.py#L299) |
@@ -108,7 +112,7 @@ on an in-memory store) check it as they are made
 probes are calls of one kind or the other, so each is a check point of its
 own. The loops between calls check it too: the pieces of a streamed join, the
 rows rdflib finishes, and the slices
-([`_column_rows`](../src/vortex_rdflib/pushdown/relation.py#L445)) and decode chunks
+([`_column_rows`](../src/vortex_rdflib/pushdown/relation.py#L458)) and decode chunks
 ([`_yield_rows`](../src/vortex_rdflib/pushdown/solutions.py#L120)) the rows of a result
 are read in. `token.cancel()`, from any thread, then raises
 `vortex_rdf.Cancelled` at the next of these, so a result whose rows are decoded
@@ -170,11 +174,11 @@ block := BGP
        | Graph(block)
 ```
 
-[`block`](../src/vortex_rdflib/pushdown/algebra.py#L1) converts a subtree into a
+[`block`](../src/vortex_rdflib/pushdown/algebra.py#L220) converts a subtree into a
 typed block before any work starts: the conversion is the check against this
 grammar, and each block knows the variables it mentions, binds and may leave
 unbound. [`_solve_block`](../src/vortex_rdflib/pushdown/blocks.py#L91) then solves it by its kind's solver
-([`_SOLVERS`](../src/vortex_rdflib/pushdown/blocks.py#L834)). The result is a
+([`_SOLVERS`](../src/vortex_rdflib/pushdown/blocks.py#L833)). The result is a
 [`Relation`](../src/vortex_rdflib/pushdown/relation.py#L33): the variables it binds
 (its schema) and a body of codes, which is either
 
@@ -206,7 +210,7 @@ A consumer that stops early, such as a `LIMIT` or an `EXISTS` that found a
 match, never decodes the rows it did not read. Columns are turned into Python
 tuples one slice at a time, for the same reason, each slice followed by a check
 of the cancel token
-([`_column_rows`](../src/vortex_rdflib/pushdown/relation.py#L445)).
+([`_column_rows`](../src/vortex_rdflib/pushdown/relation.py#L458)).
 [`Store.triples`](../src/vortex_rdflib/store.py#L251), which rdflib's own
 evaluator calls for the nodes the hook leaves to it, reads and decodes its
 match in the same chunks.
@@ -358,7 +362,7 @@ the join from the pattern sizes:
      the result stays columnar. Other cases (several shared variables, a
      repeated variable as in `?x <p> ?x`, a filter still to apply in Python, a
      cross product) use the Python hash join
-     [`_join`](../src/vortex_rdflib/pushdown/relation.py#L371).
+     [`_join`](../src/vortex_rdflib/pushdown/relation.py#L355).
 
    A step tries its ways in order, one function each
    ([`_tiers`](../src/vortex_rdflib/pushdown/planner.py#L496)), until one joins
@@ -918,9 +922,9 @@ SELECT ?p (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p
   ([`_probe_counts`](../src/vortex_rdflib/pushdown/probes.py#L36)), with the
   pattern's code ranges narrowing it as they narrow a match; a side matched
   whole is tallied by the one variable it shares (`value_counts`,
-  [`_key_weights`](../src/vortex_rdflib/pushdown/blocks.py#L770)). The
+  [`_key_weights`](../src/vortex_rdflib/pushdown/blocks.py#L769)). The
   aggregate adds the weights. The join is a lazy group join's one-pattern
-  side ([`_join_side`](../src/vortex_rdflib/pushdown/blocks.py#L721)) or a
+  side ([`_join_side`](../src/vortex_rdflib/pushdown/blocks.py#L720)) or a
   BGP's last probe step
   ([`_probe_count_step`](../src/vortex_rdflib/pushdown/planner.py#L548)),
   under `GRAPH` and under a `FILTER` that leaves nothing to test on the rows.
@@ -970,7 +974,7 @@ for every left row. The hook usually solves each side once instead, and
 combines them on their shared variables:
 
 - **`OPTIONAL`**
-  ([`_solve_left_join`](../src/vortex_rdflib/pushdown/blocks.py#L472)): a hash left
+  ([`_solve_left_join`](../src/vortex_rdflib/pushdown/blocks.py#L471)): a hash left
   join ([`_left_join_rows`](../src/vortex_rdflib/pushdown/relation.py#L148)), which
   answers as SPARQL 1.1's `LeftJoin` does (§18.5). The optional group's
   `FILTER` is checked on each candidate pair, over what both sides bind. A
@@ -978,24 +982,26 @@ combines them on their shared variables:
   unbound. A left row that leaves a shared variable unbound (a `VALUES`
   table's `UNDEF`) is compatible with every right row on it (§18.3), and
   takes the right row's value.
-- **`MINUS`** ([`_solve_minus`](../src/vortex_rdflib/pushdown/blocks.py#L612)): an
+- **`MINUS`** ([`_solve_minus`](../src/vortex_rdflib/pushdown/blocks.py#L611)): an
   anti-join. When the sides share no variable (under `GRAPH ?g`, the graph
   column alone does not count), it follows rdflib's rule: with no outer
   bindings (the usual top-level case) nothing is removed; with outer bindings,
   everything is removed if the right side has any row (under `GRAPH ?g`, any
   row in the same graph).
 - **Group join** ([`_solve_join`](../src/vortex_rdflib/pushdown/blocks.py#L420)): a
-  hash join (`_join`). When rdflib would deduplicate the right side (a join it
-  does not evaluate lazily), so does the hook.
+  hash join (`_join`), which keeps both sides' duplicates, as SPARQL 1.1's
+  `Join` does (§18.5). A group join the block solver declines is joined over
+  its sides' solutions (see
+  [Sub-SELECTs and joins over solutions](#sub-selects-and-joins-over-solutions)).
 
 When the right side of an `OPTIONAL`, of a lazy group join or of an `EXISTS` is
-a single pattern, [`_plan_side`](../src/vortex_rdflib/pushdown/blocks.py#L659)
+a single pattern, [`_plan_side`](../src/vortex_rdflib/pushdown/blocks.py#L658)
 counts it first, only as far as the decision needs: up to the left relation's
 rows × `SETTINGS.probe_fanout` + 1
 ([`count_at_step`](../src/vortex_rdflib/pushdown/planner.py#L460)). It plans the
 join as a BGP's join step does
 ([`step_rule`](../src/vortex_rdflib/pushdown/planner.py#L473)), and
-[`_join_side`](../src/vortex_rdflib/pushdown/blocks.py#L721) joins it. If the left relation
+[`_join_side`](../src/vortex_rdflib/pushdown/blocks.py#L720) joins it. If the left relation
 is at least `SETTINGS.probe_fanout` times smaller than that count, the pattern
 is probed once per left row where each probe is a point lookup (with
 `_probe_join`, which also pads unmatched `OPTIONAL` rows), and keep-scanned
@@ -1007,7 +1013,7 @@ probes with counts capped at one row even where each would scan, unless a free
 variable takes two positions, which a count cannot test.
 
 An `OPTIONAL`'s condition is analysed before either side is solved
-([`_left_join_condition`](../src/vortex_rdflib/pushdown/blocks.py#L584)): a
+([`_left_join_condition`](../src/vortex_rdflib/pushdown/blocks.py#L583)): a
 condition no pair can pass pads every left row and leaves the right side
 unsolved, and one rdflib must evaluate (an `EXISTS` in it) hands the `OPTIONAL`
 back before any native work.
@@ -1032,8 +1038,11 @@ shapes, where the hook gives the specification's answer
 
 - a group-join key that an `OPTIONAL` may leave unbound, and an `OPTIONAL`
   whose right side may leave a shared variable unbound: an unbound value is
-  compatible with any, which a hash join cannot express
-  ([`_shared_key_ok`](../src/vortex_rdflib/pushdown/relation.py#L141));
+  compatible with any, which a hash join of relations cannot express
+  ([`_shared_key_ok`](../src/vortex_rdflib/pushdown/relation.py#L141)). A group
+  join of that kind that rdflib would not evaluate lazily is joined over its
+  sides' solutions instead (see
+  [Sub-SELECTs and joins over solutions](#sub-selects-and-joins-over-solutions));
 - an `OPTIONAL` under a binding rdflib substituted itself, in a part it
   evaluates and offers to the hook (a lazy join it solves, an `EXISTS` body),
   where the binding reaches the right side but not the left, or the condition
@@ -1051,6 +1060,106 @@ shapes, where the hook gives the specification's answer
   `OPTIONAL` or `EXISTS`, when its right side binds a variable of that row
   that its left side does not (rdflib matches it with the row's value), or
   when its sides share no variable (whether the row binds anything decides).
+
+## Sub-SELECTs and joins over solutions
+
+**Shape:** `ToMultiSet(p)` over a query rather than a `VALUES` table, for a
+sub-SELECT; and a `Join(p1, p2)` the block solver declines, where a side is a
+sub-SELECT, a `UNION`, a `BIND` or another node rdflib evaluates.
+
+```sparql
+SELECT ?offer ?avg WHERE {
+  ?offer <product> ?product ; <price> ?price .
+  { SELECT ?product (AVG(?price) AS ?avg)
+    WHERE { ?o <product> ?product ; <price> ?price }
+    GROUP BY ?product }
+}
+```
+
+SPARQL evaluates a sub-SELECT bottom-up (§18.2.1): the variables it does not
+project are private to it, and the group around it joins its solutions on
+those it does. rdflib solves the right side of a lazy join, of an `OPTIONAL`
+and an `EXISTS` body once per row, with the row's bindings in the context, so
+a sub-SELECT there sees all of them, its private variables included: above,
+each offer's average would cover that offer's own price alone.
+
+- **Sub-SELECT**
+  ([`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L44)): solved
+  once per query and active graph, in a context that keeps only the query's
+  `initBindings` ([`_alone`](../src/vortex_rdflib/pushdown/subselect.py#L87)).
+  Each evaluation rdflib asks for is answered with the solutions compatible
+  with the context's bindings of the variables the sub-SELECT projects: the
+  rows a join with the context's row keeps. The first evaluation reads the
+  solutions as rdflib makes them
+  ([`_Solved.streamed`](../src/vortex_rdflib/pushdown/subselect.py#L129)), so
+  a sub-SELECT evaluated once is streamed, and keeps them in the query's
+  scope once it has read them to their end. The later evaluations read the
+  kept solutions, through an index on the projected variables the context
+  binds, built on first use. A first evaluation left before its end (an outer
+  `LIMIT`, an `EXISTS` that found its row) keeps nothing, and the next one
+  solves the sub-SELECT whole. Under `GRAPH ?g`, rdflib makes each named
+  graph active in turn, and the sub-SELECT is solved once in each.
+- **Join over solutions**
+  ([`_eval_join`](../src/vortex_rdflib/pushdown/solution_joins.py#L38)): a
+  `Join` the block solver declines, where rdflib would solve each side once (a
+  join it does not evaluate lazily) or the right side is a sub-SELECT. Each
+  side is solved once, through `evalPart`, so the parts the hook answers below
+  it are still pushed down. The right side's solutions are held, and the left
+  side's are streamed and hash-joined into them
+  ([`_join_solutions`](../src/vortex_rdflib/pushdown/solution_joins.py#L210)),
+  duplicates kept on both sides. rdflib puts the right side of such a join in
+  a `set()` and checks every left row against every right row.
+- **Narrowed join**
+  ([`_narrowed_join`](../src/vortex_rdflib/pushdown/solution_joins.py#L100)):
+  where the right side of such a join (not a lazy one) is one-pattern BGPs
+  alone, through `UNION`s, each pattern is matched only for the keys the left
+  rows bind. The patterns are counted first, in the active graph, and the
+  left side is read up to as many rows as the right side has per pattern.
+  Each pattern is then joined, by the block solver, with a `VALUES` table of
+  the left rows' distinct terms for its variables that every row binds to an
+  IRI ([`_left_keys`](../src/vortex_rdflib/pushdown/solution_joins.py#L163)),
+  and the rows the patterns give are hash-joined as above.
+  - A literal or blank-node key, a key some row leaves unbound, and a
+    variable the query binds narrow nothing. A pattern with no key left is
+    matched whole.
+  - Past the cap, the whole right side is solved and hash-joined, the left
+    rows already read included. An empty right side reads no left row.
+  - The query trace records the decision as a `join_right_narrowed` event.
+  - On BSBM BI 10K, Q6's right side is four rating patterns holding 280,111
+    rows. Narrowed to one producer's 643 reviews, they give 1,838 rows, and
+    the instance takes 0.41 s instead of 1.55 s.
+
+rdflib carries some unbound variables as `None` (a `GROUP BY` key that the
+group's pattern never binds), which its join compares as a term. The hash join
+treats `None` as unbound: compatible with any term, and never replacing one in
+the merged row. Where both rows bind a variable, the merged row takes the
+right row's term, as rdflib's join does, or for a lazy join the left row's, as
+rdflib's lazy join does; the two terms are equal.
+
+rdflib's own evaluator departs from the specification on these shapes, where
+the hook gives the specification's answer
+([`tests/divergences.py`](../tests/divergences.py) lists the corpus queries):
+
+- a join it does not evaluate lazily drops the duplicates of its right side:
+  in `{ ?x <p> ?y . { ?x <q> ?z } } { { ?x <r> ?w } UNION { ?x <r> ?w } }`,
+  each row comes once, where SPARQL yields it twice;
+- a join on a `GROUP BY` key that a sub-SELECT never binds matches no row
+  that binds it, where SPARQL leaves the key unbound and joins every row;
+- a sub-SELECT on the right of a lazy join or of an `OPTIONAL` is solved
+  under each row's bindings: its aggregates count the row's solutions alone,
+  its `LIMIT` is applied per row, and a variable it does not project narrows
+  it.
+
+A sub-SELECT in an `EXISTS` body is answered from its solutions too, so its
+private variables stay private there, as Oxigraph keeps them; rdflib binds
+them from the row. SPARQL 1.1 defines `EXISTS` by substituting the row's
+values into its pattern (§18.6), which does not say whether a sub-SELECT's
+private variables are substituted.
+
+**Left to rdflib.** A lazy join the block solver declines whose right side is
+not a sub-SELECT (a `UNION`, a `BIND`) stays rdflib's: it solves the right
+side once per left row, under that row's bindings. So does a `ToMultiSet`
+whose shape is not rdflib's translation of a sub-SELECT.
 
 ## FILTER (NOT) EXISTS
 
@@ -1239,7 +1348,8 @@ Nothing a query computes about terms outlives it
 ([`query_scope`](../src/vortex_rdflib/query_scope.py)). The decoded terms,
 the literal alias classes of `DISTINCT` and `COUNT`, the negative codes of
 constants outside the dictionary, and whether a blank node names a graph all
-live in the query's scope. That scope is a `ContextVar`:
+live in the query's scope, as do the solutions of each sub-SELECT, one set
+per active graph ([Sub-SELECTs and joins over solutions](#sub-selects-and-joins-over-solutions)). That scope is a `ContextVar`:
 [`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L104) opens it when rdflib
 offers the query node, and it stays current around each step of a lazy result
 ([`_scoped_iterator`](../src/vortex_rdflib/pushdown/hook.py#L173)). It is dropped
@@ -1312,9 +1422,11 @@ field of `vortex_rdflib.settings.SETTINGS`, read when each decision is made.
 ## Tests
 
 The tests check that the hook never changes an answer, except where rdflib
-and SPARQL 1.1 disagree ([SPARQL semantics](#sparql-semantics), and the
+and SPARQL 1.1 disagree ([SPARQL semantics](#sparql-semantics), the
 `OPTIONAL` shapes under
-[OPTIONAL, MINUS and group joins](#optional-minus-and-group-joins)):
+[OPTIONAL, MINUS and group joins](#optional-minus-and-group-joins), and the
+shapes under
+[Sub-SELECTs and joins over solutions](#sub-selects-and-joins-over-solutions)):
 
 - [`tests/test_filter_spec.py`](../tests/test_filter_spec.py) checks those
   answers: a table of the cases where rdflib and the specification part ways,
@@ -1326,8 +1438,9 @@ and SPARQL 1.1 disagree ([SPARQL semantics](#sparql-semantics), and the
   results — on the corpus queries where rdflib breaks SPARQL 1.1, with rdflib's
   answer corrected by the rows the specification drops or adds
   ([`RDFLIB_DIVERGES`](../tests/divergences.py), each with its reason and the
-  operator it is about, a `FILTER` or an `OPTIONAL`; a forcing that leaves that
-  operator to rdflib expects rdflib's answer). It covers file-backed and in-memory stores, stores with each
+  operator it is about: a `FILTER`, an `OPTIONAL`, a group join or a
+  sub-SELECT; a forcing that leaves that operator to rdflib expects rdflib's
+  answer). It covers file-backed and in-memory stores, stores with each
   secondary index, and every code path forced on its own (file-backed): probe
   joins only, batched probes only, basic graph patterns only, the generic
   FILTER route only, and no native filters. File-backed and in memory, it also
@@ -1335,7 +1448,7 @@ and SPARQL 1.1 disagree ([SPARQL semantics](#sparql-semantics), and the
   it; the same with pieces of one and of three rows, which streams every last
   step that shares one variable; and keep-scans for every join step that
   shares a variable. Each forcing is one row of a table,
-  [`FORCINGS`](../tests/pushdown/test_pushdown.py#L105): the settings it overrides and
+  [`FORCINGS`](../tests/pushdown/test_pushdown.py#L114): the settings it overrides and
   the corpora and stores it runs over. A test checks in the trace that each of
   these forcings reaches its path.
 - [`tests/pushdown/test_pushdown_optional.py`](../tests/pushdown/test_pushdown_optional.py)
@@ -1343,6 +1456,16 @@ and SPARQL 1.1 disagree ([SPARQL semantics](#sparql-semantics), and the
   `VALUES` table on the left, an `UNDEF` in it, a condition reading a left
   variable) against Oxigraph, file-backed and in memory, and that the shapes
   left to rdflib go back to it.
+- [`tests/pushdown/test_pushdown_solution_joins.py`](../tests/pushdown/test_pushdown_solution_joins.py)
+  checks the shapes of
+  [Sub-SELECTs and joins over solutions](#sub-selects-and-joins-over-solutions)
+  that rdflib answers against the specification, against Oxigraph,
+  file-backed and in memory; that a sub-SELECT is solved once per query and
+  active graph, under the query's `initBindings`, streamed when it is
+  evaluated once, and dropped with the query's scope; that a right side of
+  patterns is narrowed to the left side's keys where they are few enough, and
+  which keys narrow it; and the hash join against a nested loop over random
+  solutions with unbound values, and its cancel checks.
 - [`tests/support.py`](../tests/support.py) holds what the test modules share:
   [`both_ways`](../tests/support.py#L48), the trace reader, and the spies over
   the native store and its term dictionary.
@@ -1411,9 +1534,13 @@ and SPARQL 1.1 disagree ([SPARQL semantics](#sparql-semantics), and the
 
 ## What stays with rdflib
 
-- `UNION`, `BIND`, sub-queries and `SERVICE`. rdflib evaluates these nodes and
-  offers the nodes below them to the hook, so each `UNION` branch is still
-  pushed down.
+- `UNION`, `BIND` and `SERVICE`. rdflib evaluates these nodes and offers the
+  nodes below them to the hook, so each `UNION` branch is still pushed down,
+  and a `UNION` of one-pattern BGPs on the right of a join rdflib solves side
+  by side is narrowed to the left side's keys. rdflib solves a sub-query too,
+  but once per query and active graph: the hook answers each evaluation from
+  its solutions (see
+  [Sub-SELECTs and joins over solutions](#sub-selects-and-joins-over-solutions)).
 - Property paths and RDF-star patterns.
 - The patterns of a BGP that a join over the pair budget leaves (tier 3):
   rdflib's `evalBGP` joins them into each row of the relation so far, where

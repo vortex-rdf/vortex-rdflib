@@ -17,7 +17,7 @@ from vortex_rdf import Cancelled
 from .. import query_scope, settings, trace
 from ..cancel import CANCEL_TOKEN
 from ..settings import SETTINGS
-from . import aggregate, blocks, head
+from . import aggregate, blocks, head, solution_joins, subselect
 
 _EVAL_KEY = "vortex_rdflib_bgp"
 
@@ -27,10 +27,10 @@ _EVAL_KEY = "vortex_rdflib_bgp"
 _HANDLERS: dict[str, Callable] = {
     "BGP": blocks._eval_block_node,
     "Filter": blocks._eval_filter,
-    "Join": blocks._eval_block_node,
+    "Join": solution_joins._eval_join,
     "LeftJoin": blocks._eval_block_node,
     "Minus": blocks._eval_block_node,
-    "ToMultiSet": blocks._eval_block_node,
+    "ToMultiSet": subselect._eval_multiset,
     "Graph": blocks._eval_block_node,
     "Project": head._eval_head,
     "Slice": head._eval_head,
