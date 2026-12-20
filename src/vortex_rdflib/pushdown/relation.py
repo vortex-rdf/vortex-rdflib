@@ -268,11 +268,52 @@ def _cols_to_rows(cols) -> list:
 def _hash_kind(left: "Relation", right: "Relation") -> str:
     """How :func:`_hash_join` joins two relations: ``"hash_columns"`` —
     columns out (:func:`_join_columns`) — when both bodies are columnar and
-    share exactly one variable, ``"hash_rows"`` (:func:`_join`) otherwise."""
+    share exactly one variable, ``"hash_rows"`` (:func:`_join`) otherwise.
+    A step turns a row side into columns first where it can
+    (:func:`_columnar_sides`)."""
     if left.cols is None or right.cols is None:
         return "hash_rows"
     shared = [v for v in right.schema if v in left.schema]
     return "hash_columns" if len(shared) == 1 else "hash_rows"
+
+
+def _columnar_sides(left: "Relation", right: "Relation") -> tuple["Relation", "Relation"]:
+    """The two sides of a hash join, with each row side turned into native
+    columns (:func:`_as_columns`) when the join can then run columnar: the
+    sides share exactly one variable and every row side converts. Otherwise
+    the two sides as given, for the row join.
+
+    A probe step's rows and a pattern that repeats a variable are rows.
+    Joined as columns, the step pairs them natively (``join_indices`` and
+    ``take``, GIL released) where the row join builds a Python tuple per
+    pair, and its relation stays columnar for the steps after it."""
+    if left.cols is not None and right.cols is not None:
+        return left, right
+    if sum(v in left.schema for v in right.schema) != 1:
+        return left, right
+    as_left = left if left.cols is not None else _as_columns(left)
+    if as_left is None:
+        return left, right
+    as_right = right if right.cols is not None else _as_columns(right)
+    if as_right is None:
+        return left, right
+    return as_left, as_right
+
+
+def _as_columns(rel: "Relation") -> "Relation | None":
+    """A row body as native columns, one ``U64Column`` per schema entry, the
+    relation otherwise as it was. ``None`` where columns cannot hold it: an
+    empty or weighted body, row predicates or patterns rdflib still finishes,
+    a variable that may be unbound (``None``), and a code outside the
+    dictionary (negative), which ``U64Column`` refuses."""
+    rows = rel.rows
+    if not rows or rel.nullable or rel.preds or rel.rest or rel.weights is not None:
+        return None
+    try:
+        cols = tuple(memoryview(U64Column(col)).cast("Q") for col in zip(*rows, strict=True))
+    except (OverflowError, TypeError):
+        return None
+    return replace(rel, cols=cols, rows=None)
 
 
 def _hash_join(left: "Relation", right: "Relation") -> tuple["Relation", int | None]:

@@ -108,12 +108,13 @@ def test_a_row_step_counts_its_first_shared_variable(monkeypatch):
 
 def test_small_joins_make_no_count(graph, monkeypatch, capsys):
     """Every join step of this module's queries has a product far within the
-    default budget: none counts its pairs, whatever its strategy."""
+    default budget: none counts its pairs, whatever its strategy — the twin's
+    step, on two shared variables, joining rows."""
     monkeypatch.setattr(SETTINGS, "pair_budget", 1 << 24)
     monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
     register_sparql_pushdown()
     capsys.readouterr()
-    for sparql in (STAR, CHAIN, FAN):
+    for sparql in (STAR, CHAIN, FAN, TWIN):
         run(graph, sparql)
     steps = _fields(trace_events(capsys.readouterr().err), "bgp_join_step_complete")
     assert {step["strategy"] for step in steps} == {"hash_columns", "hash_rows", "probe"}
