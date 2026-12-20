@@ -82,7 +82,7 @@ current around each of its steps
 | --- | --- |
 | `SelectQuery`, `AskQuery`, `ConstructQuery`, `DescribeQuery`, offered first, with no scope current | [`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L104): opens the query's scope, then hands the node back to rdflib's `evalPart`, which offers it again |
 | `BGP`, `Filter`, `LeftJoin`, `Minus`, `Graph` | [`_eval_block_node`](../src/vortex_rdflib/pushdown/blocks.py#L24) |
-| `Join` | [`_eval_join`](../src/vortex_rdflib/pushdown/solution_joins.py#L33): a block, else the join of its sides' solutions |
+| `Join` | [`_eval_join`](../src/vortex_rdflib/pushdown/solution_joins.py#L38): a block, else the join of its sides' solutions |
 | `ToMultiSet` | [`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L44): a `VALUES` table as a block, a sub-SELECT from its solutions |
 | `Project`, `Slice`, `Distinct`, `OrderBy` | [`_eval_head`](../src/vortex_rdflib/pushdown/head.py#L72) |
 | `AggregateJoin` | [`_eval_aggregate`](../src/vortex_rdflib/pushdown/aggregate.py#L20) |
@@ -1100,15 +1100,34 @@ each offer's average would cover that offer's own price alone.
   solves the sub-SELECT whole. Under `GRAPH ?g`, rdflib makes each named
   graph active in turn, and the sub-SELECT is solved once in each.
 - **Join over solutions**
-  ([`_eval_join`](../src/vortex_rdflib/pushdown/solution_joins.py#L33)): a
+  ([`_eval_join`](../src/vortex_rdflib/pushdown/solution_joins.py#L38)): a
   `Join` the block solver declines, where rdflib would solve each side once (a
   join it does not evaluate lazily) or the right side is a sub-SELECT. Each
   side is solved once, through `evalPart`, so the parts the hook answers below
   it are still pushed down. The right side's solutions are held, and the left
   side's are streamed and hash-joined into them
-  ([`_join_solutions`](../src/vortex_rdflib/pushdown/solution_joins.py#L62)),
+  ([`_join_solutions`](../src/vortex_rdflib/pushdown/solution_joins.py#L210)),
   duplicates kept on both sides. rdflib puts the right side of such a join in
   a `set()` and checks every left row against every right row.
+- **Narrowed join**
+  ([`_narrowed_join`](../src/vortex_rdflib/pushdown/solution_joins.py#L100)):
+  where the right side of such a join (not a lazy one) is one-pattern BGPs
+  alone, through `UNION`s, each pattern is matched only for the keys the left
+  rows bind. The patterns are counted first, in the active graph, and the
+  left side is read up to as many rows as the right side has per pattern.
+  Each pattern is then joined, by the block solver, with a `VALUES` table of
+  the left rows' distinct terms for its variables that every row binds to an
+  IRI ([`_left_keys`](../src/vortex_rdflib/pushdown/solution_joins.py#L163)),
+  and the rows the patterns give are hash-joined as above.
+  - A literal or blank-node key, a key some row leaves unbound, and a
+    variable the query binds narrow nothing. A pattern with no key left is
+    matched whole.
+  - Past the cap, the whole right side is solved and hash-joined, the left
+    rows already read included. An empty right side reads no left row.
+  - The query trace records the decision as a `join_right_narrowed` event.
+  - On BSBM BI 10K, Q6's right side is four rating patterns holding 280,111
+    rows. Narrowed to one producer's 643 reviews, they give 1,838 rows, and
+    the instance takes 0.41 s instead of 1.55 s.
 
 rdflib carries some unbound variables as `None` (a `GROUP BY` key that the
 group's pattern never binds), which its join compares as a term. The hash join
@@ -1443,9 +1462,10 @@ shapes under
   that rdflib answers against the specification, against Oxigraph,
   file-backed and in memory; that a sub-SELECT is solved once per query and
   active graph, under the query's `initBindings`, streamed when it is
-  evaluated once, and dropped with the query's scope; and the hash join
-  against a nested loop over random solutions with unbound values, and its
-  cancel checks.
+  evaluated once, and dropped with the query's scope; that a right side of
+  patterns is narrowed to the left side's keys where they are few enough, and
+  which keys narrow it; and the hash join against a nested loop over random
+  solutions with unbound values, and its cancel checks.
 - [`tests/support.py`](../tests/support.py) holds what the test modules share:
   [`both_ways`](../tests/support.py#L48), the trace reader, and the spies over
   the native store and its term dictionary.
@@ -1515,9 +1535,11 @@ shapes under
 ## What stays with rdflib
 
 - `UNION`, `BIND` and `SERVICE`. rdflib evaluates these nodes and offers the
-  nodes below them to the hook, so each `UNION` branch is still pushed down.
-  rdflib solves a sub-query too, but once per query and active graph: the
-  hook answers each evaluation from its solutions (see
+  nodes below them to the hook, so each `UNION` branch is still pushed down,
+  and a `UNION` of one-pattern BGPs on the right of a join rdflib solves side
+  by side is narrowed to the left side's keys. rdflib solves a sub-query too,
+  but once per query and active graph: the hook answers each evaluation from
+  its solutions (see
   [Sub-SELECTs and joins over solutions](#sub-selects-and-joins-over-solutions)).
 - Property paths and RDF-star patterns.
 - The patterns of a BGP that a join over the pair budget leaves (tier 3):

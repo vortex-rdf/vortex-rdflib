@@ -1,7 +1,8 @@
 """Joins over rdflib's solutions and sub-SELECTs: a group join the block
 solver declines is hash-joined over its sides' solutions, duplicates kept and
 an unbound value carried as ``None`` compatible with any term
-(vortex-rdflib#44); a sub-SELECT is solved once per query and active graph,
+(vortex-rdflib#44), a right side of patterns alone narrowed first to the
+left side's keys; a sub-SELECT is solved once per query and active graph,
 on its own, and joined on the variables it projects (vortex-rdflib#45).
 rdflib's evaluator departs from SPARQL 1.1 on both, so the answers are
 checked against Oxigraph's."""
@@ -227,6 +228,166 @@ def test_a_lazy_join_of_patterns_stays_rdflibs(quads_file, monkeypatch, capsys):
         { { ?offer <http://ex/product> ?q } UNION { ?q <http://ex/country> ?offer } } }"""
     assert _rows(dataset, sparql) == oracle.query_rows(DATA, sparql)
     assert _events(capsys, "join_over_solutions") == []
+
+
+#: Joins the hook narrows: rdflib would solve each side once, and the right
+#: side is one-pattern BGPs or a UNION of them, so it is matched only for
+#: the keys the left rows bind.
+NARROWED_SHAPES = {
+    # A key the store does not hold narrows its pattern to no row.
+    "foreign-key": """SELECT ?offer ?x WHERE {
+        { { ?offer <http://ex/product> <http://ex/q> . { ?offer <http://ex/price> ?price } }
+          UNION { BIND(<http://ex/nothing> AS ?offer) } }
+        { ?offer <http://ex/price> ?x } UNION { ?offer <http://ex/product> ?x } }""",
+    # A literal key, and a variable the left side does not bind, narrow
+    # nothing: those patterns are matched whole.
+    "literal-key": """SELECT ?offer ?other WHERE {
+        { { ?offer <http://ex/price> ?x . { ?offer <http://ex/product> <http://ex/q> } }
+          UNION { BIND(5 AS ?x) } }
+        { ?other <http://ex/price> ?x } UNION { ?other <http://ex/price> ?x } }""",
+    # Nor does a key rdflib carries as None (a GROUP BY key never bound).
+    "unbound-key": """SELECT ?product ?c WHERE {
+        { { SELECT ?country ?product WHERE { ?o <http://ex/product> ?product ; <http://ex/price> 5 }
+            GROUP BY ?country ?product }
+          ?o2 <http://ex/product> ?product }
+        { ?c <http://ex/country> ?country } UNION { ?c <http://ex/country> ?country } }""",
+    "two-keys": """SELECT ?offer ?product WHERE {
+        { { ?offer <http://ex/product> ?product . { ?offer <http://ex/price> 5 } }
+          UNION { BIND(<http://ex/o1> AS ?offer) BIND(<http://ex/q> AS ?product) } }
+        { ?offer <http://ex/product> ?product } UNION { ?offer <http://ex/product> ?product } }""",
+    "empty-right": """SELECT ?offer WHERE {
+        { ?offer <http://ex/price> ?price . { ?offer <http://ex/product> ?p } }
+        { ?offer <http://ex/nothing> ?x } UNION { ?offer <http://ex/nothing> ?x } }""",
+    "named-graph": """SELECT ?s ?v ?w WHERE { GRAPH <http://ex/g2> {
+        { ?s <http://ex/score> ?v . { ?s <http://ex/score> ?v } }
+        { ?s <http://ex/score> ?w } UNION { ?s <http://ex/score> ?w } } }""",
+    # More left rows than the right side has rows per pattern: not narrowed.
+    "over-the-cap": """SELECT ?offer ?c WHERE {
+        { ?offer <http://ex/price> ?price . { ?offer <http://ex/product> ?p } }
+        { ?c <http://ex/country> ?k } UNION { ?c <http://ex/nothing> ?k } }""",
+    # The left rows read before the cap are joined once, though rdflib
+    # gives a UNION's solutions as a list.
+    "over-the-cap-union": """SELECT ?offer ?x WHERE {
+        { { ?offer <http://ex/price> ?price . { ?offer <http://ex/product> ?p } }
+          UNION { BIND(<http://ex/nothing> AS ?offer) } }
+        { ?offer <http://ex/price> ?x } UNION { ?offer <http://ex/product> ?x } }""",
+}
+
+#: Whether each shape is narrowed, and the keys its patterns are matched for.
+NARROWED_PATHS = {
+    "foreign-key": (True, 4),
+    "literal-key": (True, 0),
+    "unbound-key": (True, 0),
+    "two-keys": (True, 4),
+    "empty-right": (True, 0),
+    "named-graph": (True, 4),
+    "over-the-cap": (False, 0),
+    "over-the-cap-union": (False, 0),
+}
+
+NARROWED_GRAPH_VARIABLE = """SELECT ?g ?s ?v ?w WHERE { GRAPH ?g {
+    { ?s <http://ex/score> ?v . { ?s <http://ex/score> ?v } }
+    { ?s <http://ex/score> ?w } UNION { ?s <http://ex/score> ?w } } }"""
+
+
+@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
+@pytest.mark.parametrize("sparql", NARROWED_SHAPES.values(), ids=NARROWED_SHAPES.keys())
+def test_a_narrowed_join_answers_as_sparql_does(quads_file, in_memory, sparql):
+    assert _rows(_dataset(quads_file, in_memory), sparql) == oracle.query_rows(DATA, sparql)
+
+
+@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
+def test_a_join_is_narrowed_in_each_named_graph(quads_file, in_memory):
+    """Under ``GRAPH ?g`` the right side is counted and matched in the
+    graph rdflib made active, each row twice for the UNION's two copies."""
+    a, b = "<http://ex/a>", "<http://ex/b>"
+    g1, g2 = "<http://ex/g1>", "<http://ex/g2>"
+    expected = sorted(
+        [(g1, a, _integer(v), _integer(w)) for v in (1, 2) for w in (1, 2)] * 2
+        + [(g2, a, _integer(3), _integer(3)), (g2, b, _integer(4), _integer(4))] * 2
+    )
+    assert _rows(_dataset(quads_file, in_memory), NARROWED_GRAPH_VARIABLE) == expected
+
+
+def _narrowing(trace: list[dict]) -> dict:
+    (event,) = [event for event in trace if event["event"] == "join_right_narrowed"]
+    fields = ("narrowed", "leaves", "keys", "left_rows", "right_rows", "right_total")
+    return {name: event[name] for name in fields}
+
+
+@pytest.mark.parametrize("shape", NARROWED_PATHS.keys())
+def test_each_narrowed_shape_takes_its_path(quads_file, monkeypatch, capsys, shape):
+    dataset = _dataset(quads_file)
+    _traced(monkeypatch, capsys)
+    _rows(dataset, NARROWED_SHAPES[shape])
+    narrowing = _narrowing(captured_trace(capsys))
+    assert (narrowing["narrowed"], narrowing["keys"]) == NARROWED_PATHS[shape]
+
+
+def test_a_right_side_of_patterns_is_narrowed_to_the_left_keys(quads_file, monkeypatch, capsys):
+    """Of the six rows the right side holds, each pattern is matched for
+    the one offer the left side binds: two rows, and no hash join over the
+    whole right side."""
+    dataset = _dataset(quads_file)
+    _traced(monkeypatch, capsys)
+    sparql = """SELECT ?offer ?x WHERE {
+        { ?offer <http://ex/product> <http://ex/q> . { ?offer <http://ex/price> ?price } }
+        { ?offer <http://ex/price> ?x } UNION { ?offer <http://ex/product> ?x } }"""
+    assert _rows(dataset, sparql) == oracle.query_rows(DATA, sparql)
+    trace = captured_trace(capsys)
+    assert _narrowing(trace) == {
+        "narrowed": True,
+        "leaves": 2,
+        "keys": 2,
+        "left_rows": 1,
+        "right_rows": 2,
+        "right_total": 6,
+    }
+    assert [event for event in trace if event["event"] == "join_over_solutions"] == []
+
+
+def test_a_left_side_over_the_cap_joins_the_whole_right_side(quads_file, monkeypatch, capsys):
+    """The right side's two patterns hold one row: past one left row per
+    pattern, narrowing would cost more than the whole right side, which is
+    hash-joined as any other."""
+    dataset = _dataset(quads_file)
+    _traced(monkeypatch, capsys)
+    _rows(dataset, NARROWED_SHAPES["over-the-cap"])
+    trace = captured_trace(capsys)
+    narrowing = _narrowing(trace)
+    assert (narrowing["narrowed"], narrowing["left_rows"], narrowing["right_total"]) == (
+        False,
+        1,
+        1,
+    )
+    joined = [event for event in trace if event["event"] == "join_over_solutions"]
+    assert [event["right_rows"] for event in joined] == [1]
+
+
+def test_an_empty_right_side_reads_no_left_row(quads_file, monkeypatch, capsys):
+    dataset = _dataset(quads_file)
+    _traced(monkeypatch, capsys)
+    assert _rows(dataset, NARROWED_SHAPES["empty-right"]) == []
+    narrowing = _narrowing(captured_trace(capsys))
+    assert (narrowing["left_rows"], narrowing["right_total"]) == (0, 0)
+
+
+def test_a_variable_the_query_binds_does_not_narrow(quads_file):
+    """A variable the query's initBindings bind is a constant of the right
+    side's patterns, matched as rdflib matches it."""
+    dataset = _dataset(quads_file)
+    sparql = """SELECT ?offer ?x WHERE {
+        { ?offer <http://ex/price> ?price . { ?offer <http://ex/product> ?p } }
+        { ?offer <http://ex/price> ?x } UNION { ?offer <http://ex/product> ?x } }"""
+    bindings = {"offer": URIRef("http://ex/o1")}
+    with_pushdown = _rows(dataset, sparql, initBindings=bindings)
+    unregister_sparql_pushdown()
+    try:
+        without = _rows(dataset, sparql, initBindings=bindings)
+    finally:
+        register_sparql_pushdown()
+    o1 = "<http://ex/o1>"
+    assert with_pushdown == without == [(o1, _integer(10)), (o1, "<http://ex/p>")]
 
 
 def test_init_bindings_reach_a_sub_select(quads_file):
