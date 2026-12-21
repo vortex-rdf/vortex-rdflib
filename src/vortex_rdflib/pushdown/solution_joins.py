@@ -7,15 +7,20 @@ rdflib joins such a node one of two ways; ``algebra.analyse`` makes a Join
 lazy where no Join, Slice or Distinct is below it. A lazy join solves its
 right side once per left row, with the row bound: the hook leaves that to
 rdflib, unless the right side is a sub-SELECT, which SPARQL solves once on
-its own (:mod:`.subselect`), so that the join is the one below. Otherwise
-rdflib solves each side once and checks every left row against every right
-row (``evalutils._join``), with the right side in a ``set()``: a nested
-loop, and the specification's duplicates dropped. The hook solves each side
-once too, through ``evalPart``, so the parts it answers are still pushed
-down, keeps the right side as a list, and hash-joins the left rows into it
-(:func:`_join_solutions`). A right side made of one-pattern BGPs alone,
-through UNIONs, is matched only for the keys the left rows bind, where they
-are fewer than its rows per pattern (:func:`_narrowed_join`).
+its own (:mod:`.subselect`), so that the join is the one below, or
+one-pattern BGPs alone, whose solutions under a row are their join with it.
+Otherwise rdflib solves each side once and checks every left row against
+every right row (``evalutils._join``), with the right side in a ``set()``:
+a nested loop, and the specification's duplicates dropped. The hook solves
+each side once too, through ``evalPart``, so the parts it answers are still
+pushed down, keeps the right side as a list, and hash-joins the left rows
+into it (:func:`_join_solutions`). A right side made of one-pattern BGPs
+alone, through UNIONs, is matched only for the keys the left rows bind,
+where they are fewer than its rows per pattern (:func:`_narrowed_join`); a
+lazy join's, for the keys of a batch of left rows at a time
+(:func:`_lazy_narrowed_join`), and a batch that binds a pattern's variable
+to a literal or a blank node is joined row by row, as rdflib's lazy join
+does.
 """
 
 from collections.abc import Iterator
@@ -29,6 +34,7 @@ from rdflib.term import Literal, URIRef, Variable
 from .. import trace
 from ..cancel import check_cancelled
 from ..nodes import field, term_class
+from ..settings import SETTINGS
 from . import algebra, blocks, matching, solutions, subselect
 
 #: Left rows joined between two checks of the query's cancel token.
@@ -40,8 +46,9 @@ def _eval_join(ctx, store, part):
     rdflib would solve each side once, or the right side is a sub-SELECT —
     the hash join of the sides' solutions, the right side's solved first and
     held, the left side's streamed; a right side of patterns alone is
-    narrowed to the left side's keys first (:func:`_narrowed_join`). A lazy
-    join of any other right side stays rdflib's."""
+    narrowed to the left side's keys first (:func:`_narrowed_join`), a lazy
+    join's a batch of left rows at a time (:func:`_lazy_narrowed_join`). A
+    lazy join of any other right side stays rdflib's."""
     try:
         return blocks._eval_block_node(ctx, store, part)
     except NotImplementedError:
@@ -49,10 +56,13 @@ def _eval_join(ctx, store, part):
     p1, p2 = field(part, "p1"), field(part, "p2")
     lazy = bool(field(part, "lazy"))
     if not subselect.is_subselect(p2):
-        if lazy:
-            raise NotImplementedError
         leaves = _pattern_leaves(p2)
-        if leaves is not None:
+        if leaves is None:
+            if lazy:
+                raise NotImplementedError
+        elif lazy:
+            return _lazy_narrowed_join(ctx, store, p1, p2, leaves)
+        else:
             return _narrowed_join(ctx, store, p1, p2, leaves)
     return _hash_join(ctx, p1, p2, lazy)
 
@@ -60,6 +70,15 @@ def _eval_join(ctx, store, part):
 def _hash_join(ctx, p1, p2, lazy: bool, left: Iterator | None = None) -> Iterator:
     """The right side's solutions, solved and held, joined with the left
     side's (``left``, where its first rows were read already), streamed."""
+    right = _solved(ctx, p1, p2, lazy)
+    if not right:
+        _close(left)
+        return iter(())
+    return _join_solutions(ctx, evalPart(ctx, p1) if left is None else left, right, left_wins=lazy)
+
+
+def _solved(ctx, p1, p2, lazy: bool) -> list:
+    """A join's right side ``p2``, solved once, its solutions held."""
     started = trace.stopwatch()
     right = list(evalPart(ctx, p2))
     trace.event(
@@ -70,10 +89,7 @@ def _hash_join(ctx, p1, p2, lazy: bool, left: Iterator | None = None) -> Iterato
         right_rows=len(right),
         elapsed_ns=started(),
     )
-    if not right:
-        _close(left)
-        return iter(())
-    return _join_solutions(ctx, evalPart(ctx, p1) if left is None else left, right, left_wins=lazy)
+    return right
 
 
 def _pattern_leaves(node) -> list | None:
@@ -107,7 +123,8 @@ def _narrowed_join(ctx, store, p1, p2, leaves: list) -> Iterator:
     narrowing could cost more than the whole right side, which is solved
     and hash-joined as any other (:func:`_hash_join`), the rows read
     included. Otherwise each pattern is joined, by the block solver, with a
-    VALUES table of the distinct keys (:func:`_left_keys`); a pattern no key
+    VALUES table of the distinct keys (:func:`_left_keys`), and probed for
+    them where it is far larger (:func:`_leaf_rows`); a pattern no key
     narrows is solved whole. The rows the patterns give are those of the
     right side the left rows can join, duplicates kept, in the UNION's
     order. An empty right side reads no left row."""
@@ -127,6 +144,7 @@ def _narrowed_join(ctx, store, p1, p2, leaves: list) -> Iterator:
         trace.event(
             "join_right_narrowed",
             narrowed=narrowed,
+            lazy=False,
             leaves=len(leaves),
             keys=keys,
             left_rows=len(buffered),
@@ -151,6 +169,169 @@ def _narrowed_join(ctx, store, p1, p2, leaves: list) -> Iterator:
     if not right:
         return iter(())
     return _join_solutions(ctx, iter(buffered), right, left_wins=False)
+
+
+def _lazy_narrowed_join(ctx, store, p1, p2, leaves: list) -> Iterator:
+    """A lazy join whose right side is the one-pattern BGPs ``leaves``
+    (through UNIONs). rdflib solves that side once per left row, with the
+    row bound, which for patterns alone gives their join with the row: the
+    left rows are read in batches instead (:func:`_batched`), each joined
+    with the patterns matched for its keys.
+
+    The patterns are counted first, in the active graph; a pattern the
+    pushdown cannot count leaves the join to rdflib. An empty right side
+    reads no left row."""
+    scope = algebra._active_scope(ctx, store)
+    counts: dict = {}
+    total = sum(_leaf_count(ctx, store, leaf, scope, counts) for leaf in leaves)
+    if not total:
+        _trace_batch(0, leaves, 0, [], narrowed=True, right_rows=0)
+        return iter(())
+    return _batched(ctx, store, p1, p2, leaves, total)
+
+
+def _batched(ctx, store, p1, p2, leaves: list, total: int) -> Iterator:
+    """A lazy join's left rows, read in batches from ``SETTINGS.chunk_start``
+    rows, four times more per batch up to ``SETTINGS.chunk_max``, so that a
+    consumer that stops early, such as a ``LIMIT``, reads no further than
+    its batch. Each batch is hash-joined (:func:`_join_solutions`, the left
+    row's terms winning, as in rdflib's lazy join) with the patterns
+    ``leaves`` matched for its keys (:func:`_narrowed_rows`).
+
+    Once the rows read outnumber the right side's ``total`` rows per
+    pattern, narrowing could cost more than the whole right side, which is
+    solved once (:func:`_solved`) and held for that batch and the ones after
+    it (:class:`_Held`). A batch that binds a pattern's variable to anything
+    but an IRI (:func:`_iris_alone`) is joined row by row instead, as
+    rdflib's lazy join does (:func:`_by_row`)."""
+    cap = total // len(leaves)
+    on = _variables(ctx, leaves)
+    left = iter(evalPart(ctx, p1))
+    whole: dict[int, list] = {}
+    held: _Held | None = None
+    read, size, number = 0, SETTINGS.chunk_start, 0
+    try:
+        while batch := list(islice(left, size)):
+            started = trace.stopwatch()
+            number += 1
+            read += len(batch)
+            size = min(size * 4, SETTINGS.chunk_max)
+            if not _iris_alone(batch, on):
+                _trace_batch(number, leaves, total, batch, by_row=True, elapsed_ns=started())
+                yield from _by_row(ctx, p2, batch)
+                continue
+            if read > cap:
+                if held is None:
+                    held = _Held(_solved(ctx, p1, p2, True))
+                _trace_batch(number, leaves, total, batch, elapsed_ns=started())
+                if not held.rows:
+                    return
+                yield from _join_solutions(ctx, iter(batch), held, left_wins=True)
+                continue
+            right, keys = _narrowed_rows(ctx, store, leaves, batch, whole)
+            _trace_batch(
+                number,
+                leaves,
+                total,
+                batch,
+                narrowed=True,
+                keys=keys,
+                right_rows=len(right),
+                elapsed_ns=started(),
+            )
+            if right:
+                yield from _join_solutions(ctx, iter(batch), right, left_wins=True)
+    finally:
+        _close(left)
+
+
+def _variables(ctx, leaves: list) -> tuple:
+    """The variables of the patterns ``leaves`` the context leaves unbound."""
+    return tuple(
+        dict.fromkeys(
+            term
+            for leaf in leaves
+            for term in field(leaf, "triples")[0]
+            if term_class(term) is Variable and ctx[term] is None
+        )
+    )
+
+
+def _iris_alone(rows: list, on: tuple) -> bool:
+    """Whether the left ``rows`` bind the variables ``on`` to IRIs alone,
+    where they bind them. The store holds an IRI as it is spelled, so the
+    term a pattern's row decodes to is equal to a row's term where rdflib's
+    lazy join, which substitutes the row's term into the pattern, finds it.
+    A literal it may find under no spelling equal to the decoded term: a
+    lexical form is normalized as rdflib builds a term (``"042"^^xsd:integer``
+    reads 42), and kept as written in a query's VALUES. A blank node is left
+    to the substitution as well."""
+    for row in rows:
+        bindings = _bindings(row)
+        for var in on:
+            term = bindings.get(var)
+            if term is not None and term_class(term) is not URIRef:
+                return False
+    return True
+
+
+def _by_row(ctx, p2, rows: list) -> Iterator:
+    """The right side ``p2`` solved under each of the left ``rows``, with the
+    row bound, each solution merged with the row: rdflib's lazy join
+    (``evalLazyJoin``) over those rows."""
+    for row in rows:
+        for solution in evalPart(ctx.thaw(row), p2):
+            yield solution.merge(row)
+
+
+def _narrowed_rows(ctx, store, leaves: list, rows: list, whole: dict) -> tuple[list, int]:
+    """The patterns ``leaves`` matched for the keys of the left ``rows``
+    (:func:`_left_keys`, :func:`_leaf_rows`), in order, and the number of
+    keys. A pattern no key narrows is solved whole once, kept in ``whole``
+    for the batches after."""
+    right: list = []
+    keys = 0
+    for position, leaf in enumerate(leaves):
+        table = _left_keys(ctx, leaf, rows)
+        if table is not None:
+            keys += len(table)
+            right.extend(_leaf_rows(ctx, store, leaf, table))
+            continue
+        if position not in whole:
+            whole[position] = list(_leaf_rows(ctx, store, leaf, None))
+        right.extend(whole[position])
+    return right, keys
+
+
+def _trace_batch(
+    number: int,
+    leaves: list,
+    total: int,
+    batch: list,
+    *,
+    narrowed: bool = False,
+    by_row: bool = False,
+    keys: int = 0,
+    right_rows: int | None = None,
+    elapsed_ns: int = 0,
+) -> None:
+    """Trace a batch of a lazy join's left rows (:func:`_batched`) as
+    ``join_right_narrowed``: its number, from 1 (0 for an empty right side,
+    which reads none), whether its patterns were narrowed to its keys, or
+    it was joined row by row, the keys and the right rows."""
+    trace.event(
+        "join_right_narrowed",
+        lazy=True,
+        batch=number,
+        narrowed=narrowed,
+        by_row=by_row,
+        leaves=len(leaves),
+        right_total=total,
+        keys=keys,
+        left_rows=len(batch),
+        right_rows=right_rows,
+        elapsed_ns=elapsed_ns,
+    )
 
 
 def _leaf_count(ctx, store, leaf, scope, counts: dict) -> int:
@@ -183,10 +364,19 @@ def _left_keys(ctx, leaf, rows: list) -> list[dict] | None:
 def _leaf_rows(ctx, store, leaf, table: list[dict] | None) -> Iterator:
     """A one-pattern BGP's solutions, joined with the VALUES rows ``table``
     by the block solver where there is one and the solver takes it, else
-    its solutions whole."""
+    its solutions whole.
+
+    The join is lazy, as ``algebra.analyse`` makes one with no Join, Slice
+    or Distinct below it, so the solver joins the pattern as a lazy join's
+    one-pattern side (:func:`blocks._plan_side`): probed for each key where
+    it is over ``SETTINGS.probe_fanout`` times as large as the table,
+    keep-scanned where a probe would scan, else matched whole. A join that
+    is not lazy matches it whole, however few the keys."""
     if table is not None:
+        join = Join(ToMultiSet(Values(table)), leaf)
+        join["lazy"] = True
         try:
-            return blocks._eval_block_node(ctx, store, Join(ToMultiSet(Values(table)), leaf))
+            return blocks._eval_block_node(ctx, store, join)
         except NotImplementedError:
             pass
     return evalPart(ctx, leaf)
@@ -207,7 +397,25 @@ def _close(rows) -> None:
         close()
 
 
-def _join_solutions(ctx, left: Iterator, right: list, *, left_wins: bool) -> Iterator:
+class _Held:
+    """A join's right rows, grouped by the variables they hold an entry
+    for, with the plans and hash tables built on them for the left rows
+    joined so far (:func:`_join_solutions`), kept for the next ones."""
+
+    __slots__ = ("plans", "rows", "shapes", "tables")
+
+    def __init__(self, right: list) -> None:
+        groups: dict[frozenset, list] = {}
+        for position, row in enumerate(right):
+            bindings = _bindings(row)
+            groups.setdefault(frozenset(bindings), []).append((position, bindings))
+        self.rows = len(right)
+        self.shapes = list(groups.items())
+        self.plans: dict[tuple, list] = {}
+        self.tables: dict[tuple, tuple] = {}
+
+
+def _join_solutions(ctx, left: Iterator, right: list | _Held, *, left_wins: bool) -> Iterator:
     """The join of the ``left`` solutions with the ``right`` ones (SPARQL
     1.1 §18.5): each left row, in order, merged with each right row it is
     compatible with, in order, duplicates kept on both sides.
@@ -225,15 +433,10 @@ def _join_solutions(ctx, left: Iterator, right: list, *, left_wins: bool) -> Ite
     The right rows are grouped by the variables they hold an entry for, and
     each group is hash-indexed, on first use, on the variables a left row
     shares with it (:func:`_table`); a row with ``None`` for one of those is
-    checked against each left row one by one."""
+    checked against each left row one by one. Right rows already grouped
+    (:class:`_Held`) keep the tables and plans of earlier left rows."""
     started = trace.stopwatch()
-    groups: dict[frozenset, list] = {}
-    for position, row in enumerate(right):
-        bindings = _bindings(row)
-        groups.setdefault(frozenset(bindings), []).append((position, bindings))
-    shapes = list(groups.items())
-    plans: dict[tuple, list] = {}
-    tables: dict[tuple, tuple] = {}
+    held = right if isinstance(right, _Held) else _Held(right)
     joined = made = 0
     try:
         for row in left:
@@ -242,9 +445,9 @@ def _join_solutions(ctx, left: Iterator, right: list, *, left_wins: bool) -> Ite
                 check_cancelled()
             bindings = _bindings(row)
             shape = tuple(bindings)
-            plan = plans.get(shape)
+            plan = held.plans.get(shape)
             if plan is None:
-                plan = plans[shape] = _plan(frozenset(bindings), shapes, tables)
+                plan = held.plans[shape] = _plan(frozenset(bindings), held.shapes, held.tables)
             context = getattr(row, "ctx", ctx)
             for _, other, exact in _matches(bindings, plan):
                 made += 1
@@ -254,8 +457,8 @@ def _join_solutions(ctx, left: Iterator, right: list, *, left_wins: bool) -> Ite
         trace.event(
             "join_over_solutions_complete",
             left_rows=joined,
-            right_rows=len(right),
-            right_shapes=len(shapes),
+            right_rows=held.rows,
+            right_shapes=len(held.shapes),
             rows=made,
             elapsed_ns=started(),
         )
