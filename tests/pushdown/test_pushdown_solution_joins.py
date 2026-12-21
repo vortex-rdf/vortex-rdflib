@@ -2,10 +2,10 @@
 solver declines is hash-joined over its sides' solutions, duplicates kept and
 an unbound value carried as ``None`` compatible with any term
 (vortex-rdflib#44), a right side of patterns alone narrowed first to the
-left side's keys; a sub-SELECT is solved once per query and active graph,
-on its own, and joined on the variables it projects (vortex-rdflib#45).
-rdflib's evaluator departs from SPARQL 1.1 on both, so the answers are
-checked against Oxigraph's."""
+left side's keys, a lazy join's a batch of left rows at a time; a sub-SELECT
+is solved once per query and active graph, on its own, and joined on the
+variables it projects (vortex-rdflib#45). rdflib's evaluator departs from
+SPARQL 1.1 on both, so the answers are checked against Oxigraph's."""
 
 import random
 
@@ -214,16 +214,22 @@ def test_a_sub_select_is_solved_in_each_named_graph(quads_file, monkeypatch, cap
         register_sparql_pushdown()
 
 
-def test_a_lazy_join_into_a_sub_select_is_hash_joined(quads_file, monkeypatch, capsys):
-    """Neither side is a block, so the join is the hook's: both sides solved
-    once and hash-joined, rdflib's lazy join never run."""
-    lazy_joins: list = []
+def _lazy_joins(monkeypatch) -> list:
+    """The joins rdflib's lazy join evaluates, as it is called."""
+    joins: list = []
     original = rdflib_evaluate.evalLazyJoin
     monkeypatch.setattr(
         rdflib_evaluate,
         "evalLazyJoin",
-        lambda ctx, join: lazy_joins.append(join) or original(ctx, join),
+        lambda ctx, join: joins.append(join) or original(ctx, join),
     )
+    return joins
+
+
+def test_a_lazy_join_into_a_sub_select_is_hash_joined(quads_file, monkeypatch, capsys):
+    """Neither side is a block, so the join is the hook's: both sides solved
+    once and hash-joined, rdflib's lazy join never run."""
+    lazy_joins = _lazy_joins(monkeypatch)
     dataset = _dataset(quads_file)
     _traced(monkeypatch, capsys)
     _rows(dataset, SPEC_SHAPES["private-variables"])
@@ -235,15 +241,198 @@ def test_a_lazy_join_into_a_sub_select_is_hash_joined(quads_file, monkeypatch, c
     assert lazy_joins == []
 
 
-def test_a_lazy_join_of_patterns_stays_rdflibs(quads_file, monkeypatch, capsys):
-    """A lazy join whose right side is not a sub-SELECT is left to rdflib's
-    bind join, which solves the right side under each left row."""
+def test_a_lazy_join_of_other_parts_stays_rdflibs(quads_file, monkeypatch, capsys):
+    """A lazy join whose right side is neither a sub-SELECT nor one-pattern
+    BGPs alone is left to rdflib's bind join, which solves the right side
+    under each left row."""
+    lazy_joins = _lazy_joins(monkeypatch)
     dataset = _dataset(quads_file)
     _traced(monkeypatch, capsys)
     sparql = """SELECT ?offer ?q WHERE { ?offer <http://ex/price> ?price
-        { { ?offer <http://ex/product> ?q } UNION { ?q <http://ex/country> ?offer } } }"""
+        { { ?offer <http://ex/product> ?q } UNION { BIND(<http://ex/DE> AS ?q) } } }"""
     assert _rows(dataset, sparql) == oracle.query_rows(DATA, sparql)
-    assert _events(capsys, "join_over_solutions") == []
+    trace = captured_trace(capsys)
+    assert [e for e in trace if e["event"].startswith("join_")] == []
+    assert len(lazy_joins) == 1
+
+
+#: Lazy joins whose right side is one-pattern BGPs alone, through UNIONs:
+#: rdflib solves it under each left row, which for patterns alone is their
+#: join with the row, so the hook joins the left rows a batch at a time
+#: with the patterns matched for the batch's keys.
+LAZY_SHAPES = {
+    "union-right": """SELECT ?offer ?x WHERE { ?offer <http://ex/product> <http://ex/q>
+        { ?offer <http://ex/price> ?x } UNION { ?offer <http://ex/product> ?x } }""",
+    # A key the store does not hold narrows its pattern to no row.
+    "foreign-key": """SELECT ?offer ?x WHERE {
+        { { ?offer <http://ex/product> <http://ex/q> }
+          UNION { BIND(<http://ex/nothing> AS ?offer) } }
+        { ?offer <http://ex/price> ?x } UNION { ?offer <http://ex/product> ?x } }""",
+    # A literal key narrows nothing: its pattern is matched whole.
+    "literal-key": """SELECT ?offer ?other WHERE {
+        { { ?offer <http://ex/price> ?x } UNION { BIND(5 AS ?x) } }
+        { ?other <http://ex/price> ?x } UNION { ?other <http://ex/price> ?x } }""",
+    # rdflib carries a GROUP BY key never bound as None: unbound, it joins
+    # every right row, whose term the merged row keeps.
+    "unbound-key": """SELECT ?product ?country ?c WHERE {
+        { SELECT ?country ?product WHERE { ?o <http://ex/product> ?product ; <http://ex/price> 5 }
+          GROUP BY ?country ?product }
+        { ?c <http://ex/country> ?country } UNION { ?c <http://ex/country> ?country } }""",
+    "two-keys": """SELECT ?offer ?product WHERE {
+        { { ?offer <http://ex/product> ?product }
+          UNION { BIND(<http://ex/o1> AS ?offer) BIND(<http://ex/q> AS ?product) } }
+        { ?offer <http://ex/product> ?product } UNION { ?offer <http://ex/product> ?product } }""",
+    "empty-right": """SELECT ?offer WHERE { ?offer <http://ex/price> ?price
+        { ?offer <http://ex/nothing> ?x } UNION { ?offer <http://ex/nothing> ?x } }""",
+    "named-graph": """SELECT ?s ?v ?w WHERE { GRAPH <http://ex/g2> { ?s <http://ex/score> ?v
+        { ?s <http://ex/score> ?w } UNION { ?s <http://ex/score> ?w } } }""",
+    "graph-variable": """SELECT ?g ?s ?v ?w WHERE { GRAPH ?g { ?s <http://ex/score> ?v
+        { ?s <http://ex/score> ?w } UNION { ?s <http://ex/score> ?w } } }""",
+    # A left side that is no block: a right side of one pattern is joined so.
+    "one-pattern": """SELECT ?offer ?x WHERE {
+        { ?offer <http://ex/product> <http://ex/p> }
+        UNION { ?offer <http://ex/product> <http://ex/q> }
+        ?offer <http://ex/price> ?x }""",
+    # Both sides' duplicates are kept.
+    "duplicates": """SELECT ?offer ?x WHERE {
+        { ?offer <http://ex/product> <http://ex/q> }
+        UNION { ?offer <http://ex/product> <http://ex/q> }
+        { ?offer <http://ex/price> ?x } UNION { ?offer <http://ex/price> ?x } }""",
+    # More left rows than the right side has rows per pattern.
+    "over-the-cap": """SELECT ?offer ?c WHERE { ?offer <http://ex/price> ?price
+        { ?c <http://ex/country> ?k } UNION { ?c <http://ex/nothing> ?k } }""",
+}
+
+
+@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
+@pytest.mark.parametrize("sparql", LAZY_SHAPES.values(), ids=LAZY_SHAPES.keys())
+def test_a_lazy_join_of_patterns_answers_as_sparql_does(quads_file, in_memory, sparql):
+    assert _rows(_dataset(quads_file, in_memory), sparql) == oracle.query_rows(DATA, sparql)
+
+
+@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
+@pytest.mark.parametrize("sparql", LAZY_SHAPES.values(), ids=LAZY_SHAPES.keys())
+def test_a_lazy_join_of_patterns_answers_as_sparql_does_over_wide_data(
+    wide_file, in_memory, sparql
+):
+    assert _rows(_dataset(wide_file, in_memory), sparql) == oracle.query_rows(WIDE_DATA, sparql)
+
+
+def _batches(trace: list[dict]) -> list[tuple]:
+    return [
+        (e["batch"], e["narrowed"], e["left_rows"], e["keys"], e["right_rows"])
+        for e in trace
+        if e["event"] == "join_right_narrowed" and e["lazy"]
+    ]
+
+
+def test_a_lazy_join_of_patterns_is_narrowed_batch_by_batch(quads_file, monkeypatch, capsys):
+    """rdflib's lazy join is never run: the left side's one row is read in
+    a first batch, and each pattern matched for its one key."""
+    lazy_joins = _lazy_joins(monkeypatch)
+    dataset = _dataset(quads_file)
+    _traced(monkeypatch, capsys)
+    sparql = LAZY_SHAPES["union-right"]
+    assert _rows(dataset, sparql) == oracle.query_rows(DATA, sparql)
+    assert _batches(captured_trace(capsys)) == [(1, True, 1, 2, 2)]
+    assert lazy_joins == []
+
+
+def test_a_lazy_batch_probes_a_far_larger_pattern_for_its_keys(wide_file, monkeypatch, capsys):
+    dataset = _dataset(wide_file)
+    _traced(monkeypatch, capsys)
+    sparql = LAZY_SHAPES["union-right"]
+    assert _rows(dataset, sparql) == oracle.query_rows(WIDE_DATA, sparql)
+    plans = [event for event in captured_trace(capsys) if event["event"] == "join_plan_complete"]
+    assert [(e["strategy"], e["input_rows"], e["native_probe_call_count"]) for e in plans] == [
+        ("probe", 1, 1),
+        ("hash", 1, 0),
+    ]
+
+
+_EVERY_PRICE = """SELECT ?offer ?x WHERE { ?offer <http://ex/price> ?p
+    { ?offer <http://ex/price> ?x } UNION { ?offer <http://ex/product> ?x } }"""
+
+
+def test_a_lazy_join_under_a_limit_reads_one_batch(wide_file, monkeypatch, capsys):
+    """A consumer that stops early reads no further than its batch: the
+    first ``SETTINGS.chunk_start`` of the 1,003 left rows."""
+    dataset = _dataset(wide_file)
+    _traced(monkeypatch, capsys)
+    assert len(_rows(dataset, _EVERY_PRICE + " LIMIT 1")) == 1
+    assert [batch[:3] for batch in _batches(captured_trace(capsys))] == [(1, True, 64)]
+
+
+def test_a_lazy_join_past_the_cap_joins_the_whole_right_side(wide_file, monkeypatch, capsys):
+    """Once the left rows read outnumber the right side's rows per pattern
+    (1,006 over two patterns), narrowing could cost more than the whole
+    right side, which is solved once and hash-joined with the rest: two
+    batches are narrowed (64 and 256 rows), and the third is joined whole."""
+    dataset = _dataset(wide_file)
+    _traced(monkeypatch, capsys)
+    assert _rows(dataset, _EVERY_PRICE) == oracle.query_rows(WIDE_DATA, _EVERY_PRICE)
+    trace = captured_trace(capsys)
+    assert [batch[:3] for batch in _batches(trace)] == [
+        (1, True, 64),
+        (2, True, 256),
+        (3, False, 683),
+    ]
+    joined = [event for event in trace if event["event"] == "join_over_solutions"]
+    assert [(event["lazy"], event["right_rows"]) for event in joined] == [(True, 1006)]
+
+
+def test_an_empty_right_side_reads_no_left_row_of_a_lazy_join(quads_file, monkeypatch, capsys):
+    dataset = _dataset(quads_file)
+    _traced(monkeypatch, capsys)
+    assert _rows(dataset, LAZY_SHAPES["empty-right"]) == []
+    assert _batches(captured_trace(capsys)) == [(0, True, 0, 0, 0)]
+
+
+#: Literals the store holds as they are spelled, one of them not in the
+#: canonical form rdflib reads it in: ``"042"^^xsd:integer`` reads 42.
+RESPELLED_DATA = f"""
+<http://ex/d> <http://ex/age> "042"^^{_INT} .
+<http://ex/e> <http://ex/age> "42"^^{_INT} .
+<http://ex/f> <http://ex/rank> "042"^^{_INT} .
+"""
+
+
+@pytest.fixture(scope="module")
+def respelled_file(tmp_path_factory):
+    return _serialized(tmp_path_factory, RESPELLED_DATA)
+
+
+_RESPELLED_KEYS = f"""SELECT ?x ?a WHERE {{ VALUES ?a {{ 42 "042"^^{_INT} }}
+    {{ ?x <http://ex/age> ?a }} UNION {{ ?x <http://ex/rank> ?a }} }}"""
+
+
+@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
+def test_a_lazy_batch_binding_a_literal_is_joined_row_by_row(
+    respelled_file, monkeypatch, capsys, in_memory
+):
+    """rdflib's lazy join substitutes each left row's terms into the
+    patterns, and the store finds a literal as it is spelled, where the
+    term a pattern's row decodes to is in canonical form: a batch that
+    binds a pattern's variable to a literal is joined row by row, as
+    rdflib's lazy join does. ``"042"`` finds the two literals spelled so,
+    and 42 the one spelled 42, as rdflib's own evaluator answers."""
+    dataset = _dataset(respelled_file, in_memory)
+    _traced(monkeypatch, capsys)
+    rows = _rows(dataset, _RESPELLED_KEYS)
+    assert rows == [
+        ("<http://ex/d>", f'"042"^^{_INT}'),
+        ("<http://ex/e>", f'"42"^^{_INT}'),
+        ("<http://ex/f>", f'"042"^^{_INT}'),
+    ]
+    lazy = [e for e in captured_trace(capsys) if e["event"] == "join_right_narrowed"]
+    assert [(e["batch"], e["by_row"], e["narrowed"], e["left_rows"]) for e in lazy] == [
+        (1, True, False, 2)
+    ]
+    unregister_sparql_pushdown()
+    try:
+        assert _rows(dataset, _RESPELLED_KEYS) == rows
+    finally:
+        register_sparql_pushdown()
 
 
 #: Joins the hook narrows: rdflib would solve each side once, and the right
@@ -335,7 +524,8 @@ def test_a_join_is_narrowed_in_each_named_graph(quads_file, in_memory):
 
 
 def _narrowing(trace: list[dict]) -> dict:
-    (event,) = [event for event in trace if event["event"] == "join_right_narrowed"]
+    """The narrowing of the one join rdflib would solve side by side."""
+    (event,) = [e for e in trace if e["event"] == "join_right_narrowed" and not e["lazy"]]
     fields = ("narrowed", "leaves", "keys", "left_rows", "right_rows", "right_total")
     return {name: event[name] for name in fields}
 
