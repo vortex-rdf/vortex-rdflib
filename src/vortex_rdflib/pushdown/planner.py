@@ -7,9 +7,13 @@ or a hash join within the pair budget, a last step over it streamed
 
 import math
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+
+from rdflib.term import Variable
 
 from .. import boundary, filters, trace
 from ..settings import SETTINGS
+from ..terms import LITERAL
 from . import matching, probes, relation, streaming
 from .matching import Pattern
 from .pushed import NOTHING, Pushed
@@ -216,9 +220,11 @@ def _join_incremental_bgp(
     while remaining and rel.nrows:
         running = rel.nrows
         # The first pattern sharing a variable with the relation — after a
-        # step over the budget, the first of the others that provably fits —
-        # and with none sharing one, the first: a cross product. A pattern
-        # leaves ``remaining`` only once its step completes.
+        # step over the budget, the first of the others that provably fits.
+        # With none sharing one, the first that an equality conjunct links to
+        # the relation (:func:`_equality_link`), else the first: a cross
+        # product. A pattern leaves ``remaining`` only once its step
+        # completes.
         pat = next(
             (
                 pat
@@ -227,11 +233,18 @@ def _join_incremental_bgp(
                 and any(v in rel.schema for v in pat.varpos)
                 and (not put_back or _fits(rel, pat, memo))
             ),
-            None if put_back else remaining[0],
+            None,
         )
+        link = None
         if pat is None:
-            break
-        shared = [v for v in pat.varpos if v in rel.schema]
+            if put_back:
+                break
+            pat, link = _equality_link(store, rel, remaining, tuples)
+        # What the step joins the pattern to: the relation, which, over an
+        # equality link, binds the pattern's variable to the codes it binds
+        # the other to.
+        left = rel if link is None else relation._with_copy(rel, link.bound, link.var)
+        shared = [v for v in pat.varpos if v in left.schema]
         elapsed = trace.stopwatch()
         count_limit = None
         if pat.estimate is None:
@@ -245,11 +258,15 @@ def _join_incremental_bgp(
         # step over the budget leaves the pattern as it was planned — unread,
         # its keep and deferred restrictions its own — for a later step.
         work = pat.copy()
-        specialized = _specialize_tuple_conjuncts(store, work, rel, tuples) if tuples else ()
-        step = _JoinStep(execution_index, work, running, pat.estimate, count_limit, len(shared))
+        specialized = _specialize_tuple_conjuncts(store, work, left, tuples) if tuples else ()
+        estimate = pat.estimate
+        assert estimate is not None, "a step counts its pattern before it plans the join"
+        step = _JoinStep(execution_index, work, running, estimate, count_limit, len(shared))
+        if link is not None:
+            step.equated = [str(link.bound), str(link.var)]
         joined = None
-        for tier in _tiers(store, rel, work, shared, len(remaining) == 1, counted):
-            joined = tier(store, rel, work, memo, step, stats)
+        for tier in _tiers(store, left, work, shared, len(remaining) == 1, counted):
+            joined = tier(store, left, work, memo, step, stats)
             if joined is not None:
                 break
         if joined is None:
@@ -260,9 +277,13 @@ def _join_incremental_bgp(
             continue
         remaining.remove(pat)
         rel = joined
-        # The step completed: the tuple conjuncts it specialized are applied.
-        if specialized:
-            applied.update(specialized)
+        # The step completed: the tuple conjuncts it specialized, and the
+        # equality it joined on, are applied.
+        done = list(specialized)
+        if link is not None:
+            done.append(link.conjunct)
+        if done:
+            applied.update(done)
             tuples = tuple(c for c in tuples if c not in applied)
         _trace_join_step(step, rel, put_back, elapsed())
         put_back.clear()
@@ -291,6 +312,73 @@ def _join_incremental_bgp(
     if applied:
         rel.applied = frozenset(applied)
     return rel
+
+
+@dataclass(frozen=True, slots=True)
+class _EqualityLink:
+    """A pending tuple conjunct ``?a = ?b`` that a step joins on: the
+    relation binds ``bound`` (``?a``), the step's pattern ``var``
+    (``?b``)."""
+
+    conjunct: filters.Conjunct
+    bound: Variable
+    var: Variable
+
+
+def _equality_link(store, rel: Relation, remaining, tuples) -> tuple[Pattern, _EqualityLink | None]:
+    """The pattern a step joins when none shares a variable with the
+    relation, and the link it joins on: the first of ``remaining`` that a
+    pending conjunct ``?a = ?b`` links to the relation — the relation
+    binding ``?a``, the pattern ``?b`` — where equal codes are its answer;
+    else the first, and no link: a cross product.
+
+    The step joins the pattern on ``?b`` as if the relation bound it to the
+    codes it binds ``?a`` to (:func:`relation._with_copy`), so every row it
+    makes has ``?a`` and ``?b`` the same term. ``=`` is the identity of two
+    terms unless both are literals, which it compares by value: ``"1"``
+    equals ``"01"^^xsd:integer`` and ``"1.0"^^xsd:decimal``, and a NaN
+    equals nothing, itself included. So no pair may be two literals: the
+    relation binds ``?a`` to none (:func:`_binds_literal`), or ``?b`` takes
+    a subject or predicate position in the pattern, where no literal
+    stands. And the pattern may hold no restriction of ``?b`` alone, a keep
+    at its positions or a deferred conjunct: a step leaves a bound
+    variable's restrictions to where it was bound, so joined on codes it
+    would read the relation's ``?a`` codes as ``?b``'s, restricted as
+    ``?a``'s were."""
+    equalities = [(c, pair) for c in tuples if (pair := filters.equated_variables(c)) is not None]
+    binds_literal: dict = {}
+    for pat in remaining:
+        for conjunct, pair in equalities:
+            for bound, var in (pair, pair[::-1]):
+                if bound not in rel.schema or var not in pat.varpos:
+                    continue
+                positions = pat.varpos[var]
+                if var in pat.deferred or any(p in pat.nkeep for p in positions):
+                    continue
+                # A subject (0) or a predicate (1) is never a literal.
+                if not any(p in (0, 1) for p in positions):
+                    if bound not in binds_literal:
+                        binds_literal[bound] = _binds_literal(store, rel, bound)
+                    if binds_literal[bound]:
+                        continue
+                return pat, _EqualityLink(conjunct, bound, var)
+    return remaining[0], None
+
+
+def _binds_literal(store, rel: Relation, var) -> bool:
+    """Whether the relation binds ``var`` to a literal in some row: one of
+    its distinct codes in the literals' code range
+    (:class:`~vortex_rdflib.terms.KindRanges`)."""
+    low, high = store._opened().codes.kind_ranges.range(LITERAL)
+    if low == high:
+        return False
+    index = rel.schema.index(var)
+    if rel.cols is not None:
+        codes = relation._distinct_codes(rel.cols[index])
+    else:
+        assert rel.rows is not None, "a step joins to a held body"
+        codes = {row[index] for row in rel.rows}
+    return any(low <= code < high for code in codes)
 
 
 def _specialize_tuple_conjuncts(store, pat: Pattern, rel: Relation, tuples) -> list:

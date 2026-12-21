@@ -231,6 +231,23 @@ def _filter_relation(rel: Relation, preds) -> Relation:
     return rel.with_rows(rows)
 
 
+def _with_copy(rel: Relation, var, copy) -> Relation:
+    """The relation with one more variable, ``copy``, bound in every row to
+    the code ``var`` is: a columnar body shares ``var``'s column, a row body
+    repeats the code in each row. The body as held, as
+    :meth:`Relation.row_list` reads it."""
+    assert not rel.preds and not rel.rest, "the body is not the relation's rows"
+    assert rel.weights is None, "a weighted body is the aggregate's alone"
+    index = rel.schema.index(var)
+    schema = (*rel.schema, copy)
+    nullable = rel.nullable | {copy} if var in rel.nullable else rel.nullable
+    if rel.cols is not None:
+        return replace(rel, schema=schema, cols=(*rel.cols, rel.cols[index]), nullable=nullable)
+    assert rel.rows is not None, "a streamed body has no rows to copy"
+    rows = [(*row, row[index]) for row in rel.rows]
+    return replace(rel, schema=schema, rows=rows, nullable=nullable)
+
+
 class OverBudget(Exception):
     """A hash join over the pair budget (``SETTINGS.pair_budget``), refused
     before any pair is built: ``pairs`` is its pair count — counted by

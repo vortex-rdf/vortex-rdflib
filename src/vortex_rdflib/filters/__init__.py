@@ -50,7 +50,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from rdflib.plugins.sparql.evalutils import _ebv as rdflib_ebv
+from rdflib.plugins.sparql.parserutils import CompValue
 from rdflib.plugins.sparql.sparql import FrozenBindings
+from rdflib.term import Variable
 
 from .. import nodes
 from ..settings import SETTINGS
@@ -223,6 +225,26 @@ def analyze_expr(expr, block_vars, ctx, visible: dict) -> FilterPlan:
         else:
             plan.tuples.append(conjunct)
     return plan
+
+
+def equated_variables(conjunct: Conjunct) -> tuple | None:
+    """The two block variables a conjunct ``?a = ?b`` equates, as written —
+    ``None`` for any other expression: a function of either side, another
+    operator, a variable the context fixes (``consts``) or compared with
+    itself."""
+    expr = conjunct.expr
+    if not (
+        isinstance(expr, CompValue)
+        and expr.name == "RelationalExpression"
+        and nodes.field(expr, "op") == "="
+    ):
+        return None
+    pair = (nodes.field(expr, "expr"), nodes.field(expr, "other"))
+    if any(nodes.term_class(side) is not Variable for side in pair):
+        return None
+    if pair[0] == pair[1] or set(pair) != set(conjunct.vars):
+        return None
+    return pair
 
 
 def specialize(conjunct: Conjunct, var, consts: dict) -> Conjunct | None:
