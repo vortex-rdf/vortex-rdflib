@@ -1175,7 +1175,7 @@ each offer's average would cover that offer's own price alone.
   as `algebra.analyse` makes one with no `Join`, `Slice` or `Distinct` below
   it ([`_leaf_rows`](../src/vortex_rdflib/pushdown/solution_joins.py#L184)),
   so the block solver joins the pattern as a lazy join's one-pattern side
-  ([`_plan_side`](../src/vortex_rdflib/pushdown/blocks.py#L658)). Where the
+  ([`_plan_side`](../src/vortex_rdflib/pushdown/blocks.py#L666)). Where the
   pattern holds over `probe_fanout` times as many rows as there are keys, it
   is probed for each key, or keep-scanned where a probe would scan the store;
   otherwise it is matched whole.
