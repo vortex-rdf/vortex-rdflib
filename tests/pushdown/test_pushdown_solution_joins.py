@@ -1,11 +1,11 @@
 """Joins over rdflib's solutions and sub-SELECTs: a group join the block
 solver declines is hash-joined over its sides' solutions, duplicates kept and
 an unbound value carried as ``None`` compatible with any term
-(vortex-rdflib#44), a right side of patterns alone narrowed first to the
-left side's keys, a lazy join's a batch of left rows at a time; a sub-SELECT
-is solved once per query and active graph, on its own, and joined on the
-variables it projects (vortex-rdflib#45). rdflib's evaluator departs from
-SPARQL 1.1 on both, so the answers are checked against Oxigraph's."""
+(vortex-rdflib#44), a right side of BGPs, each under BINDs or none, narrowed
+first to the left side's keys, a lazy join's a batch of left rows at a time; a
+sub-SELECT is solved once per query and active graph, on its own, and joined
+on the variables it projects (vortex-rdflib#45). rdflib's evaluator departs
+from SPARQL 1.1 on both, so the answers are checked against Oxigraph's."""
 
 import random
 
@@ -242,24 +242,25 @@ def test_a_lazy_join_into_a_sub_select_is_hash_joined(quads_file, monkeypatch, c
 
 
 def test_a_lazy_join_of_other_parts_stays_rdflibs(quads_file, monkeypatch, capsys):
-    """A lazy join whose right side is neither a sub-SELECT nor one-pattern
-    BGPs alone is left to rdflib's bind join, which solves the right side
-    under each left row."""
+    """A lazy join whose right side is neither a sub-SELECT nor BGPs, each
+    under BINDs or none, through UNIONs — here a FILTER — is left to
+    rdflib's bind join, which solves the right side under each left row."""
     lazy_joins = _lazy_joins(monkeypatch)
     dataset = _dataset(quads_file)
     _traced(monkeypatch, capsys)
     sparql = """SELECT ?offer ?q WHERE { ?offer <http://ex/price> ?price
-        { { ?offer <http://ex/product> ?q } UNION { BIND(<http://ex/DE> AS ?q) } } }"""
+        { { ?offer <http://ex/product> ?q }
+          UNION { ?offer <http://ex/price> ?q FILTER(?q > 5) } } }"""
     assert _rows(dataset, sparql) == oracle.query_rows(DATA, sparql)
     trace = captured_trace(capsys)
     assert [e for e in trace if e["event"].startswith("join_")] == []
     assert len(lazy_joins) == 1
 
 
-#: Lazy joins whose right side is one-pattern BGPs alone, through UNIONs:
-#: rdflib solves it under each left row, which for patterns alone is their
-#: join with the row, so the hook joins the left rows a batch at a time
-#: with the patterns matched for the batch's keys.
+#: Lazy joins whose right side is BGPs, each under BINDs or none, through
+#: UNIONs: rdflib solves it under each left row, which for such a side is
+#: its join with the row, so the hook joins the left rows a batch at a time
+#: with the BGPs matched for the batch's keys.
 LAZY_SHAPES = {
     "union-right": """SELECT ?offer ?x WHERE { ?offer <http://ex/product> <http://ex/q>
         { ?offer <http://ex/price> ?x } UNION { ?offer <http://ex/product> ?x } }""",
@@ -301,6 +302,39 @@ LAZY_SHAPES = {
     # More left rows than the right side has rows per pattern.
     "over-the-cap": """SELECT ?offer ?c WHERE { ?offer <http://ex/price> ?price
         { ?c <http://ex/country> ?k } UNION { ?c <http://ex/nothing> ?k } }""",
+    # A branch that is a group of several patterns, joined to a batch's keys
+    # one pattern at a time.
+    "group-branch": """SELECT ?offer ?x ?product WHERE { ?offer <http://ex/price> ?p
+        { ?offer <http://ex/price> ?x . ?offer <http://ex/product> ?product }
+        UNION { ?offer <http://ex/product> ?product } }""",
+    # Its second pattern joins through a variable the first binds.
+    "group-chain": """SELECT ?offer ?other WHERE { ?offer <http://ex/price> ?p
+        { ?offer <http://ex/product> ?prod . ?other <http://ex/product> ?prod }
+        UNION { ?offer <http://ex/price> ?other } }""",
+    # Its second pattern shares no variable with the keys: a cross product.
+    "group-cross": """SELECT ?offer ?c WHERE { ?offer <http://ex/product> <http://ex/q>
+        { ?offer <http://ex/price> ?x . ?c <http://ex/country> ?k }
+        UNION { ?offer <http://ex/price> ?c } }""",
+    # A left side that is no block, and a right side of one group.
+    "union-left-group": """SELECT ?offer ?x ?prod WHERE {
+        { ?offer <http://ex/product> <http://ex/q> } UNION { ?offer <http://ex/price> 10 }
+        ?offer <http://ex/price> ?x . ?offer <http://ex/product> ?prod }""",
+    # A branch that is a BIND alone, or a BIND over a group.
+    "bind-branch": """SELECT ?offer ?q WHERE { ?offer <http://ex/price> ?p
+        { ?offer <http://ex/product> ?q } UNION { BIND(<http://ex/DE> AS ?q) } }""",
+    "bind-over-pattern": """SELECT ?offer ?y WHERE { ?offer <http://ex/product> ?prod
+        { ?offer <http://ex/price> ?x BIND(?x AS ?y) } UNION { ?offer <http://ex/product> ?y } }""",
+    # A BIND reading a variable only the left side binds reads it unbound.
+    "bind-left-reads": """SELECT ?offer ?y WHERE { ?offer <http://ex/price> ?p
+        { ?offer <http://ex/product> ?y } UNION { BIND(?p AS ?y) } }""",
+    # A group with a pattern that matches nothing is empty.
+    "empty-group": """SELECT ?offer WHERE { ?offer <http://ex/price> ?price
+        { ?offer <http://ex/price> ?x . ?offer <http://ex/nothing> ?y }
+        UNION { ?offer <http://ex/nothing> ?z } }""",
+    # A group, and a BIND over a pattern, in each named graph.
+    "graph-variable-group": """SELECT ?g ?s ?v ?w ?u WHERE { GRAPH ?g { ?s <http://ex/score> ?v
+        { ?s <http://ex/score> ?w . ?s <http://ex/score> ?u }
+        UNION { ?s <http://ex/score> ?w BIND(?w AS ?u) } } }""",
 }
 
 
@@ -381,11 +415,85 @@ def test_a_lazy_join_past_the_cap_joins_the_whole_right_side(wide_file, monkeypa
     assert [(event["lazy"], event["right_rows"]) for event in joined] == [(True, 1006)]
 
 
-def test_an_empty_right_side_reads_no_left_row_of_a_lazy_join(quads_file, monkeypatch, capsys):
+@pytest.mark.parametrize("shape", ["empty-right", "empty-group"])
+def test_an_empty_right_side_reads_no_left_row_of_a_lazy_join(
+    quads_file, monkeypatch, capsys, shape
+):
+    """A group with a pattern that matches nothing counts no row."""
     dataset = _dataset(quads_file)
     _traced(monkeypatch, capsys)
-    assert _rows(dataset, LAZY_SHAPES["empty-right"]) == []
+    assert _rows(dataset, LAZY_SHAPES[shape]) == []
     assert _batches(captured_trace(capsys)) == [(0, True, 0, 0, 0)]
+
+
+def test_a_lazy_group_is_joined_to_a_batch_one_pattern_at_a_time(wide_file, monkeypatch, capsys):
+    """A right side of one group of two patterns: the batch's three offers
+    are joined to its price pattern, far larger, by a probe for each, then
+    to its product pattern; rdflib's lazy join never runs."""
+    lazy_joins = _lazy_joins(monkeypatch)
+    dataset = _dataset(wide_file)
+    _traced(monkeypatch, capsys)
+    sparql = """SELECT ?offer ?x ?prod WHERE {
+        { ?offer <http://ex/product> <http://ex/q> }
+        UNION { ?offer <http://ex/product> <http://ex/p> }
+        ?offer <http://ex/price> ?x . ?offer <http://ex/product> ?prod }"""
+    assert _rows(dataset, sparql) == oracle.query_rows(WIDE_DATA, sparql)
+    trace = captured_trace(capsys)
+    assert _batches(trace) == [(1, True, 3, 3, 3)]
+    plans = [event for event in trace if event["event"] == "join_plan_complete"]
+    assert [(e["strategy"], e["input_rows"]) for e in plans] == [("probe", 3), ("hash", 3)]
+    assert lazy_joins == []
+
+
+def test_a_lazy_bind_branch_is_joined_in_batches(quads_file, monkeypatch, capsys):
+    """A BIND branch gives the same row under every left row: it is solved
+    once, with the pattern branch matched for the batch's one key."""
+    lazy_joins = _lazy_joins(monkeypatch)
+    dataset = _dataset(quads_file)
+    _traced(monkeypatch, capsys)
+    sparql = """SELECT ?offer ?q WHERE { ?offer <http://ex/product> <http://ex/q>
+        { ?offer <http://ex/product> ?q } UNION { BIND(<http://ex/DE> AS ?q) } }"""
+    assert _rows(dataset, sparql) == oracle.query_rows(DATA, sparql)
+    assert _batches(captured_trace(capsys)) == [(1, True, 1, 1, 2)]
+    assert lazy_joins == []
+
+
+def test_a_lazy_bind_of_a_volatile_function_stays_rdflibs(quads_file, monkeypatch):
+    """A BIND of a function whose value changes from call to call, here
+    BNODE(), is left to rdflib's lazy join, which solves it under each left
+    row: each offer gets a blank node of its own, as without the hook."""
+    lazy_joins = _lazy_joins(monkeypatch)
+    dataset = _dataset(quads_file)
+    sparql = """SELECT ?offer ?b WHERE { ?offer <http://ex/price> ?p
+        { ?offer <http://ex/product> ?b } UNION { BIND(BNODE() AS ?b) } }"""
+    rows = _rows(dataset, sparql)
+    assert len({b for _, b in rows if b.startswith("_:")}) == 3
+    assert len(lazy_joins) == 1
+
+
+_BOUND_BIND = """SELECT ?offer ?q WHERE { ?offer <http://ex/product> ?q
+    { ?offer <http://ex/price> ?x } UNION { BIND(<http://ex/q> AS ?q) } }"""
+
+
+def test_a_lazy_batch_binding_a_bind_variable_is_joined_row_by_row(quads_file, monkeypatch, capsys):
+    """Where the left row binds the BIND's variable, rdflib's lazy join
+    keeps the row's term without comparing it with the BIND's, as SPARQL
+    would: each offer comes twice, where Oxigraph gives o1 and o2 once. A
+    batch whose rows bind it is joined row by row, as rdflib answers."""
+    dataset = _dataset(quads_file)
+    _traced(monkeypatch, capsys)
+    rows = _rows(dataset, _BOUND_BIND)
+    o1, o2, o3 = "<http://ex/o1>", "<http://ex/o2>", "<http://ex/o3>"
+    p, q = "<http://ex/p>", "<http://ex/q>"
+    assert rows == [(o1, p), (o1, p), (o2, p), (o2, p), (o3, q), (o3, q)]
+    assert rows != oracle.query_rows(DATA, _BOUND_BIND)
+    lazy = [e for e in captured_trace(capsys) if e["event"] == "join_right_narrowed"]
+    assert [(e["batch"], e["by_row"], e["left_rows"]) for e in lazy] == [(1, True, 3)]
+    unregister_sparql_pushdown()
+    try:
+        assert _rows(dataset, _BOUND_BIND) == rows
+    finally:
+        register_sparql_pushdown()
 
 
 #: Literals the store holds as they are spelled, one of them not in the
@@ -436,8 +544,8 @@ def test_a_lazy_batch_binding_a_literal_is_joined_row_by_row(
 
 
 #: Joins the hook narrows: rdflib would solve each side once, and the right
-#: side is one-pattern BGPs or a UNION of them, so it is matched only for
-#: the keys the left rows bind.
+#: side is BGPs, each under BINDs or none, or a UNION of them, so it is
+#: matched only for the keys the left rows bind.
 NARROWED_SHAPES = {
     # A key the store does not hold narrows its pattern to no row.
     "foreign-key": """SELECT ?offer ?x WHERE {
@@ -470,6 +578,17 @@ NARROWED_SHAPES = {
     "over-the-cap": """SELECT ?offer ?c WHERE {
         { ?offer <http://ex/price> ?price . { ?offer <http://ex/product> ?p } }
         { ?c <http://ex/country> ?k } UNION { ?c <http://ex/nothing> ?k } }""",
+    # A group of several patterns, and a BIND, as the right side's branches.
+    "group-branch": """SELECT ?offer ?x ?product WHERE {
+        { ?offer <http://ex/price> ?p . { ?offer <http://ex/product> ?pp } }
+        { ?offer <http://ex/price> ?x . ?offer <http://ex/product> ?product }
+        UNION { ?offer <http://ex/product> ?product } }""",
+    "bind-branch": """SELECT ?offer ?q WHERE {
+        { ?offer <http://ex/product> <http://ex/q> . { ?offer <http://ex/price> ?p } }
+        { ?offer <http://ex/product> ?q } UNION { BIND(<http://ex/DE> AS ?q) } }""",
+    "bind-over-pattern": """SELECT ?offer ?y WHERE {
+        { ?offer <http://ex/product> ?prod . { ?offer <http://ex/price> ?pp } }
+        { ?offer <http://ex/price> ?x BIND(?x AS ?y) } UNION { ?offer <http://ex/product> ?y } }""",
     # The left rows read before the cap are joined once, though rdflib
     # gives a UNION's solutions as a list.
     "over-the-cap-union": """SELECT ?offer ?x WHERE {
@@ -487,6 +606,9 @@ NARROWED_PATHS = {
     "empty-right": (True, 0),
     "named-graph": (True, 4),
     "over-the-cap": (False, 0),
+    "group-branch": (True, 6),
+    "bind-branch": (True, 1),
+    "bind-over-pattern": (True, 6),
     "over-the-cap-union": (False, 0),
 }
 
