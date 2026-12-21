@@ -63,9 +63,16 @@ SHAPES = {
 
 #: A FILTER over a block the pushdown hands back (a UNION): rdflib solves
 #: the block, and the pushdown's FILTER keeps its solutions, one by one.
-OVER_RDFLIB_ROWS = f"""SELECT ?s ?v WHERE {{
+#: FILTERs the pushdown applies to the rows rdflib solves: a UNION's, and a
+#: sub-SELECT's with an EXISTS decided over them in batches.
+OVER_RDFLIB_ROWS = {
+    "union": f"""SELECT ?s ?v WHERE {{
     {{ ?s <{EX}p> ?v }} UNION {{ ?s <{EX}label> ?v }}
-    FILTER(isLiteral(?v) && ?v != "item 3"@en) }}"""
+    FILTER(isLiteral(?v) && ?v != "item 3"@en) }}""",
+    "exists": f"""SELECT ?s WHERE {{
+    {{ SELECT ?s WHERE {{ ?s <{EX}type> ?t }} }}
+    FILTER EXISTS {{ ?s <{EX}p> ?v }} }}""",
+}
 
 
 @pytest.fixture(scope="module")
@@ -127,12 +134,15 @@ def test_a_query_reads_rdflib_nodes_and_terms_without_slow_calls(
 
 
 @pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
-def test_a_filter_over_rdflib_rows_keeps_each_without_slow_calls(quads_file, slow_calls, in_memory):
+@pytest.mark.parametrize("sparql", OVER_RDFLIB_ROWS.values(), ids=OVER_RDFLIB_ROWS.keys())
+def test_a_filter_over_rdflib_rows_keeps_each_without_slow_calls(
+    quads_file, slow_calls, in_memory, sparql
+):
     """The pushdown's FILTER over a block rdflib solves reads its node once,
     not once per solution it keeps."""
     dataset = Dataset(store=VortexRdflibStore(quads_file, in_memory=in_memory), default_union=True)
-    pushed, plain = both_ways(dataset, OVER_RDFLIB_ROWS)
+    pushed, plain = both_ways(dataset, sparql)
     assert pushed == plain and len(pushed) > 10
     slow_calls.clear()
-    assert run(dataset, OVER_RDFLIB_ROWS) == pushed
+    assert run(dataset, sparql) == pushed
     assert slow_calls == [], sorted(set(slow_calls))

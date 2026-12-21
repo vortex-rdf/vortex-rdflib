@@ -438,11 +438,37 @@ def solution_filter(store, node, ctx) -> Callable[[Any], bool]:
     rdflib's, over the whole solution, as rdflib's ``evalFilter`` binds it.
     An expression the pushdown hands back whole (a random or fresh-node
     call) raises ``NotImplementedError``."""
+    test, bindings = bindings_filter(store, node, ctx), solution_bindings(node, ctx)
+    return lambda solution: test(bindings(solution))
+
+
+def solution_bindings(node, ctx) -> Callable[[Any], Any]:
+    """A ``Filter`` node's view of one of rdflib's solutions, the bindings
+    rdflib's ``evalFilter`` evaluates its expression over: the solution with
+    the context's bindings outside the node's ``_vars`` forgotten, or the
+    solution itself where nothing is: the node keeps every binding (a filter
+    directly inside an EXISTS body), or the context binds none."""
+    if nodes.field(node, "no_isolated_scope") or not len(ctx.bindings):
+        return lambda solution: solution
+    kept = nodes.field(node, "_vars")
+    return lambda solution: solution.forget(ctx, _except=kept)
+
+
+def bindings_filter(store, node, ctx, exists: list | None = None) -> Callable[[Any], bool]:
+    """A ``Filter`` node's expression as a test of a solution's bindings as
+    the node sees them (:func:`solution_bindings`), conjunct by conjunct as
+    :func:`solution_filter` describes. With ``exists``, a list, a conjunct
+    that is one (NOT) EXISTS (:func:`exprs.exists_shape`) is not tested but
+    appended to it, for the caller to decide over many solutions at once
+    (:mod:`vortex_rdflib.pushdown.solution_filters`)."""
     tests: list[Callable[[Any], bool]] = []
     for conjunct_expr in exprs.flatten_and(nodes.field(node, "expr"), []):
         if exprs.is_impure(conjunct_expr):
             raise NotImplementedError
         if exprs.has_exists(conjunct_expr):
+            if exists is not None and exprs.exists_shape(conjunct_expr) is not None:
+                exists.append(conjunct_expr)
+                continue
             tests.append(lambda bound, expr=conjunct_expr: rdflib_ebv(expr, bound))
             continue
         referenced = tuple(exprs.expr_vars(conjunct_expr))
@@ -452,14 +478,7 @@ def solution_filter(store, node, ctx) -> Callable[[Any], bool]:
             tests.append(lambda bound, passes=passes: passes)
             continue
         tests.append(_solution_test(conjunct, referenced))
-    isolated = not nodes.field(node, "no_isolated_scope")
-    kept = nodes.field(node, "_vars")
-
-    def keep(solution) -> bool:
-        bound = solution.forget(ctx, _except=kept) if isolated else solution
-        return all(test(bound) for test in tests)
-
-    return keep
+    return lambda bound: all(test(bound) for test in tests)
 
 
 def _solution_test(conjunct: Conjunct, variables: tuple) -> Callable[[Any], bool]:

@@ -1,0 +1,225 @@
+"""A ``Filter`` node (:func:`_eval_filter`): the block solver's, or, where it
+declines the node, the pushdown's FILTER over rdflib's solutions of the
+node's pattern — a block the solver hands back, a sub-SELECT's rows, a join
+it declines (:func:`filtered`).
+
+Each conjunct but a (NOT) EXISTS is tested row by row
+(:func:`filters.bindings_filter`), on the bindings rdflib's ``evalFilter``
+gives the expression (:func:`filters.solution_bindings`). rdflib decides an
+EXISTS once per row, the row's bindings substituted into the body. Here the
+rows are read in batches, from ``SETTINGS.chunk_start`` rows growing four
+times up to ``SETTINGS.chunk_max`` — a consumer that stops early
+(``LIMIT``) reads no further than the batch its last row is in — and a
+batch is decided at once (vortex-rdflib#50): its rows grouped by the
+variables they bind beyond the context's, each group's values looked up as
+rdflib's patterns would match them (:func:`blocks._constant_codes`), and its
+distinct tuples semi- or anti-joined with the body as an EXISTS in a block
+is (:func:`blocks._apply_exists`). The body is solved under the context's
+bindings, as rdflib's is under the row's, which hold those the EXISTS names;
+one solved apart from the rows is solved once for every batch.
+
+A row whose bindings the body would see otherwise keeps rdflib's per-row
+evaluation: one left with no binding (rdflib's EXISTS then reads the whole
+context), one carrying an unbound value as ``None``, one made in another
+graph, and one whose binding of a context variable the EXISTS names is not
+the context's — a binding the FILTER forgets — the ``initBindings`` aside,
+which rdflib binds in every body. So do a group whose values the dictionary
+lookup refuses, and its rows on a conjunct the analysis
+(:func:`filters.analyze_filter`) or the semi-join hands back — rows that end
+within the first batch among them, on a conjunct whose body of several
+patterns the semi-join would solve whole: so few lookups cost less.
+"""
+
+from collections.abc import Callable, Iterator
+from itertools import islice
+
+from rdflib.plugins.sparql.evaluate import evalPart
+
+from .. import filters, trace
+from ..cancel import check_cancelled
+from ..nodes import field
+from ..settings import SETTINGS
+from . import algebra, blocks, relation
+from .relation import Relation
+
+
+def _eval_filter(ctx, store, part):
+    """A ``Filter`` node: the pushdown's block, or — when the block goes back
+    to rdflib (a join step over the pair budget, a shape the pushdown does not
+    take) — rdflib's solutions of the node's pattern, kept by the pushdown's
+    own FILTER (:func:`filtered`), so the answer does not depend on which
+    route solved the pattern."""
+    try:
+        return blocks._eval_block_node(ctx, store, part)
+    except NotImplementedError:
+        return filtered(ctx, store, part)
+
+
+def filtered(ctx, store, part) -> Iterator:
+    """The solutions rdflib gives a ``Filter`` node's pattern that pass the
+    node's expression, (NOT) EXISTS conjuncts decided in batches (see the
+    module docstring). An expression the pushdown hands back whole raises
+    ``NotImplementedError`` before any solution is read."""
+    exists: list = []
+    test = filters.bindings_filter(store, part, ctx, exists)
+    bindings = filters.solution_bindings(part, ctx)
+    inner = field(part, "p")
+    trace.event("filter_over_rdflib_rows", algebra_node=inner.name)
+    # rdflib returns some solutions as a list (a UNION's): read it once.
+    rows = iter(evalPart(ctx, inner))
+    if not exists:
+        return (row for row in rows if test(bindings(row)))
+    return _Batches(ctx, store, part, exists).filtered(rows, test, bindings)
+
+
+class _Batches:
+    """The (NOT) EXISTS conjuncts of one FILTER over rdflib's solutions,
+    decided a batch of rows at a time (:meth:`filtered`), with what the
+    batches share: each conjunct's analysis per group of rows
+    (:meth:`_plan`) and the keys of a body solved apart from the rows
+    (``held``)."""
+
+    def __init__(self, ctx, store, part, conjuncts: list) -> None:
+        self.ctx, self.store, self.conjuncts = ctx, store, conjuncts
+        isolated = not field(part, "no_isolated_scope")
+        self.kept = (algebra._kept(part) or frozenset()) if isolated else None
+        self.context = dict(ctx.bindings.items())
+        init = ctx.initBindings or {}
+        # The context bindings an EXISTS names that a row must carry for the
+        # body to see them as the batch does; rdflib binds the initBindings
+        # in every body.
+        self.pinned = {
+            var: self.context[var]
+            for expr in conjuncts
+            for var in filters.exprs.expr_vars(expr)
+            if var in self.context and var not in init
+        }
+        self.graph = getattr(ctx, "graph", None)
+        try:
+            self.scope = algebra._active_scope(ctx, store)
+        except NotImplementedError:
+            self.scope = None  # no graph the file holds: every row per row
+        self.plans: dict = {}
+        self.held: list[dict] = [{} for _ in conjuncts]
+        self.rows = self.per_row = self.batches = self.kept_rows = 0
+
+    def filtered(self, rows: Iterator, test: Callable, bindings: Callable) -> Iterator:
+        """The ``rows`` that pass ``test`` on their ``bindings`` and every
+        EXISTS conjunct, in order, read and decided in batches."""
+        started = trace.stopwatch()
+        size, first = SETTINGS.chunk_start, True
+        try:
+            while chunk := list(islice(rows, size)):
+                # rdflib's rows all read, and fewer than a first batch.
+                few, first = first and len(chunk) < size, False
+                candidates = [(row, bound) for row in chunk if test(bound := bindings(row))]
+                decided = self._decide(candidates, few)
+                for (row, _), passes in zip(candidates, decided, strict=True):
+                    if passes:
+                        self.kept_rows += 1
+                        yield row
+                size = min(size * 4, SETTINGS.chunk_max)
+                check_cancelled()
+        finally:
+            close = getattr(rows, "close", None)
+            if close is not None:
+                close()
+            trace.event(
+                "exists_over_rdflib_rows",
+                conjuncts=len(self.conjuncts),
+                rows=self.rows,
+                batched_rows=self.rows - self.per_row,
+                per_row_rows=self.per_row,
+                batches=self.batches,
+                kept_rows=self.kept_rows,
+                elapsed_ns=started(),
+            )
+
+    def _decide(self, candidates: list, few: bool) -> list[bool]:
+        """Whether each ``(row, bindings)`` passes every EXISTS conjunct;
+        ``few``, the rows are all there are and fewer than a first batch
+        (see :func:`blocks._apply_exists`)."""
+        context, pinned, ctx, graph = self.context, self.pinned, self.ctx, self.graph
+        self.rows += len(candidates)
+        passes = [True] * len(candidates)
+        groups: dict[tuple, tuple[tuple, list]] = {}
+        alone: list = []
+        for i, (_, bound) in enumerate(candidates):
+            values = _bindings(bound)
+            made = getattr(bound, "ctx", None)
+            if (
+                not values
+                or self.scope is None
+                or (made is not ctx and getattr(made, "graph", None) is not graph)
+                or any(term is None for term in values.values())
+                or any(values.get(var) != term for var, term in pinned.items())
+            ):
+                alone.append(i)
+                continue
+            shape = tuple(values)
+            group = groups.get(shape)
+            if group is None:
+                group = groups[shape] = (tuple(v for v in shape if v not in context), [])
+            group[1].append((i, values))
+        for schema, members in groups.values():
+            self._decide_group(candidates, schema, members, passes, alone, few)
+        for i in alone:
+            self.per_row += 1
+            bound = candidates[i][1]
+            passes[i] = all(filters.rdflib_ebv(expr, bound) for expr in self.conjuncts)
+        return passes
+
+    def _decide_group(self, candidates, schema, members, passes, alone, few) -> None:
+        """Decide the rows of one group, which bind ``schema`` beyond the
+        context, in a batch: rows a conjunct cannot take in it are decided on
+        it per row, and a group whose values cannot be looked up goes to
+        ``alone``, decided per row whole."""
+        tuples = [tuple([values[var] for var in schema]) for _, values in members]
+        terms = list(dict.fromkeys(term for row in tuples for term in row))
+        try:
+            codes = dict(zip(terms, blocks._constant_codes(self.store, terms), strict=True))
+        except NotImplementedError:
+            alone.extend(i for i, _ in members)
+            return
+        code_rows = [tuple([codes[term] for term in row]) for row in tuples]
+        rel = Relation.from_rows(schema, list(dict.fromkeys(code_rows)))
+        undecided = []
+        for k in range(len(self.conjuncts)):
+            exists = self._plan(k, schema)
+            try:
+                if exists is None:
+                    raise NotImplementedError
+                rel = blocks._apply_exists(
+                    self.ctx, self.store, rel, exists, self.scope, self.held[k], few
+                )
+            except NotImplementedError:
+                undecided.append(self.conjuncts[k])
+        self.batches += 1
+        alive = set(relation._rows_of(rel))
+        for (i, _), code_row in zip(members, code_rows, strict=True):
+            if code_row not in alive:
+                passes[i] = False
+            elif undecided:
+                self.per_row += 1
+                bound = candidates[i][1]
+                passes[i] = all(filters.rdflib_ebv(expr, bound) for expr in undecided)
+
+    def _plan(self, k: int, schema: tuple):
+        """Conjunct ``k`` analysed over rows binding ``schema``
+        (:func:`filters.analyze_filter`), as an ``ExistsConjunct``; ``None``
+        where the analysis hands it back."""
+        key = (k, schema)
+        if key not in self.plans:
+            try:
+                plan = filters.analyze_filter(self.conjuncts[k], self.kept, schema, self.ctx)
+            except NotImplementedError:
+                self.plans[key] = None
+            else:
+                (self.plans[key],) = plan.exists
+        return self.plans[key]
+
+
+def _bindings(row) -> dict:
+    """A solution's bindings, as the dict rdflib's ``FrozenDict`` keeps."""
+    found = getattr(row, "_d", None)
+    return dict(row) if found is None else found
