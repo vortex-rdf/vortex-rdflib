@@ -9,10 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 
-from rdflib.plugins.sparql.evaluate import evalPart
-
 from .. import boundary, filters, trace
-from ..nodes import field
 from ..terms import canonical_spelling, unparseable_iri
 from . import algebra, bgp, matching, planner, probes, relation, solutions
 from .algebra import Block
@@ -25,21 +22,6 @@ def _eval_block_node(ctx, store, part):
     node = algebra.block(part)
     rel = _solve_block(ctx, store, node, _Frame(algebra._active_scope(ctx, store), stream=True))
     return solutions._yield_solutions(ctx, store, rel)
-
-
-def _eval_filter(ctx, store, part):
-    """A ``Filter`` node: the pushdown's block, or — when the block goes back
-    to rdflib (a join step over the pair budget, a shape the pushdown does not
-    take) — rdflib's solutions of the node's pattern, kept by the pushdown's
-    own FILTER (:func:`filters.solution_filter`), so the answer does not
-    depend on which route solved the pattern."""
-    try:
-        return _eval_block_node(ctx, store, part)
-    except NotImplementedError:
-        keep = filters.solution_filter(store, part, ctx)
-    inner = field(part, "p")
-    trace.event("filter_over_rdflib_rows", algebra_node=inner.name)
-    return (solution for solution in evalPart(ctx, inner) if keep(solution))
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,7 +278,9 @@ def _solve_filter(ctx, store, node: algebra.Filter, frame: _Frame) -> Relation:
     return rel
 
 
-def _apply_exists(ctx, store, rel: Relation, exists, scope) -> Relation:
+def _apply_exists(
+    ctx, store, rel: Relation, exists, scope, held: dict | None = None, few: bool = False
+) -> Relation:
     """``FILTER (NOT) EXISTS { body }`` as a semi- or anti-join on the
     variables the body shares with the block: the body is solved once (or,
     for a one-pattern body, as :func:`_plan_side` plans it: for a small
@@ -310,7 +294,17 @@ def _apply_exists(ctx, store, rel: Relation, exists, scope) -> Relation:
     route would differ: under a ``GRAPH`` scoping the block to a graph other
     than the context's (see :func:`_reject_graph_exists`), and where the
     body holds a MINUS and the EXISTS names no variable of the block, or one
-    the block may leave unbound."""
+    the block may leave unbound.
+
+    ``held``, where given, keeps the keys of a body solved apart from the
+    rows — one of several patterns, a pattern matched whole, a body that
+    shares no variable — by the relation's schema: the next relation of
+    that schema (the next batch of rdflib's rows, :mod:`.solution_filters`)
+    is joined to them, the body not solved again. ``few`` says the rows are
+    all there are, and fewer than a first batch: a body of several patterns,
+    which would be solved whole, costs more than their lookups one by one,
+    and is not solved — ``NotImplementedError``, for the caller to decide
+    each row as rdflib does."""
     body, negate = algebra._unwrap_empty_joins(exists.body), exists.negate
     rows = relation._rows_of(rel)
     if not rows:
@@ -339,11 +333,23 @@ def _apply_exists(ctx, store, rel: Relation, exists, scope) -> Relation:
     shared = [v for v in algebra._block_vars(ctx, node, scope) if v in rel.schema]
     if any(v in rel.nullable for v in shared):
         return generic()
-    env = frozenset(rel.schema)
+
+    def joined(keys) -> Relation:
+        ia = [rel.schema.index(v) for v in shared]
+        return rel.with_rows([row for row in rows if (tuple(row[i] for i in ia) in keys) != negate])
+
+    keys = None if held is None else held.get(rel.schema)
+    if keys is not None:
+        return joined(keys)
+    if few and shared and node.single is None:
+        raise NotImplementedError
+    env, apart = frozenset(rel.schema), True
     try:
         if not shared:
             body_rel = _solve_block(ctx, store, node, _Frame(scope, env, limit=1))
             found = next(relation._code_rows(body_rel), None) is not None
+            if held is not None:
+                held[rel.schema] = {()} if found else set()
             if found != negate:
                 return rel
             return rel.with_rows([])
@@ -357,6 +363,8 @@ def _apply_exists(ctx, store, rel: Relation, exists, scope) -> Relation:
                 return rel.with_rows(kept)
             inner = _join_side(store, pat, strategy, rel, rows).right
             assert inner is not None, "a side not probed is matched"
+            # A keep-scan's match is narrowed to these rows' codes.
+            apart = strategy == "hash"
         else:
             inner = _solve_block(ctx, store, node, _Frame(scope, env))
     except NotImplementedError:
@@ -365,11 +373,11 @@ def _apply_exists(ctx, store, rel: Relation, exists, scope) -> Relation:
         # Where the body's solutions leave a key unbound, rdflib's body sees
         # the row's own binding of it, which a semi-join cannot.
         return generic()
-    ia = [rel.schema.index(v) for v in shared]
     ib = [inner.schema.index(v) for v in shared]
     keys = {tuple(row[i] for i in ib) for row in relation._code_rows(inner)}
-    kept = [row for row in rows if (tuple(row[i] for i in ia) in keys) != negate]
-    return rel.with_rows(kept)
+    if held is not None and apart:
+        held[rel.schema] = keys
+    return joined(keys)
 
 
 def _reject_env_references(plan, env) -> None:
