@@ -585,18 +585,20 @@ def _keep_scan_step(store, rel: Relation, work: Pattern, memo, step, stats) -> R
     step.match_rows = work.nrows
     right = matching.restricted(store, work, rel.schema, stats)
     step.restricted_rows = work.nrows
-    return _hash_join_step(rel, right, step)
+    return _hash_join_step(*relation._columnar_sides(rel, right), step)
 
 
 def _hash_step(store, rel: Relation, work: Pattern, memo, step, stats) -> Relation | None:
-    """Match ``work`` whole, through the memo, and hash-join it; ``None``
-    when the join passes the budget."""
+    """Match ``work`` whole, through the memo, and hash-join it, columnar
+    where a row side can become columns (:func:`relation._columnar_sides`);
+    ``None`` when the join passes the budget."""
     calls, native_ns = matching._match_resolved_pattern(store, work, memo)
     stats.initial_calls += calls
     stats.native_ns += native_ns
     step.match_rows = work.nrows
     right = matching.restricted(store, work, rel.schema, stats)
     step.restricted_rows = work.nrows
+    rel, right = relation._columnar_sides(rel, right)
     step.strategy = relation._hash_kind(rel, right)
     return _hash_join_step(rel, right, step)
 
