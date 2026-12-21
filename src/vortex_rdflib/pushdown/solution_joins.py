@@ -107,7 +107,8 @@ def _narrowed_join(ctx, store, p1, p2, leaves: list) -> Iterator:
     narrowing could cost more than the whole right side, which is solved
     and hash-joined as any other (:func:`_hash_join`), the rows read
     included. Otherwise each pattern is joined, by the block solver, with a
-    VALUES table of the distinct keys (:func:`_left_keys`); a pattern no key
+    VALUES table of the distinct keys (:func:`_left_keys`), and probed for
+    them where it is far larger (:func:`_leaf_rows`); a pattern no key
     narrows is solved whole. The rows the patterns give are those of the
     right side the left rows can join, duplicates kept, in the UNION's
     order. An empty right side reads no left row."""
@@ -183,10 +184,19 @@ def _left_keys(ctx, leaf, rows: list) -> list[dict] | None:
 def _leaf_rows(ctx, store, leaf, table: list[dict] | None) -> Iterator:
     """A one-pattern BGP's solutions, joined with the VALUES rows ``table``
     by the block solver where there is one and the solver takes it, else
-    its solutions whole."""
+    its solutions whole.
+
+    The join is lazy, as ``algebra.analyse`` makes one with no Join, Slice
+    or Distinct below it, so the solver joins the pattern as a lazy join's
+    one-pattern side (:func:`blocks._plan_side`): probed for each key where
+    it is over ``SETTINGS.probe_fanout`` times as large as the table,
+    keep-scanned where a probe would scan, else matched whole. A join that
+    is not lazy matches it whole, however few the keys."""
     if table is not None:
+        join = Join(ToMultiSet(Values(table)), leaf)
+        join["lazy"] = True
         try:
-            return blocks._eval_block_node(ctx, store, Join(ToMultiSet(Values(table)), leaf))
+            return blocks._eval_block_node(ctx, store, join)
         except NotImplementedError:
             pass
     return evalPart(ctx, leaf)

@@ -88,14 +88,30 @@ GRAPH_VARIABLE = """SELECT ?g ?s ?v ?total WHERE { GRAPH ?g { ?s <http://ex/scor
     { SELECT ?s (SUM(?v) AS ?total) WHERE { ?s <http://ex/score> ?v } GROUP BY ?s } } }"""
 
 
-@pytest.fixture(scope="module")
-def quads_file(tmp_path_factory):
+#: DATA with a thousand more prices: a price pattern that a few keys probe,
+#: being over ``SETTINGS.probe_fanout`` times as large.
+WIDE_DATA = DATA + "".join(
+    f'<http://ex/w{i}> <http://ex/price> "{i}"^^{_INT} .\n' for i in range(1000)
+)
+
+
+def _serialized(tmp_path_factory, data: str) -> str:
     directory = tmp_path_factory.mktemp("solution-joins")
     source = directory / "data.nq"
-    source.write_text(DATA, encoding="utf-8")
+    source.write_text(data, encoding="utf-8")
     path = directory / "data.vortex"
     serialize_rdf(str(source), str(path), layout="dictionary")
     return str(path)
+
+
+@pytest.fixture(scope="module")
+def quads_file(tmp_path_factory):
+    return _serialized(tmp_path_factory, DATA)
+
+
+@pytest.fixture(scope="module")
+def wide_file(tmp_path_factory):
+    return _serialized(tmp_path_factory, WIDE_DATA)
 
 
 def _dataset(path: str, in_memory: bool = False) -> Dataset:
@@ -297,6 +313,15 @@ def test_a_narrowed_join_answers_as_sparql_does(quads_file, in_memory, sparql):
 
 
 @pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
+@pytest.mark.parametrize("sparql", NARROWED_SHAPES.values(), ids=NARROWED_SHAPES.keys())
+def test_a_narrowed_join_answers_as_sparql_does_over_wide_data(wide_file, in_memory, sparql):
+    """Over WIDE_DATA, the price pattern outnumbers a few keys and is probed
+    for them, a key the store does not hold among them (``foreign-key``,
+    ``over-the-cap-union``)."""
+    assert _rows(_dataset(wide_file, in_memory), sparql) == oracle.query_rows(WIDE_DATA, sparql)
+
+
+@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
 def test_a_join_is_narrowed_in_each_named_graph(quads_file, in_memory):
     """Under ``GRAPH ?g`` the right side is counted and matched in the
     graph rdflib made active, each row twice for the UNION's two copies."""
@@ -344,6 +369,25 @@ def test_a_right_side_of_patterns_is_narrowed_to_the_left_keys(quads_file, monke
         "right_total": 6,
     }
     assert [event for event in trace if event["event"] == "join_over_solutions"] == []
+
+
+@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
+def test_a_narrowed_pattern_is_probed_for_the_keys(wide_file, monkeypatch, capsys, in_memory):
+    """Each pattern meets the keys as a lazy join's one-pattern side meets
+    its left rows: the price pattern, a thousand times as large as the one
+    key, is probed for it, and the product pattern, three rows, matched
+    whole."""
+    dataset = _dataset(wide_file, in_memory)
+    _traced(monkeypatch, capsys)
+    sparql = """SELECT ?offer ?x WHERE {
+        { SELECT DISTINCT ?offer WHERE { ?offer <http://ex/product> <http://ex/q> } }
+        { ?offer <http://ex/price> ?x } UNION { ?offer <http://ex/product> ?x } }"""
+    assert _rows(dataset, sparql) == oracle.query_rows(WIDE_DATA, sparql)
+    plans = [event for event in captured_trace(capsys) if event["event"] == "join_plan_complete"]
+    assert [(e["strategy"], e["input_rows"], e["native_probe_call_count"]) for e in plans] == [
+        ("probe", 1, 1),
+        ("hash", 1, 0),
+    ]
 
 
 def test_a_left_side_over_the_cap_joins_the_whole_right_side(quads_file, monkeypatch, capsys):

@@ -1156,7 +1156,7 @@ each offer's average would cover that offer's own price alone.
   side is solved once, through `evalPart`, so the parts the hook answers below
   it are still pushed down. The right side's solutions are held, and the left
   side's are streamed and hash-joined into them
-  ([`_join_solutions`](../src/vortex_rdflib/pushdown/solution_joins.py#L210)),
+  ([`_join_solutions`](../src/vortex_rdflib/pushdown/solution_joins.py#L220)),
   duplicates kept on both sides. rdflib puts the right side of such a join in
   a `set()` and checks every left row against every right row.
 - **Narrowed join**
@@ -1167,8 +1167,15 @@ each offer's average would cover that offer's own price alone.
   left side is read up to as many rows as the right side has per pattern.
   Each pattern is then joined, by the block solver, with a `VALUES` table of
   the left rows' distinct terms for its variables that every row binds to an
-  IRI ([`_left_keys`](../src/vortex_rdflib/pushdown/solution_joins.py#L163)),
-  and the rows the patterns give are hash-joined as above.
+  IRI ([`_left_keys`](../src/vortex_rdflib/pushdown/solution_joins.py#L164)),
+  and the rows the patterns give are hash-joined as above. That join is lazy,
+  as `algebra.analyse` makes one with no `Join`, `Slice` or `Distinct` below
+  it ([`_leaf_rows`](../src/vortex_rdflib/pushdown/solution_joins.py#L184)),
+  so the block solver joins the pattern as a lazy join's one-pattern side
+  ([`_plan_side`](../src/vortex_rdflib/pushdown/blocks.py#L658)). Where the
+  pattern holds over `probe_fanout` times as many rows as there are keys, it
+  is probed for each key, or keep-scanned where a probe would scan the store;
+  otherwise it is matched whole.
   - A literal or blank-node key, a key some row leaves unbound, and a
     variable the query binds narrow nothing. A pattern with no key left is
     matched whole.
@@ -1178,6 +1185,12 @@ each offer's average would cover that offer's own price alone.
   - On BSBM BI 10K, Q6's right side is four rating patterns holding 280,111
     rows. Narrowed to one producer's 643 reviews, they give 1,838 rows, and
     the instance takes 0.41 s instead of 1.55 s.
+  - A probed pattern reads only the keys' rows. On BSBM 10K, three products'
+    keys against `?review bsbm:reviewFor ?product` (100,000 rows) take 3.3
+    ms, against 34 ms with the pattern matched whole. In 31 of BI Q6's 40
+    instances, a producer's 108 to 643 reviews probe the rating patterns, of
+    about 70,000 rows each: those instances take 8.5 s instead of 10.4 s. The
+    other 9, with 817 reviews or more, match the patterns whole.
 
 rdflib carries some unbound variables as `None` (a `GROUP BY` key that the
 group's pattern never binds), which its join compares as a term. The hash join
@@ -1513,8 +1526,9 @@ shapes under
   file-backed and in memory; that a sub-SELECT is solved once per query and
   active graph, under the query's `initBindings`, streamed when it is
   evaluated once, and dropped with the query's scope; that a right side of
-  patterns is narrowed to the left side's keys where they are few enough, and
-  which keys narrow it; and the hash join against a nested loop over random
+  patterns is narrowed to the left side's keys where they are few enough,
+  which keys narrow it, and that a pattern far larger than the keys is probed
+  for them; and the hash join against a nested loop over random
   solutions with unbound values, and its cancel checks.
 - [`tests/support.py`](../tests/support.py) holds what the test modules share:
   [`both_ways`](../tests/support.py#L48), the trace reader, and the spies over
