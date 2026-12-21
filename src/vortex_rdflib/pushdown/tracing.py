@@ -104,8 +104,10 @@ class _JoinStep:
     """One step of a BGP's join, for its trace events: ``pat`` joined into
     the relation of ``running`` rows (step ``execution_index`` of the plan),
     the count it was planned with (``estimate``, counted at the step up to
-    ``count_limit`` when it was not planned), the variables it shares, and
-    what the step did — its ``strategy``, set by each strategy it tries
+    ``count_limit`` when it was not planned), the variables it shares — the
+    relation's and the pattern's it joins on as equal (``equated``), where
+    an equality conjunct links them (:func:`_equality_link`) — and what the
+    step did — its ``strategy``, set by each strategy it tries
     (:func:`_tiers`), how a streamed step is fed, its pairs, its pattern's
     rows before and after their restrictions, and its probes. Where its
     rows came from follows (:func:`_trace_join_step`)."""
@@ -116,6 +118,7 @@ class _JoinStep:
     estimate: int
     count_limit: int | None
     shared_count: int
+    equated: list[str] | None = None
     strategy: str | None = None
     feed: str | None = None
     pair_count: int | None = None
@@ -156,6 +159,7 @@ def _trace_join_step(step: _JoinStep, rel: Relation, put_back: list, elapsed_ns:
         output_rows=None if rel.pieces is not None else _step_rows(rel),
         output_columns=len(rel.schema),
         shared_variable_count=step.shared_count,
+        equated_variables=step.equated,
         elapsed_ns=elapsed_ns,
     )
 

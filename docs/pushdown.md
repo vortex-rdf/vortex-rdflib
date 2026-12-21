@@ -112,7 +112,7 @@ on an in-memory store) check it as they are made
 probes are calls of one kind or the other, so each is a check point of its
 own. The loops between calls check it too: the pieces of a streamed join, the
 rows rdflib finishes, and the slices
-([`_column_rows`](../src/vortex_rdflib/pushdown/relation.py#L499)) and decode chunks
+([`_column_rows`](../src/vortex_rdflib/pushdown/relation.py#L516)) and decode chunks
 ([`_yield_rows`](../src/vortex_rdflib/pushdown/solutions.py#L120)) the rows of a result
 are read in. `token.cancel()`, from any thread, then raises
 `vortex_rdf.Cancelled` at the next of these, so a result whose rows are decoded
@@ -210,7 +210,7 @@ A consumer that stops early, such as a `LIMIT` or an `EXISTS` that found a
 match, never decodes the rows it did not read. Columns are turned into Python
 tuples one slice at a time, for the same reason, each slice followed by a check
 of the cancel token
-([`_column_rows`](../src/vortex_rdflib/pushdown/relation.py#L499)).
+([`_column_rows`](../src/vortex_rdflib/pushdown/relation.py#L516)).
 [`Store.triples`](../src/vortex_rdflib/store.py#L251), which rdflib's own
 evaluator calls for the nodes the hook leaves to it, reads and decodes its
 match in the same chunks.
@@ -256,7 +256,7 @@ call:
    matched separately.
 5. The two sides are about the same size, so they are joined in one go rather
    than row by row: a native join on `?m`
-   ([`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L349)). The block's
+   ([`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L366)). The block's
    relation has the schema `(?m, ?o, ?s)`.
 6. The head works on codes: `Project` keeps the `?o` column, `Distinct` drops
    duplicate codes natively, and `Slice` takes the first five rows.
@@ -280,7 +280,7 @@ pattern directly. Its columns become the relation without being copied into
 Python ([`_rel_from_pattern`](../src/vortex_rdflib/pushdown/matching.py#L526)).
 
 Several patterns go to
-[`_join_incremental_bgp`](../src/vortex_rdflib/pushdown/planner.py#L87), which plans
+[`_join_incremental_bgp`](../src/vortex_rdflib/pushdown/planner.py#L91), which plans
 the join from the pattern sizes:
 
 1. **Resolve.** [`_pattern_terms`](../src/vortex_rdflib/pushdown/matching.py#L244)
@@ -293,7 +293,7 @@ the join from the pattern sizes:
    the pattern unsatisfiable, counted and matched by no call. It is held as a
    [`Pattern`](../src/vortex_rdflib/pushdown/matching.py#L21), which the steps below
    fill in: its keep, its count, its match.
-2. **Count.** [`_count_patterns`](../src/vortex_rdflib/pushdown/planner.py#L26) asks
+2. **Count.** [`_count_patterns`](../src/vortex_rdflib/pushdown/planner.py#L30) asks
    vortex-rdf how many quads each pattern selects (`count_quads`), without the
    pattern's keep. A count is much cheaper than a match, since no columns come
    back. Patterns with more bound terms are counted first — the point patterns
@@ -313,8 +313,10 @@ the join from the pattern sizes:
 4. **Seed.** The smallest counted pattern is matched first and becomes the
    running relation.
 5. **Extend.** Each next step takes the smallest remaining pattern that shares
-   a variable with the relation (or the smallest one overall, for a cross
-   product; an uncounted pattern ranks last) and joins it in one of three ways:
+   a variable with the relation (with none sharing one, the smallest that a
+   FILTER's `?a = ?b` links to it, see [Equality joins](#equality-joins), or
+   else the smallest one overall, for a cross product; an uncounted pattern
+   ranks last) and joins it in one of three ways:
    - **Probe join** ([`_probe_join`](../src/vortex_rdflib/pushdown/probes.py#L277)),
      when the relation is at least
      [`SETTINGS.probe_fanout`](../src/vortex_rdflib/settings.py#L179) (100) times
@@ -350,26 +352,26 @@ the join from the pattern sizes:
      extends its row whole, the rows zipped from the answer's columns, unless a
      returned row has something to check: a variable the pattern repeats, a
      keep column, or a row predicate.
-   - **Keep-scan** ([`_keep_scan`](../src/vortex_rdflib/pushdown/planner.py#L641)),
+   - **Keep-scan** ([`_keep_scan`](../src/vortex_rdflib/pushdown/planner.py#L729)),
      when the relation is that much smaller but each probe would scan the
      store: the pattern is matched once, narrowed to the codes the relation
      binds (see [Keep-scans](#keep-scans)).
    - **Hash join** otherwise: the pattern is matched once and joined
-     ([`_hash_join`](../src/vortex_rdflib/pushdown/relation.py#L319)). When
+     ([`_hash_join`](../src/vortex_rdflib/pushdown/relation.py#L336)). When
      the two sides share exactly one variable,
-     [`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L349) pairs the rows
+     [`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L366) pairs the rows
      with the native `join_indices` and gathers the columns with `take`, so
      the result stays columnar. A side held as rows — a probe step's rows, or
      a pattern that repeats a variable, as in `?x <p> ?x` — first becomes
      native columns
-     ([`_columnar_sides`](../src/vortex_rdflib/pushdown/relation.py#L280)),
+     ([`_columnar_sides`](../src/vortex_rdflib/pushdown/relation.py#L297)),
      unless its rows hold a code outside the dictionary or an unbound
      variable, which a `u64` column cannot. The other cases (several shared
      variables, a cross product, rows that stay rows) use the Python hash join
-     [`_join`](../src/vortex_rdflib/pushdown/relation.py#L396).
+     [`_join`](../src/vortex_rdflib/pushdown/relation.py#L413).
 
    A step tries its ways in order, one function each
-   ([`_tiers`](../src/vortex_rdflib/pushdown/planner.py#L496)), until one joins
+   ([`_tiers`](../src/vortex_rdflib/pushdown/planner.py#L584)), until one joins
    within the pair budget: a probe join whose rows pass a quarter of the
    budget is planned again as a keep-scan, and the last step that shares one
    variable streams once the others are over the budget (tier 1, below).
@@ -404,13 +406,13 @@ built:
 - **Hash join.** A step whose sides' rows multiply to no more than the budget
   cannot pass it, and is built uncounted. Past that product bound, the
   columnar join gives `join_indices` the budget as its `max_pairs`
-  ([`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L349)), so the kernel
+  ([`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L366)), so the kernel
   counts the pairs natively before it builds any. A step that counts more
   than the budget is refused (`JoinTooLarge`) and raises
-  [`OverBudget`](../src/vortex_rdflib/pushdown/relation.py#L234) with that count
+  [`OverBudget`](../src/vortex_rdflib/pushdown/relation.py#L251) with that count
   before any pair exists; one within it is built in the same call. A join of
   Python rows counts the pairs of its first shared variable natively first
-  ([`_hash_join`](../src/vortex_rdflib/pushdown/relation.py#L319):
+  ([`_hash_join`](../src/vortex_rdflib/pushdown/relation.py#L336):
   `U64Column.join_count`, no pair built), which is an upper bound when it
   shares several.
 - **Probe join.** It has no pairs to count, so it stops once its rows pass a
@@ -432,7 +434,7 @@ goes to the first of three tiers that takes it.
    at a time. The side with fewer rows is grouped on the shared variable
    (`U64Column.groups`), and the other side is fed through the groups in slices
    of at most [`SETTINGS.piece_rows`](../src/vortex_rdflib/settings.py#L186) rows
-   ([`_slices`](../src/vortex_rdflib/pushdown/relation.py#L388), `U64Column.slice`). A
+   ([`_slices`](../src/vortex_rdflib/pushdown/relation.py#L405), `U64Column.slice`). A
    pattern that is not read yet and counts more rows than both the budget and
    the relation, or whose keep-scan came back over the budget, is not matched
    whole. The first of these is chosen on the pattern's size alone, before any
@@ -448,12 +450,12 @@ goes to the first of three tiers that takes it.
    being rows of the grouped side, which is held already), and
    `CodeGroups.gather` fills the columns of the pairs.
 2. **Reorder** (tier 2,
-   [`_fits`](../src/vortex_rdflib/pushdown/planner.py#L429)). Any other step is put
+   [`_fits`](../src/vortex_rdflib/pushdown/planner.py#L517)). Any other step is put
    back. A step works on a copy of its pattern and keeps it only once it
    completes, so the pattern is as it was planned: unread, with its match
    left in the memo when the step read it whole (a keep-scan's match, narrowed
    by the relation's codes, is never memoized:
-   [`_keep_scan`](../src/vortex_rdflib/pushdown/planner.py#L641)), and the next step takes the first
+   [`_keep_scan`](../src/vortex_rdflib/pushdown/planner.py#L729)), and the next step takes the first
    other pattern that shares a variable with the relation and provably fits. A
    pattern fits when the relation's rows times its count (a count that did not
    stop at its cap) are within the budget, or when the step would hash-join it,
@@ -478,7 +480,7 @@ The relation of a streamed step has neither columns nor rows. Its body is
 of column tuples, consumed once. A consumer that reads its rows as they come
 (the emitter, `DISTINCT`, `COUNT`, `ASK`) pulls a piece at a time and lets each
 go before the next is gathered
-([`_piece_rows`](../src/vortex_rdflib/pushdown/relation.py#L484)), so a streamed join
+([`_piece_rows`](../src/vortex_rdflib/pushdown/relation.py#L501)), so a streamed join
 holds one piece, besides its grouped side and the side it feeds through the
 groups, which is held too unless it is a pattern fed in chunks. A `LIMIT` or an
 `ASK` stops pulling after the piece it needs, and closing the rows closes the
@@ -491,7 +493,7 @@ them as its body.
 
 When the relation is far smaller than a pattern but each probe would scan the
 store, probing per row would scan it once per row.
-[`_keep_scan`](../src/vortex_rdflib/pushdown/planner.py#L641) matches the pattern once
+[`_keep_scan`](../src/vortex_rdflib/pushdown/planner.py#L729) matches the pattern once
 instead. For each variable the pattern shares with the relation, the
 relation's distinct codes, ascending, become a native keep at every position
 the variable takes
@@ -627,14 +629,14 @@ evaluated here: its conjunct goes to rdflib, which raises.
 ### Splitting into conjuncts
 
 [`_solve_filter`](../src/vortex_rdflib/pushdown/blocks.py#L214) calls
-[`analyze_filter`](../src/vortex_rdflib/filters/__init__.py#L140), which splits the
+[`analyze_filter`](../src/vortex_rdflib/filters/__init__.py#L142), which splits the
 expression at its top-level `&&`. A row passes only when every part (a
 **conjunct**) is true, so each conjunct can be handled on its own. Conjuncts
 are grouped by how many of the block's variables they use
-([`FilterPlan`](../src/vortex_rdflib/filters/__init__.py#L119)):
+([`FilterPlan`](../src/vortex_rdflib/filters/__init__.py#L121)):
 
 - **No variable:** evaluated once
-  ([`evaluate_constant`](../src/vortex_rdflib/filters/__init__.py#L240)). If it is
+  ([`evaluate_constant`](../src/vortex_rdflib/filters/__init__.py#L262)). If it is
   false, the block is empty and nothing is matched.
 - **One variable:** pushed down to the patterns and `VALUES` tables that bind
   the variable, so rows are dropped before any join.
@@ -651,7 +653,7 @@ are grouped by how many of the block's variables they use
     conjunct is applied after the join.
 - **Several variables:** applied to the joined rows, with each answer
   remembered per distinct tuple of codes
-  ([`tuple_predicate`](../src/vortex_rdflib/filters/__init__.py#L365)). Over columns,
+  ([`tuple_predicate`](../src/vortex_rdflib/filters/__init__.py#L387)). Over columns,
   the test runs while the rows stream out
   ([`_filter_relation`](../src/vortex_rdflib/pushdown/relation.py#L224)), so a `LIMIT`
   above stops it early.
@@ -666,18 +668,18 @@ but never the right side of an `OPTIONAL` or `MINUS` (that side gets
 `NOTHING`), where dropping a row would change the answer.
 
 During a BGP join, a conjunct over several variables (one the fast route below
-can compile) gets two more chances to act early:
+can compile) gets three more chances to act early:
 
 - **Early pruning**
-  ([`_prune_early`](../src/vortex_rdflib/pushdown/planner.py#L367)): once the relation
+  ([`_prune_early`](../src/vortex_rdflib/pushdown/planner.py#L455)): once the relation
   binds all of the conjunct's variables, the conjunct may be applied mid-join.
   This only happens when a smaller relation would let a later pattern be probed
   instead of matched whole, and it stops as soon as too many rows pass.
 - **Specialization**
-  ([`_specialize_tuple_conjuncts`](../src/vortex_rdflib/pushdown/planner.py#L296)):
+  ([`_specialize_tuple_conjuncts`](../src/vortex_rdflib/pushdown/planner.py#L384)):
   when the relation holds a single value for every variable of the conjunct
   but one, the conjunct becomes a test of that one variable
-  ([`specialize`](../src/vortex_rdflib/filters/__init__.py#L228)), evaluated by
+  ([`specialize`](../src/vortex_rdflib/filters/__init__.py#L250)), evaluated by
   vortex-rdf over the codes the pattern binding it brings. For example, once
   `?ref` is bound to a single value, `?v < ?ref + 10` is a numeric comparison
   over the `?v` codes of that match or of those probes. Every row the BGP
@@ -685,12 +687,56 @@ can compile) gets two more chances to act early:
   (`Relation.applied`), a join reports what its sides applied, and the FILTER
   does not evaluate it again; the right side of a group join is not handed what
   its left side applied.
+- **Equality joins**, below.
+
+### Equality joins
+
+A conjunct `?a = ?b` between the variables of two patterns that share none
+would make their join a cross product, every pair then tested by the FILTER.
+BSBM BI Q2's inner query is one: the features of one product against every
+product's.
+
+```sparql
+SELECT ?other (COUNT(*) AS ?shared) WHERE {
+  <product> <feature> ?f1 .
+  ?other <feature> ?f2 .
+  FILTER(?f1 = ?f2)
+} GROUP BY ?other
+```
+
+When no remaining pattern shares a variable with the relation, the next step
+takes the first that such a conjunct links to it, the relation binding `?a`
+and the pattern `?b`
+([`_equality_link`](../src/vortex_rdflib/pushdown/planner.py#L328)). The step
+joins the pattern on `?b` as if the relation bound it to the codes it binds
+`?a` to ([`_with_copy`](../src/vortex_rdflib/pushdown/relation.py#L234)): by
+probes, a keep-scan or a hash join, as a step on a shared variable does, and
+streamed as one when it is the last over the budget. Every row it makes has
+`?a` and `?b` the same term, which passes the conjunct, so the relation
+reports it applied. The step's trace names the two variables
+(`equated_variables`). Where the relation binds `?a` to a single code,
+specialization (above) would make the conjunct a test of `?b` alone, but on a
+cross product, which matches the pattern whole; the link comes first, so the
+step can probe the pattern or narrow its match to the relation's codes.
+
+Equal codes are equal terms, but `=` is the identity of two terms only when
+one of them is not a literal: literals compare by value (`"1"` equals
+`"01"^^xsd:integer` and `"1.0"^^xsd:decimal`), and a NaN equals nothing, itself
+included. So the step joins on the link only where no pair can be two
+literals: the relation binds `?a` to no literal (a code in the literals'
+range, [`_binds_literal`](../src/vortex_rdflib/pushdown/planner.py#L368)), or
+`?b` is a subject or a predicate. A step leaves a bound variable's
+restrictions to the pattern that bound it, so the link is not taken either
+where the FILTER restricts `?b` alone, a keep at its positions or a deferred
+conjunct, such as `?b != <iri>`. Otherwise, as for any other shape
+(`STR(?a) = STR(?b)`, `sameTerm`), the step takes the cross product and the
+FILTER tests each pair.
 
 ### Evaluating in Python
 
 Python evaluates a conjunct once per distinct value (or tuple of values), never
 once per row. It has two routes
-([`evaluate_column`](../src/vortex_rdflib/filters/__init__.py#L245)):
+([`evaluate_column`](../src/vortex_rdflib/filters/__init__.py#L267)):
 
 - **Fast route.** [`compile_fast`](../src/vortex_rdflib/filters/compiler.py#L385)
   compiles a known set of expression shapes into a Python function that reads
@@ -703,7 +749,7 @@ once per row. It has two routes
   an error (treated as false). A comparison of values of an XML Schema type
   SPARQL 1.1 leaves open is *unknown*, and goes to the generic route.
 - **Generic route.** rdflib's own evaluator (`_ebv`) on the decoded term
-  ([`Conjunct.generic`](../src/vortex_rdflib/filters/__init__.py#L103)). It handles the
+  ([`Conjunct.generic`](../src/vortex_rdflib/filters/__init__.py#L105)). It handles the
   *unknown* values and every expression the fast route does not cover, with
   rdflib's semantics. For a conjunct of one variable, the values it handles
   are decoded in one `decode_many` call.
@@ -720,7 +766,7 @@ route writes the one rdflib writes (`1.5 + 4.5` is `"6.0"^^xsd:decimal`), and
 ### Native predicates
 
 How a single-variable conjunct is decided is settled once, when it is
-compiled ([`_compile_conjunct`](../src/vortex_rdflib/filters/__init__.py#L166)),
+compiled ([`_compile_conjunct`](../src/vortex_rdflib/filters/__init__.py#L168)),
 by the switches; vortex-rdf decides some
 ([`native_shape`](../src/vortex_rdflib/filters/native.py#L497)), never over the whole
 dictionary: a keep narrows the scan itself, and every other shape is evaluated
@@ -930,7 +976,7 @@ SELECT ?p (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p
   aggregate adds the weights. The join is a lazy group join's one-pattern
   side ([`_join_side`](../src/vortex_rdflib/pushdown/blocks.py#L720)) or a
   BGP's last probe step
-  ([`_probe_count_step`](../src/vortex_rdflib/pushdown/planner.py#L548)),
+  ([`_probe_count_step`](../src/vortex_rdflib/pushdown/planner.py#L636)),
   under `GRAPH` and under a `FILTER` that leaves nothing to test on the rows.
   The probes step aside where only the rows tell: a new variable at two
   positions, a code-column keep or a deferred restriction on one, and the
@@ -1002,9 +1048,9 @@ When the right side of an `OPTIONAL`, of a lazy group join or of an `EXISTS` is
 a single pattern, [`_plan_side`](../src/vortex_rdflib/pushdown/blocks.py#L658)
 counts it first, only as far as the decision needs: up to the left relation's
 rows × `SETTINGS.probe_fanout` + 1
-([`count_at_step`](../src/vortex_rdflib/pushdown/planner.py#L460)). It plans the
+([`count_at_step`](../src/vortex_rdflib/pushdown/planner.py#L548)). It plans the
 join as a BGP's join step does
-([`step_rule`](../src/vortex_rdflib/pushdown/planner.py#L473)), and
+([`step_rule`](../src/vortex_rdflib/pushdown/planner.py#L561)), and
 [`_join_side`](../src/vortex_rdflib/pushdown/blocks.py#L720) joins it. If the left relation
 is at least `SETTINGS.probe_fanout` times smaller than that count, the pattern
 is probed once per left row where each probe is a point lookup (with
@@ -1272,7 +1318,7 @@ a relation, which then joins like any other:
   dropped, even where a pattern that binds the variable tests it too. Each
   distinct term is tested once, as the query writes it, which is the term
   rdflib binds
-  ([`constant_predicate`](../src/vortex_rdflib/filters/__init__.py#L389)).
+  ([`constant_predicate`](../src/vortex_rdflib/filters/__init__.py#L411)).
 
 **Left to rdflib:** a constant whose rdflib term differs from the dictionary's
 term, such as `"042"^^xsd:integer` (rdflib would return the query's own
@@ -1377,21 +1423,21 @@ vortex-rdf opens a file-backed store memory-mapped.
 | Primitive | Where it is used |
 | --- | --- |
 | `match_codes`, `count_quads` | Every pattern match and count. |
-| `count_quads_many`, `match_codes_many` | Counting several scanning patterns at once ([`_count_patterns`](../src/vortex_rdflib/pushdown/planner.py#L26)); batched probes for joins, `OPTIONAL` and `EXISTS` ([`_run_probes`](../src/vortex_rdflib/pushdown/probes.py#L167)), whose answers are pulled one at a time as the join reaches them ([`_batch_answers`](../src/vortex_rdflib/pushdown/probes.py#L252)). `lookahead=` sets how far ahead of the pulls a batch of scanning probes runs; a batch of point lookups keeps the binding's default ([`_probe_lookahead`](../src/vortex_rdflib/pushdown/probes.py#L94)). |
+| `count_quads_many`, `match_codes_many` | Counting several scanning patterns at once ([`_count_patterns`](../src/vortex_rdflib/pushdown/planner.py#L30)); batched probes for joins, `OPTIONAL` and `EXISTS` ([`_run_probes`](../src/vortex_rdflib/pushdown/probes.py#L167)), whose answers are pulled one at a time as the join reaches them ([`_batch_answers`](../src/vortex_rdflib/pushdown/probes.py#L252)). `lookahead=` sets how far ahead of the pulls a batch of scanning probes runs; a batch of point lookups keeps the binding's default ([`_probe_lookahead`](../src/vortex_rdflib/pushdown/probes.py#L94)). |
 | `match_code_chunks` | The chunks a streamed join step is fed from ([`_streamed_step`](../src/vortex_rdflib/pushdown/streaming.py#L90)), and the chunks `Store.triples` reads a large pattern in ([`_code_matches`](../src/vortex_rdflib/store.py#L464)). |
-| `keep=` on a match or count | Kind tests and IRI equality ([`native_restriction`](../src/vortex_rdflib/filters/native.py#L596)), dropping the default graph under `GRAPH ?g` ([`_exclude_default_graph`](../src/vortex_rdflib/pushdown/matching.py#L335)), the codes a keep-scan joins on ([`_keep_scan`](../src/vortex_rdflib/pushdown/planner.py#L641)), exact `ASK` and `COUNT` answers. |
+| `keep=` on a match or count | Kind tests and IRI equality ([`native_restriction`](../src/vortex_rdflib/filters/native.py#L596)), dropping the default graph under `GRAPH ?g` ([`_exclude_default_graph`](../src/vortex_rdflib/pushdown/matching.py#L335)), the codes a keep-scan joins on ([`_keep_scan`](../src/vortex_rdflib/pushdown/planner.py#L729)), exact `ASK` and `COUNT` answers. |
 | `limit=` on a match or count | `LIMIT` over a single pattern ([`_limit_reaches_match`](../src/vortex_rdflib/pushdown/matching.py#L225)), `ASK`, `EXISTS` probes, the existence probes of a join in a fixed graph, the counts that only decide probe or match ([`_count_pattern`](../src/vortex_rdflib/pushdown/matching.py#L121)), a keep-scan's match (one row past the budget) and `Store.triples`' first match of a pattern (one row past a chunk). `offset=` is not used: an `OFFSET` is applied to the code rows. |
 | `cancel=` on a match, count, batch or chunk call (`CancelToken`) | The token the query runs under: every batch and chunk call is given it, and so is each one-shot call the token can stop ([`boundary.py`](../src/vortex_rdflib/boundary.py)). |
 | `TermDict.filter_codes` | FILTER predicates over the codes a query produced ([`evaluate`](../src/vortex_rdflib/filters/native.py#L293)). |
-| `TermDict.filter_codes_all`, `TermPredicate` | A variable's FILTER predicates that read the same codes, in one call, where vortex-rdf has it (0.17; [`_steps`](../src/vortex_rdflib/filters/__init__.py#L270)). |
+| `TermDict.filter_codes_all`, `TermPredicate` | A variable's FILTER predicates that read the same codes, in one call, where vortex-rdf has it (0.17; [`_steps`](../src/vortex_rdflib/filters/__init__.py#L292)). |
 | `TermDict.encode` | The terms of every pattern, each once per query ([`_coded`](../src/vortex_rdflib/pushdown/matching.py#L297)). |
 | `TermDict.encode_many` | `VALUES` constants ([`_constant_codes`](../src/vortex_rdflib/pushdown/blocks.py#L180)), the IRIs of an IRI equality or inequality ([`_iri_codes`](../src/vortex_rdflib/filters/native.py#L260)) and the canonical spellings of the typed literals `DISTINCT` and `COUNT` alias ([`_canonical_twins`](../src/vortex_rdflib/pushdown/aliasing.py#L122)). |
 | `TermDict.decode_many` | Decoding results ([`_prime_decode_cache`](../src/vortex_rdflib/store.py#L538)) and the IRIs `ORDER BY` ranks ([`_rank_codes`](../src/vortex_rdflib/pushdown/head.py#L167)). |
 | `TermDict.prefix_range` | The code range of each term kind ([`KindRanges`](../src/vortex_rdflib/terms.py#L301)). |
-| `U64Column.distinct`, `value_counts` | `DISTINCT` over one variable and a variable's candidate codes ([`_distinct_codes`](../src/vortex_rdflib/pushdown/relation.py#L258)), `GROUP BY` counts ([`_columnar_groups`](../src/vortex_rdflib/pushdown/aggregate.py#L333)). |
-| `U64Column.join_indices`, `take` | The columnar join ([`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L349)), which passes the pair budget as `max_pairs=` past the product bound, so the kernel counts the pairs before it builds any; compacting a match to the rows a FILTER keeps ([`_compact_pattern`](../src/vortex_rdflib/pushdown/matching.py#L481)), a group's rows for `COUNT(DISTINCT)`, intersecting keeps ([`intersect_keeps`](../src/vortex_rdflib/filters/native.py#L611)). |
-| `U64Column.join_count` | The pairs of a join of Python rows, counted before it is built ([`_hash_join`](../src/vortex_rdflib/pushdown/relation.py#L319)), and whether a pattern fits when a step is reordered ([`_fits`](../src/vortex_rdflib/pushdown/planner.py#L429)). |
-| `U64Column.groups`, `CodeGroups.count` and `gather`, `U64Column.slice` | A streamed join step: the grouped side, the pairs and the columns of each slice or chunk, and the slices of the fed side ([`_streamed_step`](../src/vortex_rdflib/pushdown/streaming.py#L90), [`_gather_pieces`](../src/vortex_rdflib/pushdown/streaming.py#L20), [`_slices`](../src/vortex_rdflib/pushdown/relation.py#L388)). |
+| `U64Column.distinct`, `value_counts` | `DISTINCT` over one variable and a variable's candidate codes ([`_distinct_codes`](../src/vortex_rdflib/pushdown/relation.py#L275)), `GROUP BY` counts ([`_columnar_groups`](../src/vortex_rdflib/pushdown/aggregate.py#L333)). |
+| `U64Column.join_indices`, `take` | The columnar join ([`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L366)), which passes the pair budget as `max_pairs=` past the product bound, so the kernel counts the pairs before it builds any; compacting a match to the rows a FILTER keeps ([`_compact_pattern`](../src/vortex_rdflib/pushdown/matching.py#L481)), a group's rows for `COUNT(DISTINCT)`, intersecting keeps ([`intersect_keeps`](../src/vortex_rdflib/filters/native.py#L611)). |
+| `U64Column.join_count` | The pairs of a join of Python rows, counted before it is built ([`_hash_join`](../src/vortex_rdflib/pushdown/relation.py#L336)), and whether a pattern fits when a step is reordered ([`_fits`](../src/vortex_rdflib/pushdown/planner.py#L517)). |
+| `U64Column.groups`, `CodeGroups.count` and `gather`, `U64Column.slice` | A streamed join step: the grouped side, the pairs and the columns of each slice or chunk, and the slices of the fed side ([`_streamed_step`](../src/vortex_rdflib/pushdown/streaming.py#L90), [`_gather_pieces`](../src/vortex_rdflib/pushdown/streaming.py#L20), [`_slices`](../src/vortex_rdflib/pushdown/relation.py#L405)). |
 
 ## Switches
 
@@ -1521,7 +1567,8 @@ shapes under
   budget and what it sets off: the product bound and the native count, the
   three tiers (streamed pieces, a pattern joined first, rdflib finishing the
   rest, and the hand-back where it cannot), keep-scans, the probe tally and the
-  probe lookahead. The answers are compared with rdflib's.
+  probe lookahead, and the steps an equality conjunct links
+  ([Equality joins](#equality-joins)). The answers are compared with rdflib's.
 - [`tests/test_join_memory.py`](../tests/test_join_memory.py) checks that a
   streamed join holds a fraction of the memory the one-shot join does. Each
   join runs in a subprocess of its own, and its peak RSS is read from

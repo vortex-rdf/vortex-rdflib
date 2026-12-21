@@ -310,7 +310,9 @@ def test_iri_equality_between_two_variables_is_evaluated_over_the_codes_it_reach
     """Once an anchor binds ?y to one IRI, ``?y = ?w`` is a test of ?w alone:
     the conjunct is specialized to the ``iri_in`` shape of that IRI, which
     vortex-rdf decides over the codes the pattern binding ?w brings — the
-    literal "Carol" is no IRI — and the FILTER above evaluates nothing."""
+    literal "Carol" is no IRI — and the FILTER above evaluates nothing.
+    That pattern shares ?y with the anchor: one that shares no variable
+    with it is joined on the equality instead (tests/joins/test_join_equality.py)."""
     graph = Graph(store=VortexRdflibStore(store_file(tmp_path, [FIXTURE_NT]), in_memory=True))
     built = []
     original = filters.tuple_predicate
@@ -320,11 +322,11 @@ def test_iri_equality_between_two_variables_is_evaluated_over_the_codes_it_reach
     register_sparql_pushdown()
     monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
     capsys.readouterr()
-    sparql = """SELECT ?x ?w WHERE {
-        <http://ex.org/carol> <http://ex.org/likes> ?y . ?x ?p ?w FILTER(?y = ?w) }"""
+    sparql = """SELECT ?p ?w WHERE {
+        <http://ex.org/carol> <http://ex.org/likes> ?y . ?y ?p ?w FILTER(?y = ?w) }"""
     rows = run(graph, sparql)
     trace = captured_trace(capsys)
-    assert len(rows) == 4 and {row[1] for row in rows} == {URIRef("http://ex.org/carol")}
+    assert rows == [(URIRef("http://ex.org/likes"), URIRef("http://ex.org/carol"))]
     specialized = [e for e in trace if e["event"] == "bgp_tuple_specialized"]
     assert [(e["variable"], e["native_predicate"]) for e in specialized] == [("w", "iri_in")]
     restriction = next(
