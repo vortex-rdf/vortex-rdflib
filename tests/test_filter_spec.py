@@ -104,6 +104,30 @@ FLOATS = _terms(
 )
 
 
+#: One subject per operand a cast reads differently from rdflib (§17.5): a
+#: string with spaces around it, Python's spellings of a number and a
+#: boolean, a boolean, a fraction, two doubles, an ill-typed and a
+#: language-tagged literal, a date and two date-like strings, and a price of
+#: an unknown datatype.
+CASTS = _terms(
+    spaced='" 7 "',
+    under='"1_0"',
+    inf='"inf"',
+    upper='"TRUE"',
+    big='"16777217"',
+    true=f'"true"^^<{XSD}boolean>',
+    d19=f'"1.9"^^<{XSD}decimal>',
+    e2=f'"1e2"^^<{XSD}double>',
+    tenth=f'"0.1"^^<{XSD}double>',
+    ill=f'" 7"^^<{XSD}integer>',
+    en='"5"@en',
+    date=f'"2020-01-01"^^<{XSD}date>',
+    day='"2020-01-01"',
+    midnight='"2020-01-01T24:00:00"',
+    usd=f'"1234.56"^^<{EX}USD>',
+)
+
+
 def _subjects(*names) -> list[tuple]:
     return [(f"<{EX}{name}>",) for name in names]
 
@@ -432,6 +456,78 @@ SPEC_CASES: list[SpecCase] = [
         FLOATS,
         'SELECT ?s WHERE { ?s ex:p ?o FILTER(?o > 1e38 && ?o < "INF"^^xsd:double) }',
         _subjects("max"),
+    ),
+    # A cast reads a string in its target's lexical space once XML Schema's
+    # whitespace collapse has run (§17.5, XPath's casts): " 7 " is 7, but
+    # Python's "1_0" and "inf" are no numbers, and neither is an ill-typed
+    # literal or a language-tagged one (rdflib reads all five).
+    SpecCase(
+        "cast-lexical-space",
+        CASTS,
+        "SELECT ?s WHERE { ?s ex:p ?o FILTER(xsd:double(?o) > 5 || xsd:integer(?o) = 10) }",
+        _subjects("spaced", "big", "e2"),
+    ),
+    # XPath casts a value between the types of SPARQL's table: true is 1, a
+    # number is truncated to an integer and is true unless zero or NaN, and
+    # "TRUE" is no boolean (rdflib refuses the first two, reads the third).
+    SpecCase(
+        "cast-integer",
+        CASTS,
+        "SELECT ?s WHERE { ?s ex:p ?o FILTER(xsd:integer(?o) = 1) }",
+        _subjects("true", "d19"),
+    ),
+    SpecCase(
+        "cast-boolean",
+        CASTS,
+        "SELECT ?s WHERE { ?s ex:p ?o FILTER(xsd:boolean(?o)) }",
+        _subjects("true", "d19", "e2", "tenth"),
+    ),
+    # A double is the decimal it holds, exactly: "0.1"^^xsd:double is
+    # 0.1000000000000000055511151231257827021181583404541015625 (rdflib reads
+    # the double's normalized lexical form, "0.1", as a decimal).
+    SpecCase(
+        "cast-decimal",
+        CASTS,
+        "SELECT ?s WHERE { ?s ex:p ?o FILTER(xsd:decimal(?o) = 100) }",
+        _subjects("e2"),
+    ),
+    SpecCase(
+        "cast-decimal-exact",
+        CASTS,
+        "SELECT ?s WHERE { ?s ex:p ?o FILTER(xsd:decimal(?o) < 0.11 && xsd:decimal(?o) != 0.1) }",
+        _subjects("tenth"),
+    ),
+    # xsd:float holds single precision: 16777217 rounds to 16777216.
+    SpecCase(
+        "cast-float",
+        CASTS,
+        "SELECT ?s WHERE { ?s ex:p ?o FILTER(xsd:float(?o) = 16777216) }",
+        _subjects("big"),
+    ),
+    # A string is a dateTime in its lexical space alone (a day is not; hour
+    # 24 is the next midnight), and a date is that day's midnight.
+    SpecCase(
+        "cast-dateTime",
+        CASTS,
+        "SELECT ?s WHERE { ?s ex:p ?o "
+        'FILTER(xsd:dateTime(?o) >= "2020-01-01T00:00:00"^^xsd:dateTime) }',
+        _subjects("date", "midnight"),
+    ),
+    # A cast to xsd:string is a literal's lexical form, an xsd:string:
+    # rdflib keeps a language tag beside the datatype.
+    SpecCase(
+        "cast-string-tagged",
+        CASTS,
+        'SELECT ?s WHERE { ?s ex:p ?o FILTER(xsd:string(?o) = "5") }',
+        _subjects("en"),
+    ),
+    # BSBM's prices: an unknown datatype has no cast but to xsd:string.
+    SpecCase(
+        "cast-unknown-datatype",
+        CASTS,
+        "SELECT ?s WHERE { ?s ex:p ?o "
+        "FILTER(xsd:float(xsd:string(?o)) > 1000 || xsd:float(?o) > 1000) }",
+        _subjects("usd", "big"),
     ),
 ]
 

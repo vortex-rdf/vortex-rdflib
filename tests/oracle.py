@@ -13,6 +13,8 @@ import re
 
 import pyoxigraph
 
+from vortex_rdflib.terms import parse_spelling
+
 XSD = "http://www.w3.org/2001/XMLSchema#"
 
 PREFIXES = (
@@ -62,8 +64,31 @@ _TYPED = re.compile(r'"(.*)"\^\^<' + re.escape(XSD) + r"(\w+)>")
 
 
 #: The functions that read a term's identity — its lexical form or datatype —
-#: rather than its value.
-_IDENTITY = re.compile(r"\b(?:sameTerm|datatype|str)\(")
+#: rather than its value; a cast to xsd:string reads a literal's lexical form.
+_IDENTITY = re.compile(r"\b(?:sameTerm|datatype|str|xsd:string)\(")
+
+
+#: A cast that reads a string in its target's lexical space: a string
+#: literal's, or any literal's lexical form through a cast to xsd:string.
+_LEXICAL_CAST = re.compile(
+    r"\bxsd:(?:float|double|decimal|integer|boolean|dateTime)\((xsd:string\()?"
+)
+
+
+#: XML Schema's whitespace, which a cast from a string collapses first.
+_XML_SPACE = " \t\n\r"
+
+
+def _casts_a_spaced_string(sparql_expr: str, spelling: str) -> bool:
+    """Whether ``sparql_expr`` casts the lexical form of the literal spelled
+    ``spelling``, which has XML Schema whitespace around it."""
+    if not spelling.startswith('"'):
+        return False
+    view = parse_spelling(spelling)
+    if view.lex == view.lex.strip(_XML_SPACE):
+        return False
+    string = view.lang is None and view.dt in (None, XSD + "string")
+    return any(m.group(1) or string for m in _LEXICAL_CAST.finditer(sparql_expr))
 
 
 #: A comparison: `=`, `!=`, an ordering, IN.
@@ -164,6 +189,8 @@ def departs(sparql_expr: str, *spellings: str | None) -> str | None:
             return "Oxigraph errs on a language-tagged string's effective boolean value"
         if _NOT_IN_NOTHING.search(sparql_expr) and _errs_on_empty_list(spelling):
             return "Oxigraph errs on IN () over a term with no effective boolean value"
+        if _casts_a_spaced_string(sparql_expr, spelling):
+            return "Oxigraph casts a string without collapsing its whitespace (XPath collapses it)"
     tags = [_tag(spelling) for spelling in spellings]
     if len(tags) > 1 and tags[0] is not None and len(set(tags)) == 1:
         if _ORDERING.search(sparql_expr):

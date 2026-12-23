@@ -98,6 +98,27 @@ EXPRESSIONS = [
     "isNumeric(?v - 1)",
     "sameTerm(?v + 1, 6)",
     "?v + 1 IN (6, 7)",
+    # XSD casts (§17.5): XPath's casts between the types of SPARQL's table, a
+    # string read in the target's lexical space; a cast's value under the
+    # operators, and the cast BSBM's prices take (an unknown datatype read
+    # through xsd:string)
+    'xsd:string(?v) = "5"',
+    'strstarts(xsd:string(?v), "a")',
+    'xsd:string(?v < 5) = "true"',
+    "xsd:float(?v) < 5",
+    "xsd:double(?v) >= 100",
+    "xsd:decimal(?v) > 1",
+    "xsd:integer(?v) = 5",
+    "xsd:integer(?v) < 2",
+    "xsd:boolean(?v)",
+    "!xsd:boolean(?v)",
+    "xsd:boolean(?v) = false",
+    'xsd:dateTime(?v) < "2021-01-01T00:00:00"^^xsd:dateTime',
+    "xsd:float(xsd:string(?v)) < 5",
+    "xsd:integer(xsd:string(?v)) = 5",
+    "isNumeric(xsd:double(?v))",
+    "datatype(xsd:decimal(?v)) = xsd:decimal",
+    "xsd:integer(?v) + 1 = 6",
 ]
 
 #: Expressions over *two* block variables — the `tuple_predicate` route,
@@ -114,6 +135,9 @@ TWO_VAR_EXPRESSIONS = [
     "?v < ?w",
     "?v = ?w",
     "sameTerm(?v, ?w)",
+    # BSBM BI Q8's FILTER: a price of an unknown datatype, cast, against an
+    # average
+    "xsd:float(xsd:string(?v)) < ?w",
 ]
 
 
@@ -188,6 +212,11 @@ def test_two_variable_fast_route_follows_the_spec(sparql_expr):
         ("?v + 1 > 3", typed("5", "integer"), True),
         ("?v - 10 < 0", typed("7", "byte"), True),  # a derived type sums as xsd:integer
         ("?v + 1 = 6", typed("5", "unsignedInt"), True),
+        # BSBM's prices: an unknown datatype, cast through xsd:string
+        ("xsd:float(xsd:string(?v)) < 5000", '"1234.56"^^<http://ex.org/USD>', True),
+        ("xsd:float(xsd:string(?v)) < 1000", '"1234.56"^^<http://ex.org/USD>', False),
+        ("xsd:float(?v) < 5000", '"1234.56"^^<http://ex.org/USD>', False),  # no such cast
+        ("xsd:integer(?v) > 3", '"5"', True),
     ],
 )
 def test_fast_route_answers_the_common_shapes(sparql_expr, spelling, expected):
@@ -203,6 +232,11 @@ def test_fast_route_answers_the_common_shapes(sparql_expr, spelling, expected):
         "coalesce(?v, 0) = 1",
         "regex(?v, str(?v))",
         'ucase(?v) = "A"',
+        # a cast rdflib registers no function for, another function, and a
+        # cast of two arguments, which rdflib's cast refuses per row
+        "xsd:int(?v) = 1",
+        "<http://ex.org/f>(?v) = 1",
+        "xsd:float(?v, 1) = 1",
     ],
 )
 def test_outside_the_whitelist_is_not_compiled(sparql_expr):
@@ -258,6 +292,59 @@ def test_a_sum_is_spelled_as_rdflib_spells_it(left, right):
     assert values.number_term(total) == parse_spelling(row[0].n3())
 
 
+#: Casts whose value rdflib's evaluator agrees on. The specification leaves
+#: the lexical form of a cast to a number open, so the fast route writes the
+#: one rdflib writes; a cast to xsd:string is the operand's lexical form, as
+#: written; a cast to xsd:dateTime keeps the operand's lexical form.
+CASTS = [
+    ("float", '"5"'),
+    ("float", '"0.1"'),
+    ("float", '"-0"'),
+    ("double", typed("1e2", "double")),
+    ("double", typed("1.5", "decimal")),
+    ("double", typed("123456789012345678", "integer")),
+    ("decimal", '"+01.50"'),
+    ("decimal", typed("5", "integer")),
+    ("integer", '"+05"'),
+    ("integer", typed("-0", "integer")),
+    ("boolean", typed("1", "boolean")),
+    ("boolean", '"0"'),
+    ("string", typed("01", "integer")),
+    ("string", typed("1e2", "double")),
+    ("string", "<http://ex.org/x>"),
+    ("string", '"x"^^<http://ex.org/dt>'),
+    ("dateTime", '"2020-01-01T00:00:00"'),
+]
+
+
+@pytest.mark.parametrize(("target", "operand"), CASTS)
+def test_a_cast_is_spelled_as_rdflib_spells_it(target, operand):
+    values = filters.values
+    cast = values.cast(XSD + target, parse_spelling(operand))
+    [row] = Graph().query(
+        f"PREFIX xsd: <{XSD}> SELECT ?r WHERE {{ BIND(xsd:{target}({operand}) AS ?r) }}"
+    )
+    expected = parse_spelling(row[0].n3())
+    assert values.same_term(cast, expected) and cast.dt in (expected.dt, None), (cast, expected)
+
+
+def test_a_cast_an_application_registered_is_left_to_rdflib():
+    """rdflib's evaluator calls whatever function is registered under a
+    cast's IRI: once an application registers its own, the fast route leaves
+    the cast to it."""
+    from rdflib.plugins.sparql import operators
+
+    expr = filter_expr("xsd:float(?v) < 5")
+    iri = URIRef(XSD + "float")
+    rdflib_cast = operators._CUSTOM_FUNCTIONS[iri]
+    operators.register_custom_function(iri, lambda expr, ctx: Literal(0.0), override=True, raw=True)
+    try:
+        assert filters.compiler.compile_fast(expr, (V,), {}) is None
+    finally:
+        operators._CUSTOM_FUNCTIONS[iri] = rdflib_cast
+    assert filters.compiler.compile_fast(expr, (V,), {}) is not None
+
+
 #: One expression per leaf the fast route compiles, each a test of ``?v``.
 LEAVES = [
     "isIRI(?v)",
@@ -277,6 +364,8 @@ LEAVES = [
     'strstarts(?v, "a")',
     'regex(?v, "a")',
     'langMatches(?v, "*")',
+    "xsd:float(?v) = 1",
+    'xsd:string(?v) = ""',
 ]
 
 

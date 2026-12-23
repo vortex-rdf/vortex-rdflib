@@ -597,6 +597,10 @@ rdflib's semantics remain wherever rdflib evaluates:
 - a node the hook hands back, other than a FILTER over its rows, and the nodes
   listed under [What stays with rdflib](#what-stays-with-rdflib);
 - the generic route, for a conjunct outside the fast route's shapes;
+- a cast whose IRI an application registered its own function under
+  (`register_custom_function` with `override=True`), and a cast of a literal
+  of an XML Schema type SPARQL 1.1's casting table leaves out to any type but
+  `xsd:string`;
 - `=`, `!=` and the orderings between values of the XML Schema types SPARQL
   1.1 names no operator for (`xsd:time`, the durations, `xsd:gYear` and the
   other `g` types, `xsd:anyURI`, the binary and string-derived types). The
@@ -628,9 +632,17 @@ Where rdflib and the specification part ways:
 | effective boolean value of NaN, an ill-typed number or an ill-typed boolean (`"TRUE"^^xsd:boolean`) | true, or an error | false |
 | effective boolean value of an unknown datatype, a date or an IRI | rdflib's | an error |
 | `isNumeric` of an ill-typed number | true | false |
-| `sameTerm` and `STR` of a non-canonical literal (`"01"^^xsd:integer`) | rdflib's normalized term (`"1"`) | the term as the data writes it |
+| `sameTerm`, `STR` and `xsd:string` of a non-canonical literal (`"01"^^xsd:integer`) | rdflib's normalized term (`"1"`) | the term as the data writes it (XPath's cast to `xsd:string` writes the value's canonical form, `"1"`) |
 | `REGEX` flags `x` and `q` | ignored | XPath's: `x` drops the pattern's whitespace, `q` matches it literally |
 | a conjunct with no variable (`"5" > 3`) | rdflib folds it | the rules above |
+| `xsd:integer`, `xsd:decimal`, `xsd:float`, `xsd:double`, `xsd:boolean` of a string | Python's readers: `"1_0"` is 10, `"inf"` infinity, `"TRUE"` true | the type's lexical space, after whitespace collapse: all three are errors |
+| `xsd:dateTime` of a string | rdflib's date parser: `"2020-01-01"` is its midnight, hour 24 an error | the lexical space: a date is an error, hour 24 the next midnight |
+| a cast between numbers and booleans (`xsd:integer(1.9)`, `xsd:float(true)`, `xsd:boolean(5)`) | an error | XPath's: 1, 1.0 and true |
+| `xsd:float` | double precision | single precision: `xsd:float("16777217")` is 16777216 |
+| `xsd:decimal` of a float or a double | its normalized lexical form read as a decimal: 0.1 for `"0.1"^^xsd:double`, an error for `"1e100"^^xsd:double` (`"1e+100"`) | the decimal it holds exactly: `"0.1"^^xsd:double` is 0.1000000000000000055511151231257827021181583404541015625 |
+| a cast of an ill-typed literal (`" 7"^^xsd:integer`) or a language-tagged one (`"5"@en`) to a number or a boolean | its lexical form, read with Python | an error |
+| `xsd:dateTime` of an `xsd:date` | an error | its midnight |
+| `xsd:string` of a language-tagged literal | the literal, with its tag and `xsd:string` both (`DATATYPE` of it raises) | its lexical form, an `xsd:string`, as Oxigraph gives (SPARQL 1.1's table has no tagged literals) |
 
 [`tests/test_filter_spec.py`](../tests/test_filter_spec.py) checks each row,
 and the FILTER tests of the W3C SPARQL test suite
@@ -757,16 +769,17 @@ Python evaluates a conjunct once per distinct value (or tuple of values), never
 once per row. It has two routes
 ([`evaluate_column`](../src/vortex_rdflib/filters/__init__.py#L267)):
 
-- **Fast route.** [`compile_fast`](../src/vortex_rdflib/filters/compiler.py#L385)
+- **Fast route.** [`compile_fast`](../src/vortex_rdflib/filters/compiler.py#L409)
   compiles a known set of expression shapes into a Python function that reads
   the term's spelling ([`parse_spelling`](../src/vortex_rdflib/terms.py#L82))
   instead of building an rdflib term. It covers comparisons, `IN`/`NOT IN`,
   `sameTerm`, `datatype`, `lang`, `langMatches`, `isIRI`/`isBlank`/`isLiteral`,
   `isNumeric`, `bound`, `str`, `regex`, `strstarts`,
-  `strends`, `contains`, `+` and `-`, and `&&`, `||`, `!`. Each piece answers
-  as SPARQL 1.1 does ([SPARQL semantics](#sparql-semantics)): true, false or
-  an error (treated as false). A comparison of values of an XML Schema type
-  SPARQL 1.1 leaves open is *unknown*, and goes to the generic route.
+  `strends`, `contains`, `+` and `-`, the XSD casts, and `&&`, `||`, `!`.
+  Each piece answers as SPARQL 1.1 does ([SPARQL semantics](#sparql-semantics)):
+  true, false or an error (treated as false). A comparison of values of an XML
+  Schema type SPARQL 1.1 leaves open, and a cast of one to any type but
+  `xsd:string`, is *unknown*, and goes to the generic route.
 - **Generic route.** rdflib's own evaluator (`_ebv`) on the decoded term
   ([`Conjunct.generic`](../src/vortex_rdflib/filters/__init__.py#L105)). It handles the
   *unknown* values and every expression the fast route does not cover, with
@@ -781,6 +794,36 @@ floats and doubles, exactly for integers and decimals; any other operand is an
 error. The specification leaves the lexical form of a result open, so the fast
 route writes the one rdflib writes (`1.5 + 4.5` is `"6.0"^^xsd:decimal`), and
 `STR` and `sameTerm` of a sum agree with rdflib's.
+
+The seven XSD casts rdflib's evaluator registers, `xsd:string`, `xsd:float`,
+`xsd:double`, `xsd:decimal`, `xsd:integer`, `xsd:boolean` and `xsd:dateTime`
+(§17.5), are XPath's casts ([`cast`](../src/vortex_rdflib/filters/values.py#L674)).
+That holds while rdflib's own cast (`default_cast`) is the function registered
+under the IRI: a function an application registers there instead keeps the
+generic route, which calls it.
+
+- A simple literal or an `xsd:string` is read in the target's lexical space,
+  once XML Schema's whitespace collapse has run: `xsd:integer(" 7 ")` is 7,
+  and `xsd:integer("1_0")` is an error.
+- A number or a boolean is converted as XPath converts it. `true` is 1, a
+  fraction is truncated toward zero to an integer, a float or a double is the
+  decimal it holds exactly, and a number is true unless it is zero or NaN. NaN
+  and the infinities are no decimal or integer. A date is its midnight as an
+  `xsd:dateTime`.
+- A cast to `xsd:string` is an IRI's string or a literal's lexical form as the
+  data writes it, as `STR` reads it: `xsd:string("01"^^xsd:integer)` is
+  `"01"`, where XPath, casting the value 1, writes `"1"`, and so does rdflib,
+  which normalizes the term it decodes. So a price of a datatype SPARQL does
+  not know, such as BSBM's, is a float through `xsd:float(xsd:string(?price))`.
+- Anything else is an error: an IRI or a blank node cast to anything but
+  `xsd:string`, a language-tagged literal, an ill-typed one, a literal of an
+  unknown datatype. A literal of an XML Schema type SPARQL 1.1's table leaves
+  out (`xsd:time`, the `g` types, the durations) cast to anything but
+  `xsd:string` is *unknown*, for rdflib.
+
+A cast's lexical form is the one rdflib writes for its value, as for a sum,
+except for an `xsd:dateTime`, which keeps its operand's (rdflib writes Python's
+`isoformat`, `+00:00` for `Z`).
 
 ### Native predicates
 
