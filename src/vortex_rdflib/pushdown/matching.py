@@ -122,14 +122,16 @@ def _count_pattern(store, pat: Pattern, counts: dict, limit: int | None = None) 
     """A planning count: the number of quads a resolved pattern selects,
     from ``count_quads`` — the row selection's size, a fraction of a match's
     cost, and no columns — memoized in ``counts`` across the patterns of one
-    block. Zero for an unsatisfiable pattern.
+    block. Zero for an unsatisfiable pattern. A ``distinct`` pattern's quads
+    bound its triples. With ``limit`` the count stops there: an answer that
+    reaches it is a lower bound, which is never memoized as the count. An
+    answer is :func:`_exact_count`'s.
 
-    It reads the quad pattern alone: narrowing it by the pattern's native
-    keep costs the native layer a pass over the selected rows, more than an
-    estimate is worth, and it decides nothing a narrowed match would not
-    repair; a ``distinct`` pattern's quads bound its triples. With ``limit``
-    the count stops there: an answer that reaches it is a lower bound, which
-    is never memoized as the count. An answer is :func:`_exact_count`'s.
+    With ``SETTINGS.kept_counts`` (vortex-rdf 0.17 on) a pattern's native
+    keep narrows the count where :func:`_counts_keep` says, memoized under
+    the pattern and its keep (:func:`_pattern_key`). Elsewhere, and without
+    it, the quad pattern is counted alone: on vortex-rdf 0.16 a keep costs a
+    pass over the selected rows, more than an estimate is worth.
 
     With ``SETTINGS.count_order`` off (``VORTEX_RDF_COUNT_ORDER=0``) nothing
     is counted: the answer is the pattern's static estimate.
@@ -138,13 +140,32 @@ def _count_pattern(store, pat: Pattern, counts: dict, limit: int | None = None) 
         return 0
     if not SETTINGS.count_order:
         return _static_estimate(pat)
-    key = pat.n3
+    kept = bool(pat.nkeep) and SETTINGS.kept_counts and _counts_keep(store, pat)
+    key = _pattern_key(pat) if kept else pat.n3
     n = counts.get(key)
     if n is None:
-        n = boundary.native(store).count_quads(*pat.n3, **_narrowing(None, limit))
+        keep = pat.nkeep if kept else None
+        n = boundary.native(store).count_quads(*pat.n3, **_narrowing(keep, limit))
         if limit is None or n < limit:
             counts[key] = n
     return n
+
+
+def _counts_keep(store, pat: Pattern) -> bool:
+    """Whether :func:`_count_pattern` narrows a pattern's count by its
+    native keep: where the native layer settles the keep without testing the
+    pattern's rows one by one — a bound subject's rows, or a run of the
+    ``secondary-by-copy`` index that no subject range narrows (a subject
+    range tests the run's every row, vortex-rdf/vortex-rdf#326). Elsewhere
+    the keep is tested on each row that a scan, or a run read by reference,
+    reaches: BSBM BI Q7's ``FILTER NOT EXISTS`` counts a country keep 47
+    times an instance, which a copy run counts in 15 µs, a run read by
+    reference in 50 µs and a scan in 1–1.6 ms only up to the planner's
+    small/large split, a lower bound that changed no plan."""
+    opened = store._opened()
+    if pat.n3[0] is None and 0 in pat.nkeep and is_range(pat.nkeep[0]):
+        return False
+    return opened.point_lookup(pat.n3) and not opened.reads_by_reference(pat.n3)
 
 
 def _exact_count(store, pat: Pattern) -> int:

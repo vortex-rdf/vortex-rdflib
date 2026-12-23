@@ -127,6 +127,16 @@ def _scan_lookahead() -> int:
     return min(os.cpu_count() or 1, 8)
 
 
+def _native_counts_keeps() -> bool:
+    """Whether the native layer counts a pattern narrowed by a keep in about
+    the time it counts the pattern: vortex-rdf 0.17 and later
+    (:attr:`Settings.kept_counts`)."""
+    import vortex_rdf
+
+    major, minor = (int(part) for part in vortex_rdf.__version__.split(".")[:2])
+    return (major, minor) >= (0, 17)
+
+
 @dataclass(slots=True)
 class Settings:
     """What the pushdown decides by. See the module docstring for when the
@@ -152,6 +162,13 @@ class Settings:
     #: orders them by their bound positions alone and probes every connected
     #: step, as rdflib's nested loop does: an ablation).
     count_order: bool = True
+    #: Those counts are narrowed by each pattern's native keep where a bound
+    #: subject's rows or a ``secondary-by-copy`` run settle it
+    #: (:func:`~vortex_rdflib.pushdown.matching._counts_keep`): on vortex-rdf
+    #: 0.17 and later, which counts a keep through such a run in under 0.4 ms
+    #: on a 4M-row predicate. On 0.16 a keep cost a pass over the pattern's
+    #: rows.
+    kept_counts: bool = field(default_factory=_native_counts_keeps)
     #: After every join step the relation's codes are decoded to spellings and
     #: encoded again (``VORTEX_RDF_DECODE_EACH_STEP=1``: the term round trip a
     #: term-space evaluator pays, an ablation).
