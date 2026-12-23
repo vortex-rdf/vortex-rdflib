@@ -680,7 +680,8 @@ def _plan_side(
     probe is a point lookup, and keep-scanned where each probe would scan;
     any other side is matched whole. An existence probe is a count capped
     at one row: it holds no row and stops once it finds one (by reference,
-    binding predicate and object, after its run's first 4,096 rows), so an
+    binding predicate and object, on vortex-rdf 0.16 after its run's first
+    4,096 rows), so an
     EXISTS probes even where each probe would scan, unless a free variable
     takes two positions, which a count cannot test.
 

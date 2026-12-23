@@ -77,31 +77,39 @@ _BY_OBJECT = [None, "<http://ex.org/p>", 7, None]
 _OBJECT_ALONE = [None, None, 7, None]
 _BY_SUBJECT = [7, "<http://ex.org/p>", None, None]
 
-#: The narrowing of a match or an uncapped count, and of a capped count.
+#: The narrowing of a match or an uncapped count, and of a capped count,
+#: with and without a keep on the free subject.
 _UNCAPPED: dict = {}
 _CAPPED = {"limit": 1}
+_KEPT = {"keep": {0: (1, 5)}, "limit": 1}
 
 #: Whether 1, 2, 3, 255 and 256 probes batch, file-backed and in memory:
 #: probes that scan, and lookups that read their rows by reference, from two
-#: on a file and three in memory; cheap lookups from 256 on a file, never in
-#: memory.
+#: on a file and three in memory; other lookups that read rows from 256 on a
+#: file, never in memory; counts an index answers from its run alone, never.
 _LIKE_SCANS = {False: [False, True, True, True, True], True: [False, False, True, True, True]}
 _CHEAP = {False: [False, False, False, False, True], True: [False] * 5}
+_NEVER = {False: [False] * 5, True: [False] * 5}
 
 #: Each kind of probe, by its store's indexes, its quad pattern, whether it
 #: counts or reads its rows, its narrowing, and how it batches.
 _PROBE_KINDS = [
     ((), _BY_OBJECT, False, _UNCAPPED, _LIKE_SCANS),  # a scan
     ((), _BY_SUBJECT, False, _UNCAPPED, _CHEAP),  # a bound subject
+    ((), _BY_SUBJECT, True, _CAPPED, _CHEAP),  # a bound subject's rows, searched
     (("secondary-by-copy",), _BY_OBJECT, False, _UNCAPPED, _CHEAP),  # a copy's run
+    (("secondary-by-copy",), _BY_OBJECT, True, _CAPPED, _NEVER),  # a copy's run, its length
+    (("secondary-by-copy",), _BY_OBJECT, True, _UNCAPPED, _NEVER),  # a copy's run, its length
+    (("secondary-by-copy",), _BY_OBJECT, True, _KEPT, _CHEAP),  # its rows, tested
     (("secondary-by-reference",), _BY_OBJECT, False, _UNCAPPED, _LIKE_SCANS),  # rows read by id
     (("secondary-by-reference",), _OBJECT_ALONE, False, _UNCAPPED, _LIKE_SCANS),  # rows read by id
-    (("secondary-by-reference",), _BY_OBJECT, True, _CAPPED, _LIKE_SCANS),  # its first 4,096 rows
+    (("secondary-by-reference",), _BY_OBJECT, True, _CAPPED, _LIKE_SCANS),  # rows read by id
     (("secondary-by-reference",), _BY_OBJECT, True, _UNCAPPED, _LIKE_SCANS),  # checks every row
-    (("secondary-by-reference",), _OBJECT_ALONE, True, _CAPPED, _CHEAP),  # its run's length
-    (("secondary-by-reference",), _OBJECT_ALONE, True, _UNCAPPED, _CHEAP),  # its run's length
+    (("secondary-by-reference",), _OBJECT_ALONE, True, _CAPPED, _NEVER),  # its run's length
+    (("secondary-by-reference",), _OBJECT_ALONE, True, _UNCAPPED, _NEVER),  # its run's length
     (("secondary-by-reference",), _BY_SUBJECT, False, _UNCAPPED, _CHEAP),  # the base's own order
     (("secondary-by-copy", "secondary-by-reference"), _BY_OBJECT, False, _UNCAPPED, _CHEAP),  # copy
+    (("secondary-by-copy", "secondary-by-reference"), _BY_OBJECT, True, _CAPPED, _NEVER),  # copy
 ]
 
 
@@ -127,12 +135,13 @@ def test_probes_batch_by_their_kind(tmp_path, in_memory):
     on a file and three in memory, and so do lookups through a
     ``secondary-by-reference`` index that read each row from the base at
     its id — a match, and a count binding predicate and object, which
-    checks one on the rows of the other's run: every row uncapped, and the
-    run's first 4,096 rows capped at one row, as ``FILTER EXISTS`` probes.
-    A cheap lookup — a bound subject, a run of the ``secondary-by-copy``
-    index (which serves first when a file holds both), or a count of one
-    bound slot, capped or not, its run's length — repays it only on a file
-    and from 256 on."""
+    checks one on the rows of the other's run, capped at one row (as
+    ``FILTER EXISTS`` probes) or not. Another lookup that reads rows — a
+    bound subject's, or a ``secondary-by-copy`` run's (the index that serves
+    first when a file holds both) for a match or a count a keep narrows —
+    repays it only on a file and from 256 on. A count an index answers
+    from its run alone — a copy's run, or one bound slot by reference,
+    capped or not: its length — never does."""
     from vortex_rdflib.pushdown.probes import _batches
 
     stores = _kind_stores(tmp_path, in_memory)
