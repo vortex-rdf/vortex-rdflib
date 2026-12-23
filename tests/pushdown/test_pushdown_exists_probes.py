@@ -1,11 +1,12 @@
 """FILTER (NOT) EXISTS probes, counts capped at one row, sent by what each
 reads. Through a ``secondary-by-reference`` index, a probe binding
-predicate and object checks one on the rows of the other's run, its first
-4,096 rows before the cap can stop it (vortex-rdf/vortex-rdf#252), so the
-probes go through one ``count_quads_many`` call, as reads by reference do.
-A probe of the object alone takes its run's length, and a
+predicate and object checks one on the rows of the other's run, read from
+the base at their ids, until one passes (on vortex-rdf 0.16, the run's
+first 4,096 rows before the cap can stop it: vortex-rdf/vortex-rdf#252), so
+the probes go through one ``count_quads_many`` call, as reads by reference
+do. A probe of the object alone takes its run's length, and a
 ``secondary-by-copy`` run answers from its own order: those stay plain
-calls."""
+calls, however many."""
 
 import pytest
 from rdflib import Graph, URIRef

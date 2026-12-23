@@ -27,6 +27,7 @@ def _batched(n: int) -> dict:
         "probe_batch": n,
         "cheap_batch_min": 1,
         "memory_cheap_batch_min": 1,
+        "index_count_batch_min": 1,
         "scan_batch_min": 1,
         "memory_scan_batch_min": 1,
     }

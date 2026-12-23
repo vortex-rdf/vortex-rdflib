@@ -193,15 +193,23 @@ class Settings:
     #: that read their rows by reference (``OpenFile.reads_by_reference``:
     #: through a ``secondary-by-reference`` index, which reads each row from
     #: the base at its id), which batch as scans do. It does not for a
-    #: handful of cheap point lookups — a bound subject, a
-    #: ``secondary-by-copy`` run, a count by reference of one slot — which
-    #: plain calls in a loop answer in less time than the batch costs. Those are
-    #: batched on a file-backed store from this many on, where overlapping
-    #: their reads wins.
+    #: handful of cheap point lookups that read rows — a bound subject's, a
+    #: ``secondary-by-copy`` run's for a match or a count a keep narrows —
+    #: which plain calls in a loop answer in less time than the batch costs
+    #: while the file is in the page cache. Those are batched on a
+    #: file-backed store from this many on, where overlapping their reads
+    #: wins when it is not.
     cheap_batch_min: int = 256
     #: In memory, cheap point lookups are never batched (``None``): a loop
     #: of them takes less time than a batch at any count.
     memory_cheap_batch_min: int | None = None
+    #: A count that an index answers from its run alone — a
+    #: ``secondary-by-copy`` run's length, or a run's by reference where the
+    #: count binds predicate or object alone — reads no row a batch could
+    #: overlap, so it is never batched (``None``), on a file or in memory.
+    #: On vortex-rdf 0.17 a loop of them takes 0.3–0.8 of a batch's time at
+    #: 8 to 1,000 probes, with the file in the page cache or not.
+    index_count_batch_min: int | None = None
     #: Scanning probes batch from two on a file-backed store, whose scans
     #: overlap their reads.
     scan_batch_min: int = 2
@@ -302,6 +310,7 @@ def apply_switches(target: Settings | None = None) -> None:
     if probe_batch is not None:  # this many probes a call, every step batched
         target.probe_batch = probe_batch
         target.cheap_batch_min = target.memory_cheap_batch_min = 1
+        target.index_count_batch_min = 1
         target.scan_batch_min = target.memory_scan_batch_min = 1
 
 

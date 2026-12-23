@@ -110,6 +110,7 @@ SWITCHES = [
             "probe_batch": 3,
             "cheap_batch_min": 1,
             "memory_cheap_batch_min": 1,
+            "index_count_batch_min": 1,
             "scan_batch_min": 1,
             "memory_scan_batch_min": 1,
         },

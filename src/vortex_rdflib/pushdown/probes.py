@@ -108,16 +108,22 @@ def _batches(store, probes, count: bool) -> bool:
     Probes that scan, and point lookups that read their rows by reference
     (:func:`_reads_by_reference`), batch from ``SETTINGS.scan_batch_min`` on
     a file-backed store and from ``SETTINGS.memory_scan_batch_min`` in
-    memory. Other point lookups — a bound subject, a ``secondary-by-copy``
-    run, a count by reference of predicate or object alone — batch from
-    ``SETTINGS.cheap_batch_min`` on a file-backed store and from
-    ``SETTINGS.memory_cheap_batch_min`` in memory: never, unless it is set."""
+    memory. A count with its subject free and no keep, which an index
+    answers from its run alone — a ``secondary-by-copy`` run's length, or a
+    run's by reference of predicate or object alone — batches from
+    ``SETTINGS.index_count_batch_min``: never, unless it is set. Other point
+    lookups — a bound subject, a ``secondary-by-copy`` run's rows for a
+    match or a count a keep narrows — batch from ``SETTINGS.cheap_batch_min``
+    on a file-backed store and from ``SETTINGS.memory_cheap_batch_min`` in
+    memory: never, unless it is set."""
     opened = store._opened()
-    first = probes[0][0]
-    if opened.point_lookup(first) and not _reads_by_reference(opened, first, count):
-        minimum = SETTINGS.memory_cheap_batch_min if opened.in_memory else SETTINGS.cheap_batch_min
-    else:
+    first, narrowing = probes[0]
+    if not opened.point_lookup(first) or _reads_by_reference(opened, first, count):
         minimum = SETTINGS.memory_scan_batch_min if opened.in_memory else SETTINGS.scan_batch_min
+    elif count and first[0] is None and "keep" not in narrowing:
+        minimum = SETTINGS.index_count_batch_min
+    else:
+        minimum = SETTINGS.memory_cheap_batch_min if opened.in_memory else SETTINGS.cheap_batch_min
     return minimum is not None and len(probes) >= minimum
 
 
@@ -128,10 +134,12 @@ def _reads_by_reference(opened, n3, count: bool) -> bool:
     does a count that binds both predicate and object: it walks the run of
     one, checking the other row by row. Uncapped, as a COUNT's last join
     sends it (:func:`_probe_counts`), it checks every row. Capped at one
-    row, as ``FILTER EXISTS`` sends it (:func:`_probe_exists`), it checks
-    the run's first 4,096 rows, all of a shorter run, before the cap can
-    stop it (vortex-rdf/vortex-rdf#252). A count binding one of them alone
-    takes its run's length, reading rows only to test a keep."""
+    row, as ``FILTER EXISTS`` sends it (:func:`_probe_exists`), it stops at
+    the first row that passes, a read from the base that a batch overlaps
+    with the others' while the file is not in the page cache; vortex-rdf
+    0.16 checks the run's first 4,096 rows, all of a shorter run, before
+    the cap can stop it (vortex-rdf/vortex-rdf#252). A count binding one of
+    them alone takes its run's length, reading rows only to test a keep."""
     if not opened.reads_by_reference(n3):
         return False
     if not count:
