@@ -44,7 +44,9 @@ def _count_patterns(store, patterns, counts: dict) -> int:
     one ``count_quads_many`` batch that runs them concurrently, one GIL
     release for all — after the point counts (``OpenFile.point_lookup``: those
     the native layer answers without a scan), any of which may still end the
-    block first. With ``SETTINGS.count_order`` off every count is a static
+    block first. A scan's count never takes its keep
+    (:func:`matching._counts_keep`), so the batch's counts are the scans'
+    estimates. With ``SETTINGS.count_order`` off every count is a static
     estimate (:func:`matching._count_pattern`), and none is batched. Returns
     the counts made."""
     before = len(counts)
