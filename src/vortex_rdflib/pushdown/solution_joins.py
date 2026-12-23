@@ -7,28 +7,29 @@ rdflib joins such a node one of two ways; ``algebra.analyse`` makes a Join
 lazy where no Join, Slice or Distinct is below it. A lazy join solves its
 right side once per left row, with the row bound: the hook leaves that to
 rdflib, unless the right side is a sub-SELECT, which SPARQL solves once on
-its own (:mod:`.subselect`), so that the join is the one below, or
-one-pattern BGPs alone, whose solutions under a row are their join with it.
-Otherwise rdflib solves each side once and checks every left row against
-every right row (``evalutils._join``), with the right side in a ``set()``:
-a nested loop, and the specification's duplicates dropped. The hook solves
-each side once too, through ``evalPart``, so the parts it answers are still
-pushed down, keeps the right side as a list, and hash-joins the left rows
-into it (:func:`_join_solutions`). A right side made of one-pattern BGPs
-alone, through UNIONs, is matched only for the keys the left rows bind,
-where they are fewer than its rows per pattern (:func:`_narrowed_join`); a
-lazy join's, for the keys of a batch of left rows at a time
+its own (:mod:`.subselect`), so that the join is the one below, or BGPs,
+each under BINDs or none, through UNIONs, whose solutions under a row are
+their join with it. Otherwise rdflib solves each side once and checks every
+left row against every right row (``evalutils._join``), with the right side
+in a ``set()``: a nested loop, and the specification's duplicates dropped.
+The hook solves each side once too, through ``evalPart``, so the parts it
+answers are still pushed down, keeps the right side as a list, and
+hash-joins the left rows into it (:func:`_join_solutions`). A right side
+made of such BGPs is matched only for the keys the left rows bind, where
+they are fewer than its rows per BGP (:func:`_narrowed_join`), a pattern at
+a time; a lazy join's, for the keys of a batch of left rows at a time
 (:func:`_lazy_narrowed_join`), and a batch that binds a pattern's variable
-to a literal or a blank node is joined row by row, as rdflib's lazy join
-does.
+to a literal or a blank node, or a BIND's variable, is joined row by row,
+as rdflib's lazy join does.
 """
 
 from collections.abc import Iterator
 from itertools import islice
 from operator import itemgetter
 
-from rdflib.plugins.sparql.algebra import Join, ToMultiSet, Values
+from rdflib.plugins.sparql.algebra import BGP, Join, ToMultiSet, Values
 from rdflib.plugins.sparql.evaluate import evalPart
+from rdflib.plugins.sparql.parserutils import CompValue
 from rdflib.term import Literal, URIRef, Variable
 
 from .. import trace
@@ -40,15 +41,21 @@ from . import algebra, blocks, matching, solutions, subselect
 #: Left rows joined between two checks of the query's cancel token.
 _CANCEL_EVERY = 1024
 
+#: rdflib's names of the SPARQL functions whose value changes from call to
+#: call: under rdflib's lazy join, a BIND of one gives each left row a value
+#: of its own.
+_VOLATILE = frozenset({"Builtin_BNODE", "Builtin_RAND", "Builtin_STRUUID", "Builtin_UUID"})
+
 
 def _eval_join(ctx, store, part):
     """A ``Join``: a block where the solver takes both sides, else — where
     rdflib would solve each side once, or the right side is a sub-SELECT —
     the hash join of the sides' solutions, the right side's solved first and
-    held, the left side's streamed; a right side of patterns alone is
-    narrowed to the left side's keys first (:func:`_narrowed_join`), a lazy
-    join's a batch of left rows at a time (:func:`_lazy_narrowed_join`). A
-    lazy join of any other right side stays rdflib's."""
+    held, the left side's streamed; a right side of BGPs, each under BINDs
+    or none (:func:`_pattern_leaves`), is narrowed to the left side's keys
+    first (:func:`_narrowed_join`), a lazy join's a batch of left rows at a
+    time (:func:`_lazy_narrowed_join`). A lazy join of any other right side
+    stays rdflib's."""
     try:
         return blocks._eval_block_node(ctx, store, part)
     except NotImplementedError:
@@ -93,41 +100,57 @@ def _solved(ctx, p1, p2, lazy: bool) -> list:
 
 
 def _pattern_leaves(node) -> list | None:
-    """The one-pattern BGPs a right side is made of, through UNIONs, in the
-    order rdflib solves them; ``None`` for any other side, and for a pattern
+    """The leaves a right side is made of, through UNIONs, in the order
+    rdflib solves them: each a BGP, of any number of patterns, under BINDs
+    or none (:func:`_core`). ``None`` for any other side, and for a pattern
     holding a blank node (a variable of its own BGP alone) or a path."""
     name = getattr(node, "name", None)
     if name == "Union":
         first, second = _pattern_leaves(field(node, "p1")), _pattern_leaves(field(node, "p2"))
         return None if first is None or second is None else first + second
-    if name != "BGP":
+    core = _core(node)
+    if getattr(core, "name", None) != "BGP":
         return None
-    triples = field(node, "triples")
-    if len(triples) != 1:
-        return None
-    s, p, o = triples[0]
-    if term_class(p) not in (URIRef, Variable):
-        return None
-    if any(term_class(term) not in (URIRef, Literal, Variable) for term in (s, o)):
-        return None
+    for s, p, o in field(core, "triples"):
+        if term_class(p) not in (URIRef, Variable):
+            return None
+        if any(term_class(term) not in (URIRef, Literal, Variable) for term in (s, o)):
+            return None
     return [node]
 
 
-def _narrowed_join(ctx, store, p1, p2, leaves: list) -> Iterator:
-    """A join whose right side is the one-pattern BGPs ``leaves`` (through
-    UNIONs): each pattern matched only for the keys the left rows bind its
-    variables to, then hash-joined (:func:`_join_solutions`).
+def _core(leaf):
+    """A leaf's BGP: the node under its BINDs (:func:`_extends`)."""
+    while getattr(leaf, "name", None) == "Extend":
+        leaf = field(leaf, "p")
+    return leaf
 
-    The patterns are counted first, in the active graph. The left side is
-    read up to as many rows as the right side has per pattern: past that,
-    narrowing could cost more than the whole right side, which is solved
-    and hash-joined as any other (:func:`_hash_join`), the rows read
-    included. Otherwise each pattern is joined, by the block solver, with a
-    VALUES table of the distinct keys (:func:`_left_keys`), and probed for
-    them where it is far larger (:func:`_leaf_rows`); a pattern no key
-    narrows is solved whole. The rows the patterns give are those of the
-    right side the left rows can join, duplicates kept, in the UNION's
-    order. An empty right side reads no left row."""
+
+def _extends(leaf) -> list:
+    """A leaf's BINDs, the ``Extend`` nodes above its BGP, outermost first."""
+    found = []
+    while getattr(leaf, "name", None) == "Extend":
+        found.append(leaf)
+        leaf = field(leaf, "p")
+    return found
+
+
+def _narrowed_join(ctx, store, p1, p2, leaves: list) -> Iterator:
+    """A join whose right side is the BGPs, each under BINDs or none,
+    ``leaves`` (through UNIONs): each matched only for the keys the left
+    rows bind its variables to, then hash-joined (:func:`_join_solutions`).
+
+    The leaves are counted first, in the active graph (:func:`_leaf_count`).
+    The left side is read up to as many rows as the right side has per
+    leaf: past that, narrowing could cost more than the whole right side,
+    which is solved and hash-joined as any other (:func:`_hash_join`), the
+    rows read included. Otherwise each leaf's BGP is joined, by the block
+    solver, with a VALUES table of the distinct keys (:func:`_left_keys`), a
+    pattern at a time, each probed for the rows so far where it is far
+    larger (:func:`_leaf_rows`), and its BINDs bound over the rows that
+    gives; a leaf no key narrows is solved whole. The rows the leaves give
+    are those of the right side the left rows can join, duplicates kept, in
+    the UNION's order. An empty right side reads no left row."""
     started = trace.stopwatch()
     scope = algebra._active_scope(ctx, store)
     counts: dict = {}
@@ -172,38 +195,46 @@ def _narrowed_join(ctx, store, p1, p2, leaves: list) -> Iterator:
 
 
 def _lazy_narrowed_join(ctx, store, p1, p2, leaves: list) -> Iterator:
-    """A lazy join whose right side is the one-pattern BGPs ``leaves``
-    (through UNIONs). rdflib solves that side once per left row, with the
-    row bound, which for patterns alone gives their join with the row: the
-    left rows are read in batches instead (:func:`_batched`), each joined
-    with the patterns matched for its keys.
+    """A lazy join whose right side is the BGPs, each under BINDs or none,
+    ``leaves`` (through UNIONs). rdflib solves that side once per left row,
+    with the row bound, which for such leaves gives their join with the
+    row: the left rows are read in batches instead (:func:`_batched`), each
+    joined with the leaves matched for its keys.
 
-    The patterns are counted first, in the active graph; a pattern the
-    pushdown cannot count leaves the join to rdflib. An empty right side
-    reads no left row."""
+    The leaves are counted first, in the active graph; a pattern the
+    pushdown cannot count leaves the join to rdflib, as does a BIND whose
+    variable the context binds or whose expression calls a function of
+    :data:`_VOLATILE`. An empty right side reads no left row."""
+    extends = [node for leaf in leaves for node in _extends(leaf)]
+    binds = tuple(dict.fromkeys(field(node, "var") for node in extends))
+    if any(ctx[var] is not None for var in binds):
+        raise NotImplementedError
+    if any(_volatile(field(node, "expr")) for node in extends):
+        raise NotImplementedError
     scope = algebra._active_scope(ctx, store)
     counts: dict = {}
     total = sum(_leaf_count(ctx, store, leaf, scope, counts) for leaf in leaves)
     if not total:
         _trace_batch(0, leaves, 0, [], narrowed=True, right_rows=0)
         return iter(())
-    return _batched(ctx, store, p1, p2, leaves, total)
+    return _batched(ctx, store, p1, p2, leaves, total, binds)
 
 
-def _batched(ctx, store, p1, p2, leaves: list, total: int) -> Iterator:
+def _batched(ctx, store, p1, p2, leaves: list, total: int, binds: tuple) -> Iterator:
     """A lazy join's left rows, read in batches from ``SETTINGS.chunk_start``
     rows, four times more per batch up to ``SETTINGS.chunk_max``, so that a
     consumer that stops early, such as a ``LIMIT``, reads no further than
     its batch. Each batch is hash-joined (:func:`_join_solutions`, the left
-    row's terms winning, as in rdflib's lazy join) with the patterns
-    ``leaves`` matched for its keys (:func:`_narrowed_rows`).
+    row's terms winning, as in rdflib's lazy join) with the ``leaves``
+    matched for its keys (:func:`_narrowed_rows`).
 
-    Once the rows read outnumber the right side's ``total`` rows per
-    pattern, narrowing could cost more than the whole right side, which is
-    solved once (:func:`_solved`) and held for that batch and the ones after
-    it (:class:`_Held`). A batch that binds a pattern's variable to anything
-    but an IRI (:func:`_iris_alone`) is joined row by row instead, as
-    rdflib's lazy join does (:func:`_by_row`)."""
+    Once the rows read outnumber the right side's ``total`` rows per leaf,
+    narrowing could cost more than the whole right side, which is solved
+    once (:func:`_solved`) and held for that batch and the ones after it
+    (:class:`_Held`). A batch that binds a pattern's variable to anything
+    but an IRI, or a variable ``binds`` of the leaves' BINDs
+    (:func:`_batchable`), is joined row by row instead, as rdflib's lazy
+    join does (:func:`_by_row`)."""
     cap = total // len(leaves)
     on = _variables(ctx, leaves)
     left = iter(evalPart(ctx, p1))
@@ -216,7 +247,7 @@ def _batched(ctx, store, p1, p2, leaves: list, total: int) -> Iterator:
             number += 1
             read += len(batch)
             size = min(size * 4, SETTINGS.chunk_max)
-            if not _iris_alone(batch, on):
+            if not _batchable(batch, on, binds):
                 _trace_batch(number, leaves, total, batch, by_row=True, elapsed_ns=started())
                 yield from _by_row(ctx, p2, batch)
                 continue
@@ -246,31 +277,41 @@ def _batched(ctx, store, p1, p2, leaves: list, total: int) -> Iterator:
 
 
 def _variables(ctx, leaves: list) -> tuple:
-    """The variables of the patterns ``leaves`` the context leaves unbound."""
+    """The variables of the ``leaves``' patterns the context leaves unbound."""
     return tuple(
         dict.fromkeys(
             term
             for leaf in leaves
-            for term in field(leaf, "triples")[0]
+            for triple in field(_core(leaf), "triples")
+            for term in triple
             if term_class(term) is Variable and ctx[term] is None
         )
     )
 
 
-def _iris_alone(rows: list, on: tuple) -> bool:
-    """Whether the left ``rows`` bind the variables ``on`` to IRIs alone,
-    where they bind them. The store holds an IRI as it is spelled, so the
-    term a pattern's row decodes to is equal to a row's term where rdflib's
-    lazy join, which substitutes the row's term into the pattern, finds it.
-    A literal it may find under no spelling equal to the decoded term: a
-    lexical form is normalized as rdflib builds a term (``"042"^^xsd:integer``
-    reads 42), and kept as written in a query's VALUES. A blank node is left
-    to the substitution as well."""
+def _batchable(rows: list, on: tuple, binds: tuple) -> bool:
+    """Whether the left ``rows`` bind the patterns' variables ``on`` to IRIs
+    alone, where they bind them, and none of the variables ``binds`` that
+    the leaves' BINDs bind: a batch joined with the leaves then gives what
+    rdflib's lazy join gives row by row.
+
+    The store holds an IRI as it is spelled, so the term a pattern's row
+    decodes to is equal to a row's term where rdflib's lazy join, which
+    substitutes the row's term into the pattern, finds it. A literal it may
+    find under no spelling equal to the decoded term: a lexical form is
+    normalized as rdflib builds a term (``"042"^^xsd:integer`` reads 42),
+    and kept as written in a query's VALUES. A blank node is left to the
+    substitution as well. And where a row binds a BIND's variable, rdflib's
+    lazy join keeps the row's term whatever the BIND gives, where a join
+    compares the two."""
     for row in rows:
         bindings = _bindings(row)
         for var in on:
             term = bindings.get(var)
             if term is not None and term_class(term) is not URIRef:
+                return False
+        for var in binds:
+            if bindings.get(var) is not None:
                 return False
     return True
 
@@ -335,22 +376,31 @@ def _trace_batch(
 
 
 def _leaf_count(ctx, store, leaf, scope, counts: dict) -> int:
-    """The quads a one-pattern BGP selects in ``scope``, the context's
-    bindings substituted (a planning count, :func:`matching._count_pattern`)."""
-    (triple,) = field(leaf, "triples")
-    return matching._count_pattern(store, matching.resolve(ctx, store, triple, scope), counts)
+    """The rows a leaf is counted at in ``scope``, the context's bindings
+    substituted: the quads its BGP's smallest pattern selects (a planning
+    count, :func:`matching._count_pattern`), 0 where one selects none, and
+    1 for a BGP of no pattern, whose one solution is empty."""
+    least = 1
+    for position, triple in enumerate(field(_core(leaf), "triples")):
+        count = matching._count_pattern(store, matching.resolve(ctx, store, triple, scope), counts)
+        least = min(least, count) if position else count
+        if not least:
+            break
+    return least
 
 
 def _left_keys(ctx, leaf, rows: list) -> list[dict] | None:
-    """The distinct keys of the left ``rows`` that narrow a one-pattern
-    BGP, as VALUES rows: their terms of the pattern's variables that every
-    row binds to an IRI and the context leaves unbound. ``None`` where there
-    is no such variable. A literal or a blank node does not narrow: the store
+    """The distinct keys of the left ``rows`` that narrow a leaf's BGP, as
+    VALUES rows: their terms of its patterns' variables that every row
+    binds to an IRI and the context leaves unbound. ``None`` where there is
+    no such variable. A literal or a blank node does not narrow: the store
     may hold it under another spelling of the same term, and an unbound key
     is compatible with every row."""
-    (triple,) = field(leaf, "triples")
+    triples = field(_core(leaf), "triples")
     on = [
-        term for term in dict.fromkeys(triple) if term_class(term) is Variable and ctx[term] is None
+        term
+        for term in dict.fromkeys(term for triple in triples for term in triple)
+        if term_class(term) is Variable and ctx[term] is None
     ]
     for row in rows:
         bindings = _bindings(row)
@@ -362,24 +412,66 @@ def _left_keys(ctx, leaf, rows: list) -> list[dict] | None:
 
 
 def _leaf_rows(ctx, store, leaf, table: list[dict] | None) -> Iterator:
-    """A one-pattern BGP's solutions, joined with the VALUES rows ``table``
-    by the block solver where there is one and the solver takes it, else
-    its solutions whole.
+    """A leaf's solutions: its BGP joined with the VALUES rows ``table``,
+    where there is one, a pattern at a time (:func:`_narrowed_bgp`), and
+    its BINDs over the rows that gives; else its solutions whole.
 
-    The join is lazy, as ``algebra.analyse`` makes one with no Join, Slice
-    or Distinct below it, so the solver joins the pattern as a lazy join's
-    one-pattern side (:func:`blocks._plan_side`): probed for each key where
-    it is over ``SETTINGS.probe_fanout`` times as large as the table,
+    A BGP alone is joined by the block solver, where it takes the join, and
+    is solved whole where it does not. Under BINDs, rdflib binds them over
+    the join (``evalExtend``), which it hands to the hook."""
+    if table is None:
+        return evalPart(ctx, leaf)
+    narrowed = _narrowed_bgp(_core(leaf), table)
+    if _extends(leaf):
+        return evalPart(ctx, _rebuilt(leaf, narrowed))
+    try:
+        return blocks._eval_block_node(ctx, store, narrowed)
+    except NotImplementedError:
+        return evalPart(ctx, leaf)
+
+
+def _narrowed_bgp(core, table: list[dict]):
+    """The BGP ``core`` joined with the VALUES rows ``table``, a pattern at
+    a time: a chain of joins, each pattern the first left that shares a
+    variable with the table or a pattern before it, else the next.
+
+    The joins are lazy, as ``algebra.analyse`` makes a join with no Join,
+    Slice or Distinct below it, so the solver joins each pattern as a lazy
+    join's one-pattern side (:func:`blocks._plan_side`): probed for each row
+    so far where it is over ``SETTINGS.probe_fanout`` times as large,
     keep-scanned where a probe would scan, else matched whole. A join that
     is not lazy matches it whole, however few the keys."""
-    if table is not None:
-        join = Join(ToMultiSet(Values(table)), leaf)
-        join["lazy"] = True
-        try:
-            return blocks._eval_block_node(ctx, store, join)
-        except NotImplementedError:
-            pass
-    return evalPart(ctx, leaf)
+    triples = list(field(core, "triples"))
+    single = len(triples) == 1
+    node = ToMultiSet(Values(table))
+    bound = set(table[0])
+    while triples:
+        position = next(
+            (i for i, triple in enumerate(triples) if any(term in bound for term in triple)), 0
+        )
+        triple = triples.pop(position)
+        bound.update(term for term in triple if term_class(term) is Variable)
+        node = Join(node, core if single else BGP([triple]))
+        node["lazy"] = True
+    return node
+
+
+def _volatile(expr) -> bool:
+    """Whether an expression calls a function of :data:`_VOLATILE`."""
+    if isinstance(expr, CompValue):
+        return expr.name in _VOLATILE or any(_volatile(value) for value in dict.values(expr))
+    if isinstance(expr, list | tuple):
+        return any(_volatile(item) for item in expr)
+    return False
+
+
+def _rebuilt(leaf, inner):
+    """A leaf's BINDs, copied, over ``inner`` in place of its BGP."""
+    if not _extends(leaf):
+        return inner
+    copy = leaf.clone()
+    copy["p"] = _rebuilt(field(leaf, "p"), inner)
+    return copy
 
 
 def _chained(first: list, rest: Iterator) -> Iterator:
