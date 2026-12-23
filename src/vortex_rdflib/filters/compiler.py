@@ -8,6 +8,7 @@ names no operator for) is left ``UNKNOWN`` for rdflib's evaluator.
 from collections.abc import Callable
 from functools import partial
 
+from rdflib.plugins.sparql import operators as sparql_operators
 from rdflib.plugins.sparql.parserutils import CompValue
 from rdflib.term import Literal, URIRef
 
@@ -16,17 +17,15 @@ from ..terms import BLANK, IRI, LITERAL, TermView, view_of
 from . import exprs, values
 from .values import (
     ERROR,
+    FALSE,
     RDF_LANGSTRING,
     RDF_NIL,
+    TRUE,
     UNKNOWN,
-    XSD_BOOLEAN,
     XSD_STRING,
 )
 
 _KIND_LEAVES = frozenset({*exprs.KIND_BUILTINS, "Builtin_BOUND"})
-
-_TRUE = TermView(LITERAL, "true", dt=XSD_BOOLEAN)
-_FALSE = TermView(LITERAL, "false", dt=XSD_BOOLEAN)
 
 
 class _NotFast(Exception):
@@ -45,9 +44,9 @@ def _as_term(value):
     if value is None or value is ERROR:
         return ERROR
     if value is True:
-        return _TRUE
+        return TRUE
     if value is False:
-        return _FALSE
+        return FALSE
     return value
 
 
@@ -156,6 +155,8 @@ def _compile_node(node, slots: dict, consts: dict):
         return _strict2(two_args, a, b)
     if name == "Builtin_REGEX":
         return _compile_regex(node, slots, consts)
+    if name == "Function":
+        return _compile_cast(node, slots, consts)
     raise _NotFast
 
 
@@ -380,6 +381,29 @@ def _compile_regex(node, slots, consts):
         return search(a.lex) is not None if values.string_like(a) else ERROR
 
     return fn
+
+
+def _compile_cast(node, slots, consts):
+    """An XSD cast of one operand (§17.5, :func:`.values.cast`), while the
+    function rdflib's evaluator calls for its IRI is rdflib's own cast: a
+    function an application registered under that IRI, any other function and
+    a call of another arity are left to rdflib's evaluator."""
+    iri, args = field(node, "iri"), field(node, "expr")
+    # rdflib keeps its registry and its cast private; without them, every
+    # call is rdflib's.
+    registered = getattr(sparql_operators, "_CUSTOM_FUNCTIONS", {}).get(iri)
+    own = getattr(sparql_operators, "default_cast", None)
+    if (
+        str(iri) not in values.CAST_TYPES
+        or own is None
+        or registered is None
+        or registered[0] is not own
+        or field(node, "distinct")
+        or not isinstance(args, list)
+        or len(args) != 1
+    ):
+        raise _NotFast
+    return _strict(partial(values.cast, str(iri)), _compile(args[0], slots, consts))
 
 
 def compile_fast(expr, variables: tuple, consts: dict) -> Callable | None:

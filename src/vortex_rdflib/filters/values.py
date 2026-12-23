@@ -23,7 +23,7 @@ from rdflib.plugins.sparql.sparql import SPARQLError
 from rdflib.term import Literal, URIRef
 
 from ..nodes import field, term_class, var_like
-from ..terms import LITERAL, TermView, view_of
+from ..terms import IRI, LITERAL, TermView, view_of
 from .exprs import expr_vars
 
 
@@ -215,6 +215,8 @@ def numeric_operand(view: TermView):
     precision) — or ``None`` for anything else: not a literal, another
     datatype, a lexical form outside its type's lexical space, or a value
     outside its type's range."""
+    if type(view) is _NumberView:
+        return view.operand
     dt, lex = view.dt, view.lex
     if view.kind != LITERAL or dt is None or lex is None:
         return None
@@ -288,18 +290,41 @@ def _float_spelling(value: float, single: bool) -> str:
 _RANK_TYPE = (_XSD_INTEGER, _DECIMAL, FLOAT, _DOUBLE)
 
 
+def _number_spelling(operand: tuple) -> str:
+    """The lexical form rdflib writes for a number of a rank."""
+    rank, value = operand
+    if rank == _INTEGER_RANK:
+        return str(value)
+    if rank == _DECIMAL_RANK:
+        return format(value, "f")
+    return _float_spelling(value, rank == _FLOAT_RANK)
+
+
+class _NumberView(TermView):
+    """A computed number, a sum or a cast, as the literal it is. Its value,
+    ``operand``, is known; its lexical form, the one rdflib writes for that
+    value (:func:`_number_spelling`), is written the first time it is read,
+    since a comparison or a sum reads the value alone."""
+
+    __slots__ = ("operand",)
+
+    def __init__(self, operand: tuple):
+        self.kind, self.dt, self.lang = LITERAL, _RANK_TYPE[operand[0]], None
+        self.operand = operand
+
+    def __getattr__(self, name: str):
+        # Only reached for an empty slot: `lex`, until it is first read.
+        if name != "lex":
+            raise AttributeError(name)
+        self.lex = lex = _number_spelling(self.operand)
+        return lex
+
+
 def number_term(operand: tuple) -> TermView:
     """An arithmetic result as the literal it is: its type the operands'
     wider one, its lexical form the one rdflib writes for that value, where
     the specification leaves the form open."""
-    rank, value = operand
-    if rank == _INTEGER_RANK:
-        lex = str(value)
-    elif rank == _DECIMAL_RANK:
-        lex = format(value, "f")
-    else:
-        lex = _float_spelling(value, rank == _FLOAT_RANK)
-    return TermView(LITERAL, lex, dt=_RANK_TYPE[rank])
+    return _NumberView(operand)
 
 
 # --- dateTime and date: XML Schema's partial order -------------------------
@@ -611,6 +636,113 @@ def logical_not(value):
     if value is True or value is False:
         return not value
     return value
+
+
+# --- casts: XPath's constructor functions (§17.5) ----------------------------
+
+#: The types SPARQL 1.1's casting table casts to, the casts rdflib's
+#: evaluator registers (``default_cast``).
+CAST_TYPES = frozenset(
+    {XSD_STRING, FLOAT, _DOUBLE, _DECIMAL, _XSD_INTEGER, XSD_BOOLEAN, _XSD_DATETIME}
+)
+
+
+#: The rank of each numeric type a cast can target.
+_CAST_RANK = {
+    _XSD_INTEGER: _INTEGER_RANK,
+    _DECIMAL: _DECIMAL_RANK,
+    FLOAT: _FLOAT_RANK,
+    _DOUBLE: _DOUBLE_RANK,
+}
+
+
+#: XML Schema's whitespace. A cast from a string collapses it first, and no
+#: lexical space a cast reads holds any inside a value, so collapsing it is
+#: stripping it.
+_XML_SPACE = " \t\n\r"
+
+
+#: xsd:boolean's lexical space.
+_BOOLEAN_LEX = {"true": True, "1": True, "false": False, "0": False}
+
+
+#: The xsd:boolean terms: a comparison's value (§17.3), and a cast's.
+TRUE = TermView(LITERAL, "true", dt=XSD_BOOLEAN)
+FALSE = TermView(LITERAL, "false", dt=XSD_BOOLEAN)
+
+
+def cast(target: str, a: TermView):
+    """``target(a)``, the cast to one of :data:`CAST_TYPES` (§17.5): a term
+    view, ``ERROR``, or ``UNKNOWN`` for a literal of an XML Schema type SPARQL
+    1.1 leaves open (:func:`_left_open`), whose casts rdflib's evaluator
+    decides.
+
+    To xsd:string, an IRI is its string and a literal its lexical form as the
+    data writes it, as ``STR`` reads it (XPath would write a typed value's
+    canonical form, ``"1"`` for ``"01"^^xsd:integer``); a blank node has none.
+    To another type, XPath's cast of a value of a type SPARQL's table lists:
+    a simple literal or an xsd:string is read in the target's lexical space
+    once XML Schema's whitespace collapse has run (:func:`_cast_lexical`), a
+    number or a boolean is converted (:func:`_cast_number`), and a date or a
+    dateTime is a dateTime. Anything else is an error: an IRI, a
+    language-tagged literal, an ill-typed one, an unknown datatype."""
+    if a.kind != LITERAL:
+        return TermView(LITERAL, a.lex) if a.kind == IRI and target == XSD_STRING else ERROR
+    if target == XSD_STRING:
+        return TermView(LITERAL, a.lex)
+    read = literal_value(a)
+    if read is None:
+        return UNKNOWN if _left_open(a) else ERROR
+    space, value = read
+    if space == _STRING:
+        return _cast_lexical(target, value.strip(_XML_SPACE))
+    if space == _NUMERIC:
+        return _cast_number(target, *value)
+    if space == _BOOLEAN:
+        return _cast_number(target, _INTEGER_RANK, int(value))
+    if target != _XSD_DATETIME or space == _LANG:
+        return ERROR
+    return a if space == _DATETIME else _midnight(a)
+
+
+def _cast_lexical(target: str, text: str):
+    """A string's cast: its whitespace-collapsed lexical form ``text`` read in
+    ``target``'s lexical space (XML Schema), an error outside it."""
+    if target == XSD_BOOLEAN:
+        value = _BOOLEAN_LEX.get(text)
+        return ERROR if value is None else TRUE if value else FALSE
+    if target == _XSD_DATETIME:
+        view = TermView(LITERAL, text, dt=_XSD_DATETIME)
+        return view if _datetime_value(view) is not None else ERROR
+    value = _parsed_number(target, text)
+    return ERROR if value is None else number_term((_CAST_RANK[target], value))
+
+
+def _cast_number(target: str, rank: int, value):
+    """XPath's cast of a number of ``rank`` (a boolean is 1 or 0): to a
+    boolean, false for zero and NaN; to a number, the target type's value —
+    the nearest one for a float or a double (:func:`_promote`), the number
+    truncated toward zero for an integer, its exact value for a decimal
+    (xsd:decimal has no precision limit here) — and an error for NaN or an
+    infinity, which neither holds; to a dateTime, an error."""
+    if target == XSD_BOOLEAN:
+        return FALSE if value == 0 or value != value else TRUE
+    to = _CAST_RANK.get(target)
+    if to is None:
+        return ERROR
+    if to <= _DECIMAL_RANK and rank >= _FLOAT_RANK and not math.isfinite(value):
+        return ERROR
+    return number_term((to, int(value) if to == _INTEGER_RANK else _promote(value, rank, to)))
+
+
+def _midnight(date: TermView):
+    """A date's cast to xsd:dateTime (XPath): its day's midnight, in its
+    timezone."""
+    m = _DATE_LEX.fullmatch(date.lex)
+    if m is None:  # literal_value reads no other date
+        return ERROR
+    year, month, day, tz = m.groups()
+    return TermView(LITERAL, f"{year}-{month}-{day}T00:00:00{tz or ''}", dt=_XSD_DATETIME)
 
 
 # --- REGEX: XPath's flags and metacharacters ---------------------------------
