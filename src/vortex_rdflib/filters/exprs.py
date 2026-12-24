@@ -1,7 +1,7 @@
 """Walking FILTER expression trees: the variables an expression names, whether
-it holds a MINUS or an EXISTS, an impure builtin, and the top-level
-conjuncts of a ``&&`` chain. An EXISTS body is walked in its translated
-form.
+it holds a MINUS or an EXISTS, an impure builtin, the key of an expression
+of one variable, and the top-level conjuncts of a ``&&`` chain. An EXISTS
+body is walked in its translated form.
 """
 
 from collections.abc import Iterator
@@ -82,6 +82,29 @@ def is_impure(node) -> bool:
     (``RAND``, ``UUID``, ``STRUUID``, ``BNODE``), one in an EXISTS body
     included."""
     return any(_named(n, _IMPURE) for n in _walk(node))
+
+
+#: What :func:`value_key` puts for the variable an expression reads.
+_THE_VARIABLE = ("?",)
+
+
+def value_key(node, var) -> tuple:
+    """A key of ``node``, an expression of the one variable ``var``, that
+    another expression has when it computes the same value from that
+    variable's term: the same tree with ``var`` abstracted (a ``CompValue``'s
+    items but its ``_vars``, lists and tuples alike, every other leaf its type
+    and itself). Two expressions with one key give one value for one term,
+    whatever variable each reads."""
+    if isinstance(node, CompValue):
+        items = tuple(
+            (key, value_key(dict.__getitem__(node, key), var)) for key in node if key != "_vars"
+        )
+        return (node.name, items)
+    if isinstance(node, (list, tuple)):
+        return ("()", tuple(value_key(item, var) for item in node))
+    if var_like(node) and node == var:
+        return _THE_VARIABLE
+    return (type(node).__name__, node)
 
 
 def flatten_and(expr, out: list) -> list:

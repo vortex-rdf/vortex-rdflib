@@ -37,7 +37,11 @@ class QueryTerms:
     the codes whose term another code represents; ``foreign`` and
     ``foreign_codes`` map the negative codes of query constants the
     dictionary lacks to their terms and back; ``blank_graphs`` says, per
-    blank-node spelling, whether the file holds a graph by that name.
+    blank-node spelling, whether the file holds a graph by that name;
+    ``values`` holds, per expression of one variable the fast route computes
+    (by ``filters.exprs.value_key``), its value at each code it was
+    computed for, which every FILTER operand and aggregate argument of that
+    expression reads (``filters._code_env``, ``pushdown.aggregate._arguments``).
     """
 
     __slots__ = (
@@ -49,6 +53,7 @@ class QueryTerms:
         "foreign",
         "foreign_codes",
         "blank_graphs",
+        "values",
     )
 
     def __init__(self) -> None:
@@ -60,6 +65,7 @@ class QueryTerms:
         self.foreign: dict[int, Node] = {}
         self.foreign_codes: dict[Node, int] = {}
         self.blank_graphs: dict[str, bool] = {}
+        self.values: dict[tuple, dict] = {}
 
 
 class QueryScope:

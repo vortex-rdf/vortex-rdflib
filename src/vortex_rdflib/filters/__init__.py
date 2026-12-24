@@ -73,7 +73,10 @@ class Conjunct:
     its kind alone holds for (``code_predicates``), an IRI equality or
     inequality (``native_filters`` and ``code_predicates``) or a predicate
     ``filter_codes`` decides (``native_filters``) — and ``keep``, the one of
-    those a native match takes too (``native_filters``). Two conjuncts are
+    those a native match takes too (``native_filters``). For several
+    variables, ``derived`` are the operands of one variable the fast route
+    compiled apart (:class:`.compiler.Derived`), whose values a predicate
+    over codes reads once per code (:func:`_code_env`). Two conjuncts are
     two, however alike: a relation names the ones it applied by identity."""
 
     expr: Any
@@ -83,6 +86,7 @@ class Conjunct:
     ctx: Any = None
     decision: Kinds | IriIn | IriNotIn | FilterCodes | None = None
     keep: Kinds | IriIn | None = None
+    derived: tuple = ()
 
     def decide(self, views: tuple | None, key: Sequence, decode: Callable | None = None) -> bool:
         """Its answer for one assignment of its variables, ``key`` (their
@@ -176,7 +180,10 @@ def _compile_conjunct(expr, variables: tuple, consts: dict, ctx) -> Conjunct:
     IRI equality, or kinds that run together), an IRI inequality, decided
     by codes but no keep, or a ``filter_codes`` predicate
     (:func:`.native.native_shape`)."""
-    fast = compiler.compile_fast(expr, variables, consts) if SETTINGS.fast_filters else None
+    derived: list = []
+    fast = (
+        compiler.compile_fast(expr, variables, consts, derived) if SETTINGS.fast_filters else None
+    )
     decision = keep = None
     if len(variables) == 1:
         if fast is not None and SETTINGS.code_predicates and compiler.is_kind_only(expr):
@@ -191,7 +198,7 @@ def _compile_conjunct(expr, variables: tuple, consts: dict, ctx) -> Conjunct:
                 decision = shape
                 if isinstance(shape, IriIn):
                     keep = shape
-    return Conjunct(expr, variables, fast, consts, ctx, decision, keep)
+    return Conjunct(expr, variables, fast, consts, ctx, decision, keep, tuple(derived))
 
 
 def analyze_expr(expr, block_vars, ctx, visible: dict) -> FilterPlan:
@@ -384,6 +391,33 @@ def _code_views(store, views: dict) -> Callable[[tuple], tuple]:
     return views_of
 
 
+def _code_env(store, conjunct: Conjunct, views: dict) -> Callable[[tuple], tuple]:
+    """The fast route's env for a tuple of codes: their term views
+    (:func:`_code_views`, parsed into ``views``) and, past them, the value of
+    each operand the conjunct compiled apart (``Conjunct.derived``). That
+    value is read from the query's table of the operand's values by code
+    (``QueryTerms.values``), which each conjunct and aggregate of the query
+    that computes the operand fills: it is computed once per code."""
+    views_of = _code_views(store, views)
+    if not conjunct.derived:
+        return views_of
+    tables = store._terms().values
+    columns = tuple((d.index, tables.setdefault(d.key, {}), d.value) for d in conjunct.derived)
+
+    def env_of(key: tuple) -> tuple:
+        env = views_of(key)
+        extra = []
+        for index, table, value in columns:
+            code = key[index]
+            known = table.get(code)
+            if known is None:
+                known = table[code] = value(env)
+            extra.append(known)
+        return env + tuple(extra)
+
+    return env_of
+
+
 def tuple_predicate(
     store, conjunct: Conjunct, positions: list, shared_views: dict | None = None
 ) -> Callable[[tuple], bool]:
@@ -391,18 +425,16 @@ def tuple_predicate(
     distinct code tuple; ``positions`` are the variables' row indexes and
     ``shared_views`` a parsed-term cache shared with the caller."""
     memo: dict = {}
-    views_of = None
+    env_of = None
     if conjunct.fast is not None:
-        views_of = _code_views(store, {} if shared_views is None else shared_views)
+        env_of = _code_env(store, conjunct, {} if shared_views is None else shared_views)
     decode = store._decode_term
 
     def predicate(row) -> bool:
         key = tuple(row[i] for i in positions)
         r = memo.get(key)
         if r is None:
-            r = memo[key] = conjunct.decide(
-                None if views_of is None else views_of(key), key, decode
-            )
+            r = memo[key] = conjunct.decide(None if env_of is None else env_of(key), key, decode)
         return r
 
     return predicate
@@ -509,13 +541,13 @@ def tuple_fast_reject_predicate(
     if fast is None:
         raise ValueError("tuple_fast_reject_predicate requires a fast conjunct")
     memo: dict = {}
-    views_of = _code_views(store, {} if shared_views is None else shared_views)
+    env_of = _code_env(store, conjunct, {} if shared_views is None else shared_views)
 
     def predicate(row) -> bool:
         key = tuple(row[index] for index in positions)
         result = memo.get(key)
         if result is None:
-            result = memo[key] = fast(views_of(key))
+            result = memo[key] = fast(env_of(key))
         return result is not False
 
     return predicate
