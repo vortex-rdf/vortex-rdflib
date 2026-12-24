@@ -191,8 +191,8 @@ def _compile_node(node, slots: dict, consts: dict):
     name = node.name
     if name == "RelationalExpression":
         return _compile_relational(node, slots, consts)
-    if name == "AdditiveExpression":
-        return _compile_additive(node, slots, consts)
+    if name in _ARITHMETIC:
+        return _compile_arithmetic(node, slots, consts)
     if name in ("ConditionalAndExpression", "ConditionalOrExpression"):
         other = field(node, "other")
         if other is None:
@@ -257,22 +257,36 @@ def _or(parts):
     return fn
 
 
-def _compile_additive(node, slots, consts):
-    """Compile ``+`` and ``-`` (§17.3): numbers promoted to the wider of
-    their types (:func:`values.add`), anything else a type error."""
+#: The operators of an add-expr and of a mul-expr (§17.3), each XPath's
+#: function of two numbers (:func:`values.add`, :func:`values.multiply`,
+#: :func:`values.divide`); a division of decimals by zero is ``ERROR``.
+_ARITHMETIC = {
+    "AdditiveExpression": {
+        "+": lambda a, b: values.add(a, b, False),
+        "-": lambda a, b: values.add(a, b, True),
+    },
+    "MultiplicativeExpression": {"*": values.multiply, "/": values.divide},
+}
+
+
+def _compile_arithmetic(node, slots, consts):
+    """Compile ``+`` and ``-``, or ``*`` and ``/``, left to right (§17.3):
+    numbers promoted to the wider of their types (:data:`_ARITHMETIC`),
+    anything else a type error."""
     others, first_operand = field(node, "other"), field(node, "expr")
     if others is None:
-        # The add-expr production wraps a bare operand; rdflib's own
-        # evaluator returns `expr` unchanged, so compile straight through.
+        # The add-expr and mul-expr productions wrap a bare operand; rdflib's
+        # own evaluator returns `expr` unchanged, so compile straight through.
         return _compile(first_operand, slots, consts)
     others = others if isinstance(others, list) else [others]
     operators = field(node, "op")
     operators = operators if isinstance(operators, list) else [operators]
-    if len(others) != len(operators) or any(op not in ("+", "-") for op in operators):
+    functions = _ARITHMETIC[node.name]
+    if len(others) != len(operators) or any(op not in functions for op in operators):
         raise _NotFast
     first = _compile(first_operand, slots, consts)
-    signed = [
-        (op == "-", _compile(part, slots, consts))
+    steps = [
+        (functions[op], _compile(part, slots, consts))
         for op, part in zip(operators, others, strict=True)
     ]
 
@@ -280,11 +294,13 @@ def _compile_additive(node, slots, consts):
         total = _number(first(env))
         if total is ERROR or total is UNKNOWN:
             return total
-        for subtract, operand in signed:
+        for operation, operand in steps:
             value = _number(operand(env))
             if value is ERROR or value is UNKNOWN:
                 return value
-            total = values.add(total, value, subtract)
+            total = operation(total, value)
+            if total is ERROR:
+                return total
         return values.number_term(total)
 
     return fn
@@ -364,7 +380,7 @@ def _str(a):
 
 
 def _number(value):
-    """An operand of ``+`` or ``-`` as the ``(rank, value)`` it contributes:
+    """An operand of arithmetic as the ``(rank, value)`` it contributes:
     only a well-typed numeric literal is a number (§17.3), so any other
     value — unbound, an error, a comparison's bool — is ``ERROR``; one this
     route cannot evaluate stays ``UNKNOWN``."""
