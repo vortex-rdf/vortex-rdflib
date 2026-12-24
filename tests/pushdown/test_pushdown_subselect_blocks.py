@@ -12,6 +12,7 @@ from tests.support import captured_trace
 from vortex_rdf import serialize_rdf
 
 from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
+from vortex_rdflib.pushdown import blocks
 
 _INT = "<http://www.w3.org/2001/XMLSchema#integer>"
 
@@ -97,6 +98,18 @@ SHAPES = {
     "unbound-key": """SELECT ?p ?f ?l WHERE { ?p <http://ex/feature> ?f .
         { SELECT ?f ?l WHERE { ?q <http://ex/label> ?l
             OPTIONAL { ?q <http://ex/feature> ?f } } } }""",
+    # BSBM BI Q5's shape: the second sub-SELECT projects a ?p its pattern
+    # never binds, so the key is unbound in each of its rows.
+    "unbound-key-under-filter": """SELECT ?p ?n ?l WHERE {
+        { SELECT ?p (COUNT(*) AS ?n) WHERE { ?o <http://ex/product> ?p } GROUP BY ?p }
+        { SELECT ?p ?l WHERE { ?q <http://ex/label> ?l } }
+        FILTER(?n > 0) } ORDER BY ?p""",
+    # rdflib's OPTIONAL, its left side no block, solves the group on its
+    # right once per left row, the sub-SELECT's table under each row's ?p.
+    "optional-per-row": """SELECT ?o ?l ?n WHERE {
+        ?o <http://ex/product> ?p BIND(1 AS ?one) FILTER(isIRI(?o))
+        OPTIONAL { ?p <http://ex/label> ?l .
+            { SELECT ?p (COUNT(*) AS ?n) WHERE { ?x <http://ex/product> ?p } GROUP BY ?p } } }""",
     "named-graph": """SELECT ?s ?v ?n WHERE { GRAPH <http://ex/g2> { ?s <http://ex/score> ?v .
         { SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <http://ex/score> ?v } GROUP BY ?s } } }""",
     # An EXISTS body under a GRAPH: its sub-SELECT is solved in that graph.
@@ -208,6 +221,43 @@ def test_a_graph_over_the_group_is_rdflibs_and_the_group_a_block(quads_file, mon
     assert _events(trace, "join_over_solutions") == []
     assert [event["rows"] for event in _leaves(trace)] == [2]
     assert [event["rows"] for event in _events(trace, "subselect_solved")] == [2]
+
+
+def _tables(monkeypatch) -> list[tuple]:
+    """The variables of each table a block solver makes, in order."""
+    tables = []
+    solve_values = blocks._solve_values
+
+    def spy(ctx, store, node, frame):
+        tables.append(node.vars)
+        return solve_values(ctx, store, node, frame)
+
+    monkeypatch.setattr(blocks, "_solve_values", spy)
+    return tables
+
+
+def test_a_sub_select_s_table_is_made_once_however_often_the_block_is_tried(
+    quads_file, monkeypatch
+):
+    """A join key that a sub-SELECT's solutions leave unbound refuses the
+    block only once they are solved, and the hook tries the block again at
+    each node rdflib then offers it: the head, the FILTER, each join. Each
+    sub-SELECT's table is made once in the query, not once per try."""
+    tables = _tables(monkeypatch)
+    sparql = SHAPES["unbound-key-under-filter"]
+    assert _rows(_dataset(quads_file), sparql) == oracle.query_rows(DATA, sparql)
+    p, n, label = Variable("p"), Variable("n"), Variable("l")
+    assert tables == [(p, n), (p, label)]
+
+
+def test_a_sub_select_s_table_is_made_under_each_binding(quads_file, monkeypatch):
+    """Under a context that binds a variable the sub-SELECT projects, as
+    rdflib's OPTIONAL makes for each left row, its table is that binding's:
+    made for each row whose group is solved (o1 and o2 share p1)."""
+    tables = _tables(monkeypatch)
+    sparql = SHAPES["optional-per-row"]
+    assert _rows(_dataset(quads_file), sparql) == oracle.query_rows(DATA, sparql)
+    assert tables == [(Variable("p"), Variable("n"))] * 4
 
 
 def test_init_bindings_reach_the_sub_select_and_the_group(quads_file):
