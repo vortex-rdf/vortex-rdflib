@@ -3,11 +3,15 @@ over the code columns, a column at a time by the native kernels where the
 body is columnar, or over the weights of a body whose last join was counted
 rather than made, with only the group keys decoded. ``SUM``, ``AVG``,
 ``MIN``, ``MAX`` and ``SAMPLE`` are folded over each group's codes, their
-argument evaluated once per distinct code (:class:`_Fold`).
+argument evaluated once per distinct code (:class:`_Fold`). Over a cross
+product whose group keys come from one side and whose folded values from
+the other, each row of the key side folds the other side into its group,
+and the pairs are never made (:func:`_product_fold`).
 """
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from itertools import compress
 from typing import Any, ClassVar
 
 from rdflib.plugins.sparql.aggregates import Aggregator
@@ -17,11 +21,11 @@ from rdflib.plugins.sparql.sparql import FrozenBindings
 from rdflib.term import Identifier, Literal, URIRef, Variable
 from vortex_rdf import U64Column
 
-from .. import filters, nodes
+from .. import filters, nodes, trace
 from ..filters import compiler, exprs, values
 from ..settings import SETTINGS
 from ..terms import TermView, view_of
-from . import algebra, aliasing, blocks, head, matching, relation
+from . import algebra, aliasing, blocks, head, matching, products, relation
 from .relation import Relation
 
 
@@ -38,7 +42,9 @@ def _eval_aggregate(ctx, store, part):
     aggregate is rdflib's. Where no COUNT is DISTINCT and nothing is folded,
     the block is solved knowing that only its group keys and the variables
     its COUNTs name are read (``_Frame.counted``): a last join that binds
-    none of them may weigh its rows rather than make them.
+    none of them may weigh its rows rather than make them. A cross product
+    is folded per row of the side that holds the group keys
+    (:func:`_product_fold`).
     """
     group = nodes.field(part, "p")
     if getattr(group, "name", None) != "Group":
@@ -73,6 +79,12 @@ def _eval_aggregate(ctx, store, part):
         if cases.of_rows:
             n = Literal(matching._exact_count(store, pat))
             return iter([FrozenBindings(ctx, {res: n for res, _, _ in counts})])
+
+    any_distinct = any(d for _, _, d in counts) or any(fold.distinct for fold in folds)
+    if group_vars and not any_distinct:
+        answer = _product_fold(ctx, store, block, scope, group_vars, counts, samples, folds)
+        if answer is not None:
+            return answer
 
     counted = None
     if not folds and not any(distinct for _, _, distinct in counts):
@@ -284,11 +296,14 @@ class _Group:
     """One group's rows, a tally per tallied COUNT (a :class:`_ColumnCount`
     or :class:`_DistinctRows`) — a count of bound values, or the set of
     codes (rows, for ``COUNT(DISTINCT *)``) seen — and the codes, in row
-    order, of each column a :class:`_Fold` reads (``None`` unbound)."""
+    order, of each column a :class:`_Fold` reads (``None`` unbound). A
+    group of a cross product (:func:`_fold_product`) holds its key rows
+    instead, by index (``members``)."""
 
     rows: int
     tallies: list
     folded: list = field(default_factory=list)
+    members: list = field(default_factory=list)
 
 
 def _aggregate_rows(ctx, store, rel: Relation, group_vars, counts, samples, folds, implicit_group):
@@ -337,11 +352,7 @@ def _aggregate_rows(ctx, store, rel: Relation, group_vars, counts, samples, fold
                     codes.append(row[i])
 
     if not groups:
-        if implicit_group:
-            row = {res: Literal(0) for res, _, _ in counts}
-            row |= {fold.res: _ZERO for fold in folds if fold.agg.name in _SUMS}
-            return iter([FrozenBindings(ctx, row)])
-        return iter([FrozenBindings(ctx)])
+        return _no_groups(ctx, counts, folds, implicit_group)
 
     # Merge groups whose decoded keys are equal terms; distinct counts and
     # DISTINCT folds likewise count equal terms once (see `_alias_codes`).
@@ -352,11 +363,30 @@ def _aggregate_rows(ctx, store, rel: Relation, group_vars, counts, samples, fold
     for j, var in enumerate(fold_vars):
         if var in distinct_vars:
             codes.update(c for group in groups.values() for c in group.folded[j])
+    merged, aliases = _merged_groups(store, groups, tallied, codes)
+    folded = _fold_groups(ctx, store, folds, fold_vars, [group for _, group in merged], aliases)
+    key_vars = [v for v in group_vars if v in col]
+    return _solutions(ctx, store, merged, folded, cases, samples, key_vars, aliases)
+
+
+def _no_groups(ctx, counts, folds, implicit_group: bool):
+    """The aggregate over no rows: without a GROUP BY, the one group of no
+    rows — each COUNT, SUM and AVG ``0`` — and otherwise rdflib's row of no
+    bindings."""
+    if implicit_group:
+        row = {res: Literal(0) for res, _, _ in counts}
+        row |= {fold.res: _ZERO for fold in folds if fold.agg.name in _SUMS}
+        return iter([FrozenBindings(ctx, row)])
+    return iter([FrozenBindings(ctx)])
+
+
+def _merged_groups(store, groups: dict, tallied: list, codes: set) -> tuple[list, dict]:
+    """The groups, those whose decoded keys are equal terms made one, each
+    as ``(key, group)`` with the key first seen; and the aliases of
+    ``codes`` (:func:`aliasing._alias_codes`) that merged them."""
     codes.discard(None)
-    foreign = store._terms().foreign
     aliases: dict = {}
     aliasing._alias_codes(store, codes, aliases)
-
     merged: dict[tuple, tuple[tuple, _Group]] = {}
     for key, group in groups.items():
         tkey = tuple(aliases.get(c, c) for c in key)
@@ -374,20 +404,25 @@ def _aggregate_rows(ctx, store, rel: Relation, group_vars, counts, samples, fold
         # first seen, each group's in row order: a group's order is the
         # implementation's (§18.5).
         base.folded = [a + b for a, b in zip(base.folded, group.folded, strict=True)]
+        base.members += group.members
+    return list(merged.values()), aliases
 
-    key_index = {v: i for i, v in enumerate(v for v in group_vars if v in col)}
+
+def _solutions(ctx, store, merged: list, folded: list, cases: _Counts, samples, key_vars, aliases):
+    """A solution per group of ``merged`` — ``(key, group)``, the key's codes
+    of ``key_vars`` in order — binding its counts, its folded aggregates
+    (``folded``, one dict per group) and the SAMPLEs of its keys."""
+    foreign = store._terms().foreign
+    key_index = {v: i for i, v in enumerate(key_vars)}
     cached = store._prime_decode_cache(
-        [c for key, _ in merged.values() for c in key if c is not None and c >= 0]
+        [c for key, _ in merged for c in key if c is not None and c >= 0]
     )
-
+    tallied = cases.tallied
     constants = {case.res: Literal(case.value) for case in cases.constants}
     row_counts = [case.res for case in cases.row_counts]
-    folded = _fold_groups(
-        ctx, store, folds, fold_vars, [group for _, group in merged.values()], aliases
-    )
 
     def solutions():
-        for (key, group), fold_row in zip(merged.values(), folded, strict=True):
+        for (key, group), fold_row in zip(merged, folded, strict=True):
             row: dict = dict(constants)
             row.update(fold_row)
             if row_counts:
@@ -407,6 +442,230 @@ def _aggregate_rows(ctx, store, rel: Relation, group_vars, counts, samples, fold
             yield FrozenBindings(ctx, row)
 
     return solutions()
+
+
+def _product_fold(ctx, store, block, scope, group_vars, counts, samples, folds):
+    """The aggregate over a cross product whose key side binds the group keys
+    and whose value side binds what the folds read (:mod:`.products`): each
+    key row's group folds the value rows it keeps, and the pairs are never
+    made (:func:`_fold_product`). ``None`` where the block is no such
+    product, or the fold would not answer as the made product does: the
+    block solver makes it."""
+    count_vars = [target for _, target, _ in counts if target != "*"]
+    fold_vars = [fold.var for fold in folds]
+    product = products.plan(ctx, store, block, scope, group_vars, fold_vars, count_vars)
+    if product is None:
+        return None
+    started = trace.stopwatch()
+    try:
+        solved = products.solve(ctx, store, product, scope)
+    except NotImplementedError:
+        return None
+    if solved is None:
+        return None
+    key_schema, value_schema = solved.key.schema, solved.value.schema
+    if any(v not in key_schema for v in group_vars) or any(
+        v not in value_schema for v in fold_vars
+    ):
+        return None
+    return _fold_product(ctx, store, solved, group_vars, counts, samples, folds, started)
+
+
+def _fold_product(ctx, store, solved, group_vars, counts, samples, folds, started):
+    """The aggregate over a solved product (:class:`products.Solved`), as the
+    made product's rows would answer it: a key row that keeps no value row
+    makes no row, and the rest are grouped by their keys, groups whose keys
+    are equal terms made one. A group's rows are its key rows' pairs with the
+    value rows each keeps, in key row order, each key row's in value row
+    order — the order the made product's rows fold in, a group's order being
+    the implementation's (§18.5): COUNT(*) counts them, COUNT(?v) those that
+    bind ``?v``, and the folds fold the value rows' codes."""
+    key_rows, width = solved.key_rows, len(solved.key.schema)
+    col = {v: i for i, v in enumerate(solved.key.schema)}
+    col.update((v, width + i) for i, v in enumerate(solved.value.schema))
+    cases = _count_cases(ctx, col, counts)
+    kept = _Kept(solved)
+    key_cols = [col[v] for v in group_vars]
+    groups: dict[tuple, _Group] = {}
+    for index, row in enumerate(key_rows):
+        if not kept.count(index):
+            continue
+        key = tuple([row[i] for i in key_cols])
+        group = groups.get(key)
+        if group is None:
+            group = groups[key] = _Group(0, [case.new_tally() for case in cases.tallied])
+        group.members.append(index)
+    codes = {c for key in groups for c in key}
+    merged, aliases = _merged_groups(store, groups, cases.tallied, codes)
+    for _, group in merged:
+        rows = [kept.count(m) for m in group.members]
+        group.rows = sum(rows)
+        for k, i, _ in cases.column_tallies:
+            if i < width:
+                members = zip(group.members, rows, strict=True)
+                found = [n for m, n in members if key_rows[m][i] is not None]
+                group.tallies[k] = sum(found)
+            else:
+                group.tallies[k] = sum([kept.bound(i - width, m) for m in group.members])
+    values_of = [col[fold.var] - width for fold in folds]
+    folded = _fold_kept(ctx, store, folds, values_of, kept, [group for _, group in merged])
+    trace.event(
+        "product_fold_complete",
+        key_rows=len(key_rows),
+        value_rows=kept.size,
+        matched_pairs=solved.pairs,
+        groups=len(merged),
+        folded_rows=sum(group.rows for _, group in merged),
+        elapsed_ns=started(),
+    )
+    if not merged:
+        return _no_groups(ctx, counts, folds, False)
+    return _solutions(ctx, store, merged, folded, cases, samples, group_vars, aliases)
+
+
+class _Kept:
+    """The value rows each key row of a solved product keeps
+    (:class:`products.Solved`): every one, without a spanning EXISTS; else
+    those the value parts its key part is matched with pick (EXISTS), or the
+    others (NOT EXISTS). A key row is named by its index."""
+
+    def __init__(self, solved):
+        self.size = len(solved.value_rows)
+        self.value_rows = solved.value_rows
+        self.matched = solved.matched
+        self.negate = solved.negate
+        self._picked: dict = {}
+        self._bound: dict = {}
+        self._ones = b"\x01" * self.size
+        if solved.matched is not None:
+            self._key_parts = products.parts(solved.key_rows, solved.key_positions)
+            rows_of: dict = {}
+            for i, part in enumerate(products.parts(solved.value_rows, solved.value_positions)):
+                rows_of.setdefault(part, []).append(i)
+            self._rows_of = rows_of
+
+    def picked(self, member: int) -> list | None:
+        """The value rows, in order, the value parts matched with the key
+        row's key part pick; ``None`` without a spanning EXISTS."""
+        if self.matched is None:
+            return None
+        part = self._key_parts[member]
+        found = self._picked.get(part)
+        if found is None:
+            rows_of = self._rows_of
+            parts = self.matched.get(part, ())
+            found = self._picked[part] = sorted([i for p in parts for i in rows_of.get(p, ())])
+        return found
+
+    def count(self, member: int) -> int:
+        """How many value rows the key row keeps."""
+        picked = self.picked(member)
+        if picked is None:
+            return self.size
+        return self.size - len(picked) if self.negate else len(picked)
+
+    def bound(self, column: int, member: int) -> int:
+        """How many of the value rows the key row keeps bind ``column``."""
+        found = self._bound.get(column)
+        if found is None:
+            flags = [row[column] is not None for row in self.value_rows]
+            found = self._bound[column] = (flags, sum(flags))
+        flags, total = found
+        picked = self.picked(member)
+        if picked is None:
+            return total
+        count = sum([flags[i] for i in picked])
+        return total - count if self.negate else count
+
+    def select(self, column: list, member: int) -> list:
+        """The entries of ``column`` — one per value row — of the value rows
+        the key row keeps, in order. Not to be changed: it may be
+        ``column`` itself."""
+        picked = self.picked(member)
+        if picked is None or (self.negate and not picked):
+            return column
+        if not self.negate:
+            return [column[i] for i in picked]
+        mask = bytearray(self._ones)
+        for i in picked:
+            mask[i] = 0
+        return list(compress(column, mask))
+
+    def gather(self, column: list, members: list) -> list:
+        """The entries of ``column`` of a group's rows: each key row's kept
+        value rows, key row after key row (:meth:`select`)."""
+        if len(members) == 1:
+            return self.select(column, members[0])
+        return [entry for member in members for entry in self.select(column, member)]
+
+    def avoids(self, rows: list, members: list) -> bool:
+        """Whether no key row of ``members`` keeps a value row of ``rows``."""
+        if not rows:
+            return True
+        for member in members:
+            picked = self.picked(member)
+            if picked is None:
+                return False
+            hit = set(picked)
+            if self.negate and not all(i in hit for i in rows):
+                return False
+            if not self.negate and any(i in hit for i in rows):
+                return False
+        return True
+
+
+def _fold_kept(ctx, store, folds, columns, kept: _Kept, groups: list) -> list[dict]:
+    """Each group's folded aggregates over a product (:func:`_fold_product`),
+    as :func:`_fold_groups` folds a group's codes: a fold's argument is
+    evaluated once per distinct code of its value column (``columns``, by
+    fold). A SUM or AVG over a group whose values are numbers of one type
+    is summed a key row's kept values after another
+    (:func:`~vortex_rdflib.filters.values.uniform_sum`), a group's count of
+    values its rows."""
+    answers: list[dict] = [{} for _ in groups]
+    for fold, j in zip(folds, columns, strict=True):
+        column = [row[j] for row in kept.value_rows]
+        table, results = _arguments(ctx, store, fold, set(column))
+        name = fold.agg.name
+        if name in _SUMS:
+            _sum_kept(fold, [table[code] for code in column], kept, groups, answers)
+            continue
+        # MIN, MAX and SAMPLE answer a code, whose term is decoded below.
+        picked: list = []
+        for answer, group in zip(answers, groups, strict=True):
+            seq = kept.gather(column, group.members)
+            if name == "Aggregate_Sample":
+                code = next((code for code in seq if code is not None), _NONE)
+                picked.append((answer, code, None))
+            else:
+                code = _extremum(seq, table, name == "Aggregate_Max")
+                picked.append((answer, code, seq))
+        _answer_picked(ctx, store, fold, picked, results)
+    return answers
+
+
+def _sum_kept(fold: _Fold, entries: list, kept: _Kept, groups: list, answers: list) -> None:
+    """Answer the SUM or AVG ``fold`` in each group of a product, over the
+    value rows' ``entries`` (as :func:`_arguments` reads them): summed a key
+    row's kept numbers after another where they are all of one type, as
+    :func:`_sum` sums a group's values otherwise."""
+    average = fold.agg.name == "Aggregate_Avg"
+    rank = next((entry[0] for entry in entries if type(entry) is tuple), None)
+    other = [i for i, entry in enumerate(entries) if type(entry) is not tuple or entry[0] != rank]
+    numbers = None
+    for answer, group in zip(answers, groups, strict=True):
+        members = group.members
+        if rank is not None and kept.avoids(other, members):
+            if numbers is None:
+                numbers = [entry[1] if type(entry) is tuple else None for entry in entries]
+            total = values.uniform_sum(rank, [kept.select(numbers, m) for m in members])
+            if average:
+                total = values.numeric_average(total, group.rows)
+            term = _number_literal(values.number_term(total))
+        else:
+            term = _sum(kept.gather(entries, members), average)
+        if term is not None:
+            answer[fold.res] = term
 
 
 def _weighted_groups(rel: Relation, key_cols, cases: _Counts, new_group) -> dict:

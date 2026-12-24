@@ -1,0 +1,259 @@
+"""An aggregate over a cross product (vortex-rdflib#65): when every group key
+comes from one side and every value the aggregate reads from the other,
+each row of the key side folds the other side's rows into its group, and
+the pairs are never made. A ``NOT EXISTS`` (or ``EXISTS``) whose pattern
+joins the two sides is solved once, into the pairs of keys it matches,
+which each row skips (or keeps); one over a single side's variables filters
+that side. The answers are checked against Oxigraph's."""
+
+import pytest
+from rdflib import Dataset
+from tests import oracle
+from tests.support import both_ways, captured_trace, store_file
+from vortex_rdf import serialize_rdf
+
+from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
+
+_XSD = "http://www.w3.org/2001/XMLSchema#"
+_INT = f"<{_XSD}integer>"
+_FLOAT = f"<{_XSD}float>"
+
+DATA = f"""
+<http://ex/p1> <http://ex/feature> <http://ex/f1> .
+<http://ex/p1> <http://ex/feature> <http://ex/f2> .
+<http://ex/p2> <http://ex/feature> <http://ex/f2> .
+<http://ex/p3> <http://ex/feature> <http://ex/f3> .
+<http://ex/p1> <http://ex/label> "one" .
+<http://ex/p2> <http://ex/label> "two" .
+<http://ex/p4> <http://ex/label> "four" .
+<http://ex/o1> <http://ex/product> <http://ex/p1> .
+<http://ex/o2> <http://ex/product> <http://ex/p1> .
+<http://ex/o3> <http://ex/product> <http://ex/p2> .
+<http://ex/o4> <http://ex/product> <http://ex/p4> .
+_:b1 <http://ex/product> <http://ex/p3> .
+<http://ex/o1> <http://ex/price> "10"^^{_INT} .
+<http://ex/o2> <http://ex/price> "2"^^{_INT} .
+<http://ex/o3> <http://ex/price> "5"^^{_INT} .
+<http://ex/o4> <http://ex/price> "1"^^{_INT} .
+_:b1 <http://ex/price> "3"^^{_INT} .
+<http://ex/o1> <http://ex/weight> "0.1"^^{_FLOAT} .
+<http://ex/o2> <http://ex/weight> "0.1"^^{_FLOAT} .
+<http://ex/o3> <http://ex/weight> "0.1"^^{_FLOAT} .
+<http://ex/o4> <http://ex/weight> "0.1"^^{_FLOAT} .
+<http://ex/o1> <http://ex/rating> "3"^^{_INT} .
+<http://ex/o3> <http://ex/rating> "n/a" .
+<http://ex/o4> <http://ex/rating> "4"^^{_INT} .
+<http://ex/o1> <http://ex/cost> "1"^^{_INT} .
+<http://ex/o2> <http://ex/cost> "2.5"^^<{_XSD}decimal> .
+<http://ex/o3> <http://ex/cost> "4"^^{_INT} .
+<http://ex/o4> <http://ex/cost> "3"^^{_INT} .
+<http://ex/a> <http://ex/score> "1"^^{_INT} <http://ex/g1> .
+<http://ex/b> <http://ex/score> "2"^^{_INT} <http://ex/g1> .
+<http://ex/a> <http://ex/tag> <http://ex/t1> <http://ex/g1> .
+"""
+
+#: The features, each once: the key side of BSBM BI Q4's product.
+_FEATURES = "{ SELECT DISTINCT ?f WHERE { ?p <http://ex/feature> ?f } }"
+#: Each offer's product lacks the feature.
+_LACKS = "FILTER NOT EXISTS { ?q <http://ex/feature> ?f }"
+
+#: Aggregates over a cross product, each folded per row of its key side, by
+#: name. Products p1 (offers o1, o2), p2 (o3), p3 (_:b1) and p4 (o4) have
+#: the features f1 and f2, f2, f3 and none.
+FOLDED = {
+    # BSBM BI Q4's shape: the offers whose product lacks each feature.
+    "not-exists": f"""SELECT ?f (COUNT(*) AS ?n) (SUM(?v) AS ?s) (AVG(?v) AS ?a)
+        (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) WHERE {{ {_FEATURES}
+        ?o <http://ex/product> ?q ; <http://ex/price> ?v . {_LACKS} }} GROUP BY ?f""",
+    "exists": f"""SELECT ?f (COUNT(*) AS ?n) (SUM(?v) AS ?s) (MAX(?v) AS ?hi) WHERE {{
+        {_FEATURES} ?o <http://ex/product> ?q ; <http://ex/price> ?v .
+        FILTER EXISTS {{ ?q <http://ex/feature> ?f }} }} GROUP BY ?f""",
+    "no-filter": f"""SELECT ?f (COUNT(*) AS ?n) (SUM(?v) AS ?s) WHERE {{ {_FEATURES}
+        ?o <http://ex/price> ?v }} GROUP BY ?f""",
+    # Four equal floats: any order of the single-precision additions gives
+    # the same sum, and any sample the same value.
+    "single-precision": f"""SELECT ?f (SUM(?w) AS ?s) (AVG(<{_XSD}float>(?w)) AS ?a)
+        (SAMPLE(?w) AS ?any) WHERE {{
+        {_FEATURES} ?o <http://ex/product> ?q ; <http://ex/weight> ?w . {_LACKS} }}
+        GROUP BY ?f""",
+    # Integers and a decimal: f1 and f2 keep integers alone, summed as one
+    # type; f3 keeps the decimal too.
+    "mixed-types": f"""SELECT ?f (SUM(?c) AS ?s) (AVG(?c) AS ?a) (MIN(?c) AS ?lo)
+        (MAX(?c) AS ?hi) WHERE {{ {_FEATURES}
+        ?o <http://ex/product> ?q ; <http://ex/cost> ?c . {_LACKS} }} GROUP BY ?f""",
+    # o3's rating is no number: the sum of a group holding it is an error,
+    # and f2's skips it (o3's product has f2).
+    "errors": f"""SELECT ?f (SUM(?r) AS ?s) (COUNT(?r) AS ?n) WHERE {{ {_FEATURES}
+        ?o <http://ex/product> ?q ; <http://ex/rating> ?r . {_LACKS} }} GROUP BY ?f""",
+    # One BGP of two parts that share no variable. The key side keeps its
+    # duplicates: f2 is the feature of two products.
+    "one-bgp": """SELECT ?f (COUNT(*) AS ?n) (MAX(?v) AS ?hi) (COUNT(?p) AS ?k) WHERE {
+        ?p <http://ex/feature> ?f . ?o <http://ex/price> ?v
+        FILTER NOT EXISTS { ?o <http://ex/product> ?p } } GROUP BY ?f""",
+    "key-side-duplicates": f"""SELECT ?f (COUNT(*) AS ?n) (SUM(?v) AS ?s) WHERE {{
+        {{ SELECT ?f WHERE {{ ?p <http://ex/feature> ?f }} }}
+        ?o <http://ex/product> ?q ; <http://ex/price> ?v . {_LACKS} }} GROUP BY ?f""",
+    # Two group keys from the key side, and an EXISTS body of two patterns.
+    "two-keys": """SELECT ?f ?p (COUNT(*) AS ?n) WHERE {
+        ?p <http://ex/feature> ?f . ?o <http://ex/product> ?q
+        FILTER NOT EXISTS { ?q <http://ex/label> ?l ; <http://ex/feature> ?f } }
+        GROUP BY ?f ?p""",
+    # A NOT EXISTS over the value side's variables alone filters that side.
+    "value-side-filter": f"""SELECT ?f (COUNT(*) AS ?n) WHERE {{ {_FEATURES}
+        ?o <http://ex/product> ?q FILTER NOT EXISTS {{ ?q <http://ex/label> ?l }} }}
+        GROUP BY ?f""",
+    "key-side-filter": f"""SELECT ?f (COUNT(*) AS ?n) WHERE {{ {_FEATURES}
+        ?o <http://ex/product> ?q
+        FILTER EXISTS {{ ?x <http://ex/feature> ?f ; <http://ex/label> ?l }} }} GROUP BY ?f""",
+    "empty-value-side": f"""SELECT ?f (COUNT(*) AS ?n) WHERE {{ {_FEATURES}
+        ?o <http://ex/none> ?v }} GROUP BY ?f""",
+    "empty-key-side": """SELECT ?f (COUNT(*) AS ?n) WHERE {
+        { SELECT DISTINCT ?f WHERE { ?p <http://ex/none> ?f } } ?o <http://ex/price> ?v }
+        GROUP BY ?f""",
+    # Two groups: rdflib joins them lazily, the right side solved under the
+    # left side's variables.
+    "groups": """SELECT ?f (COUNT(*) AS ?n) (SUM(?v) AS ?s) WHERE {
+        { ?p <http://ex/feature> ?f } { ?o <http://ex/price> ?v } } GROUP BY ?f""",
+    "key-side-right": """SELECT ?f (COUNT(*) AS ?n) (SUM(?v) AS ?s) WHERE {
+        { ?o <http://ex/price> ?v } { ?p <http://ex/feature> ?f } } GROUP BY ?f""",
+    # The NOT EXISTS pairs a key row's product and feature with an offer.
+    "two-key-variables": """SELECT ?f (COUNT(*) AS ?n) WHERE {
+        ?p <http://ex/feature> ?f . ?o <http://ex/product> ?q
+        FILTER NOT EXISTS { ?o <http://ex/product> ?p . ?p <http://ex/feature> ?f } }
+        GROUP BY ?f""",
+    # p4 has a label and no feature: its rows are a group of no key.
+    "unbound-key": """SELECT ?f (COUNT(*) AS ?n) WHERE {
+        { ?x <http://ex/label> ?l OPTIONAL { ?x <http://ex/feature> ?f } }
+        { ?o <http://ex/price> ?v } } GROUP BY ?f""",
+}
+
+#: Aggregates over a product that are not folded per row, by name: the
+#: product is made, as before.
+MADE = {
+    "keys-on-both-sides": f"""SELECT ?f ?v (COUNT(*) AS ?n) WHERE {{ {_FEATURES}
+        ?o <http://ex/product> ?q ; <http://ex/price> ?v . {_LACKS} }} GROUP BY ?f ?v""",
+    "value-on-the-key-side": """SELECT ?f (SUM(?c) AS ?s) WHERE {
+        { SELECT ?f (COUNT(*) AS ?c) WHERE { ?p <http://ex/feature> ?f } GROUP BY ?f }
+        ?o <http://ex/price> ?v } GROUP BY ?f""",
+    "distinct-count": f"""SELECT ?f (COUNT(DISTINCT ?v) AS ?n) WHERE {{ {_FEATURES}
+        ?o <http://ex/product> ?q ; <http://ex/price> ?v . {_LACKS} }} GROUP BY ?f""",
+    "another-conjunct": f"""SELECT ?f (COUNT(*) AS ?n) WHERE {{ {_FEATURES}
+        ?o <http://ex/product> ?q ; <http://ex/price> ?v
+        FILTER(?v > 1 && NOT EXISTS {{ ?q <http://ex/feature> ?f }}) }} GROUP BY ?f""",
+    # The sides share ?p: a join, no product.
+    "shared-variable": """SELECT ?f (COUNT(*) AS ?n) WHERE {
+        ?p <http://ex/feature> ?f . ?o <http://ex/product> ?p } GROUP BY ?f""",
+    # A FILTER in the body sees each row's feature, which no pair stands for.
+    "body-filter-sees-the-key": f"""SELECT ?f (COUNT(*) AS ?n) WHERE {{ {_FEATURES}
+        ?o <http://ex/product> ?q
+        FILTER NOT EXISTS {{ ?q <http://ex/label> ?l FILTER(?f != <http://ex/f1>) }} }}
+        GROUP BY ?f""",
+    # Where a key row leaves ?f unbound, its body matches any feature.
+    "nullable-shared-key": """SELECT ?f (COUNT(*) AS ?n) WHERE {
+        { ?x <http://ex/label> ?l OPTIONAL { ?x <http://ex/feature> ?f } }
+        ?o <http://ex/product> ?q FILTER NOT EXISTS { ?q <http://ex/feature> ?f } }
+        GROUP BY ?f""",
+}
+
+#: Aggregates over a product whose answers are checked, by name.
+SHAPES = {
+    **FOLDED,
+    **MADE,
+    "named-graph": """SELECT ?t (COUNT(*) AS ?n) (SUM(?v) AS ?s) WHERE {
+        GRAPH <http://ex/g1> { ?a <http://ex/tag> ?t . ?s <http://ex/score> ?v } } GROUP BY ?t""",
+}
+
+
+@pytest.fixture(scope="module")
+def quads_file(tmp_path_factory):
+    directory = tmp_path_factory.mktemp("product-folds")
+    source = directory / "data.nq"
+    source.write_text(DATA, encoding="utf-8")
+    path = directory / "data.vortex"
+    serialize_rdf(str(source), str(path), layout="dictionary")
+    return str(path)
+
+
+def _dataset(path: str, in_memory: bool = False) -> Dataset:
+    register_sparql_pushdown()
+    return Dataset(store=VortexRdflibStore(path, in_memory=in_memory), default_union=False)
+
+
+def _rows(dataset: Dataset, sparql: str) -> list[tuple]:
+    return sorted(
+        tuple("" if term is None else term.n3() for term in row) for row in dataset.query(sparql)
+    )
+
+
+def _folds(monkeypatch, capsys, dataset: Dataset, sparql: str) -> list[dict]:
+    """The product folds the query's trace reports."""
+    monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
+    register_sparql_pushdown()
+    capsys.readouterr()
+    _rows(dataset, sparql)
+    trace = captured_trace(capsys)
+    handed_back = [e["algebra_node"] for e in trace if e["event"] == "eval_part_fallback"]
+    assert "AggregateJoin" not in handed_back
+    return [event for event in trace if event["event"] == "product_fold_complete"]
+
+
+@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
+@pytest.mark.parametrize("sparql", SHAPES.values(), ids=SHAPES.keys())
+def test_answers_as_sparql_does(quads_file, in_memory, sparql):
+    assert _rows(_dataset(quads_file, in_memory), sparql) == oracle.query_rows(DATA, sparql)
+
+
+@pytest.mark.parametrize("sparql", FOLDED.values(), ids=FOLDED.keys())
+def test_each_key_row_folds_the_other_side(quads_file, monkeypatch, capsys, sparql):
+    """The aggregate is answered by one fold of the two sides: the product
+    is not made."""
+    assert len(_folds(monkeypatch, capsys, _dataset(quads_file), sparql)) == 1
+
+
+@pytest.mark.parametrize("sparql", MADE.values(), ids=MADE.keys())
+def test_other_aggregates_make_the_product(quads_file, monkeypatch, capsys, sparql):
+    assert _folds(monkeypatch, capsys, _dataset(quads_file), sparql) == []
+
+
+def test_q4_folds_each_feature_over_the_offers_without_it(quads_file, monkeypatch, capsys):
+    """BSBM BI Q4's shape, written out: f1 skips p1's two offers, f2 those
+    of p1 and p2, f3 p3's one. The fold reports both sides, the pairs the
+    NOT EXISTS matches — (p1, f1), (p1, f2), (p2, f2) and (p3, f3) — and the
+    rows it folds, those the product would keep."""
+    dataset = _dataset(quads_file)
+    sparql = FOLDED["not-exists"]
+    assert _rows(dataset, sparql) == [
+        ("<http://ex/f1>", *_ints(3, 9), _decimal("3"), *_ints(1, 5)),
+        ("<http://ex/f2>", *_ints(2, 4), _decimal("2"), *_ints(1, 3)),
+        ("<http://ex/f3>", *_ints(4, 18), _decimal("4.5"), *_ints(1, 10)),
+    ]
+    (fold,) = _folds(monkeypatch, capsys, dataset, sparql)
+    assert (fold["key_rows"], fold["value_rows"], fold["matched_pairs"]) == (3, 5, 4)
+    assert (fold["groups"], fold["folded_rows"]) == (3, 9)
+
+
+def _decimal(spelling: str) -> str:
+    return f'"{spelling}"^^<{_XSD}decimal>'
+
+
+def _ints(*values: int) -> tuple:
+    return tuple(f'"{value}"^^{_INT}' for value in values)
+
+
+def test_aliased_group_keys_answer_as_rdflib(tmp_path, monkeypatch, capsys):
+    """Group keys that rdflib's normalization makes one term — two spellings
+    of 7 — are one group, as the product's rows would be."""
+    lines = [
+        f'<http://ex/k1> <http://ex/key> "07"^^{_INT} .\n',
+        f'<http://ex/k2> <http://ex/key> "7"^^{_INT} .\n',
+        f'<http://ex/o1> <http://ex/price> "2"^^{_INT} .\n',
+        f'<http://ex/o2> <http://ex/price> "3"^^{_INT} .\n',
+    ]
+    graph = Dataset(store=VortexRdflibStore(store_file(tmp_path, lines)), default_union=False)
+    sparql = """SELECT ?k (COUNT(*) AS ?n) (SUM(?v) AS ?s) WHERE {
+        ?x <http://ex/key> ?k . ?o <http://ex/price> ?v } GROUP BY ?k"""
+    with_pushdown, without_pushdown = both_ways(graph, sparql)
+    assert with_pushdown == without_pushdown
+    assert len(with_pushdown) == 1
+    (fold,) = _folds(monkeypatch, capsys, graph, sparql)
+    assert (fold["key_rows"], fold["groups"], fold["folded_rows"]) == (2, 1, 4)
