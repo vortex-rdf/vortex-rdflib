@@ -522,7 +522,12 @@ def _binds_terms(store, rel: Relation, rows: list, var, any_kind: bool) -> bool:
     """Whether each of ``rows`` binds ``var`` — to an IRI or a blank node,
     unless ``any_kind``: none of its distinct codes stands for a literal, as
     the code ranges tell (:class:`~vortex_rdflib.terms.KindRanges`), or the
-    query's constant terms for a negative one."""
+    query's constant terms for a negative one.
+
+    Equal codes are one RDF term, and distinct codes distinct terms, for any
+    kind: the dictionary holds twins as one term (``"a"@EN`` is ``"a"@en``,
+    ``"b"^^xsd:string`` is ``"b"``), and a query's constant gets a private
+    code only when no stored term is its twin (:func:`_constant_codes`)."""
     if var in rel.nullable:
         return False
     index = rel.schema.index(var)

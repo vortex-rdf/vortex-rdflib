@@ -55,6 +55,12 @@ DATA = f"""
 <http://ex/r6> <http://ex/code> "1"^^<{_XSD}integer> .
 <http://ex/r7> <http://ex/reviewFor> <http://ex/p7> .
 <http://ex/r7> <http://ex/code> "7"^^<{_XSD}integer> .
+<http://ex/p8> <http://ex/tag> "a"@en .
+<http://ex/r8> <http://ex/reviewFor> <http://ex/p8> .
+<http://ex/r8> <http://ex/tag> "a"@EN .
+<http://ex/p9> <http://ex/tag> "b" .
+<http://ex/r9> <http://ex/reviewFor> <http://ex/p9> .
+<http://ex/r9> <http://ex/tag> "b"^^<{_XSD}string> .
 """
 
 #: Each product whose producer's country (IRIs and a blank node) ...
@@ -88,6 +94,11 @@ REWRITTEN = {
     "one-pattern": """SELECT ?p ?f WHERE { ?p <http://ex/producer> ?m . ?x <http://ex/feature> ?f
         FILTER NOT EXISTS { ?p <http://ex/feature> ?g FILTER (?g = ?f) } }""",
     # Literals are one term exactly where sameTerm holds: p1 and p3.
+    # Twins are one term, and one code: "a"@EN is "a"@en, "b"^^xsd:string is
+    # "b" (RDF 1.1). p8 and p9.
+    "same-term-twins": """SELECT ?p WHERE { ?p <http://ex/tag> ?t
+        FILTER EXISTS { ?r <http://ex/reviewFor> ?p ; <http://ex/tag> ?c
+            FILTER sameTerm(?c, ?t) } }""",
     "same-term-literals": """SELECT ?p WHERE { ?p <http://ex/origin> ?o
         FILTER EXISTS { ?r <http://ex/reviewFor> ?p ; <http://ex/from> ?c
             FILTER sameTerm(?c, ?o) } }""",
