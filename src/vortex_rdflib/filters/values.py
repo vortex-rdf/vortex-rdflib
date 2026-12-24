@@ -271,6 +271,46 @@ def add(a: tuple, b: tuple, subtract: bool) -> tuple:
     return rank, _single(total) if rank == _FLOAT_RANK else total
 
 
+def multiply(a: tuple, b: tuple) -> tuple:
+    """``A * B`` over two numeric operands (op:numeric-multiply), in the
+    wider of their types: exact for integers and decimals, IEEE for floats
+    and doubles (the product of two floats is exact in double precision, so
+    rounding it once gives the single-precision product)."""
+    rank = max(a[0], b[0])
+    x, y = _common(a, b)
+    if rank == _DECIMAL_RANK:
+        return rank, _EXACT.multiply(x, y)
+    product = x * y
+    return rank, _single(product) if rank == _FLOAT_RANK else product
+
+
+def divide(a: tuple, b: tuple):
+    """``A / B`` over two numeric operands (op:numeric-divide), in the wider
+    of their types, a quotient of two integers a decimal. A decimal quotient
+    is rounded to 28 digits (:data:`_QUOTIENT`, as an average's is: XPath
+    leaves the precision to the implementation), and a decimal divided by
+    zero is ``ERROR``. A float or a double divided by zero is an infinity of
+    the quotient's sign, NaN for a zero or NaN dividend (IEEE 754); a float
+    quotient is computed in double precision and rounded once, which gives
+    the single-precision quotient."""
+    rank = max(a[0], b[0], _DECIMAL_RANK)
+    if rank == _DECIMAL_RANK:
+        x, y = a[1], b[1]
+        if y == 0:
+            return ERROR
+        try:
+            return rank, _QUOTIENT.divide(Decimal(x), Decimal(y))
+        except ArithmeticError:  # a quotient past the context's exponents
+            return ERROR
+    x, y = _common(a, b)
+    if y == 0:
+        if x == 0 or math.isnan(x):
+            return rank, math.nan
+        return rank, math.copysign(math.inf, x) * math.copysign(1.0, y)
+    quotient = x / y
+    return rank, _single(quotient) if rank == _FLOAT_RANK else quotient
+
+
 def numeric_sum(operands: list) -> tuple:
     """SPARQL's Sum (§18.5.1) of numeric operands: op:numeric-add over them in
     order, from ``"0"^^xsd:integer``, as :func:`add` adds two — the widest of
