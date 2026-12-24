@@ -425,6 +425,21 @@ def compile_fast(expr, variables: tuple, consts: dict) -> Callable | None:
     return predicate
 
 
+def compile_value(expr, variables: tuple, consts: dict) -> Callable | None:
+    """Compile ``expr`` into ``env -> value`` over the term views of
+    ``variables`` (in order), as :func:`compile_fast` does: the value is the
+    term view the expression evaluates to (a comparison's the
+    ``xsd:boolean`` it is), ``ERROR`` for an error or an unbound result, or
+    ``UNKNOWN`` where rdflib's evaluator decides. ``None`` when the
+    expression is outside the whitelist."""
+    slots = {v: i for i, v in enumerate(variables)}
+    try:
+        node = _compile(expr, slots, consts)
+    except _NotFast:
+        return None
+    return lambda env: _as_term(node(env))
+
+
 def is_kind_only(expr) -> bool:
     """Whether the fast predicate only needs each variable's term kind."""
     if var_like(expr):

@@ -1,0 +1,405 @@
+"""SUM, AVG, MIN, MAX and SAMPLE over a block, taken as COUNT is: the block
+solved and grouped on codes, the argument evaluated once per distinct code
+and each group folded as SPARQL 1.1 (§18.5.1) defines. Where rdflib breaks
+the specification the answer is the specification's; a MIN or MAX of
+values other than numbers is rdflib's own fold of the group's rows, and the
+aggregates the route does not take stay with rdflib."""
+
+from decimal import Decimal
+
+import pyoxigraph
+import pytest
+from rdflib import Graph, Literal, URIRef
+from rdflib.namespace import XSD
+from tests.support import run, store_file, trace_events, typed
+
+from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
+from vortex_rdflib.settings import SETTINGS
+
+EX = "http://ex.org/"
+PREFIXES = f"PREFIX xsd: <{XSD}> PREFIX ex: <{EX}> "
+
+#: Value sets every aggregate is checked over against Oxigraph: numbers
+#: whose sums and averages Oxigraph computes exactly (its integers stop at
+#: 64 bits and its decimals at 18 fractional digits).
+NUMBERS = {
+    "integers": [typed("1", "integer"), typed("2", "integer")],
+    "derived integers": [typed("7", "byte"), typed("3", "integer"), typed("2", "long")],
+    "decimals": [typed("1.50", "decimal"), typed("2.25", "decimal")],
+    "an integer and a decimal": [typed("1", "integer"), typed("1.0", "decimal")],
+    "floats": [typed("1.5", "float"), typed("2.25", "float")],
+    "floats summed at single precision": [
+        typed("0.1", "float"),
+        typed("0.10", "float"),
+        typed("0.100", "float"),
+    ],
+    "a decimal and a double": [typed("1.5", "decimal"), typed("1e2", "double")],
+    "a float and a double": [typed("0.1", "float"), typed("0.1", "double")],
+    "non-canonical spellings": [
+        typed("042", "integer"),
+        typed("42", "integer"),
+        typed("+1.0E0", "double"),
+    ],
+}
+
+AGGREGATES = [
+    "SUM(?v)",
+    "AVG(?v)",
+    "MIN(?v)",
+    "MAX(?v)",
+    "SUM(DISTINCT ?v)",
+    "AVG(DISTINCT ?v)",
+    "AVG(xsd:float(?v))",
+    "MAX(xsd:double(?v))",
+]
+
+
+def _lines(values, groups=1) -> list[str]:
+    """One subject per value, ``ex:p`` the value and ``ex:g`` one of
+    ``groups`` groups, round robin."""
+    return [
+        f"<{EX}s{i}> <{EX}p> {value} .\n<{EX}s{i}> <{EX}g> <{EX}g{i % groups}> .\n"
+        for i, value in enumerate(values)
+    ]
+
+
+def _graph(tmp_path, lines, in_memory=False) -> Graph:
+    return Graph(store=VortexRdflibStore(store_file(tmp_path, lines), in_memory=in_memory))
+
+
+def _taken(graph, sparql, capsys, monkeypatch):
+    """The pushdown's answer and whether it took the aggregate itself: no
+    ``AggregateJoin`` went back to rdflib."""
+    monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
+    register_sparql_pushdown()
+    capsys.readouterr()
+    rows = run(graph, PREFIXES + sparql)
+    events = trace_events(capsys.readouterr().err)
+    monkeypatch.delenv("VORTEX_RDF_TRACE_QUERY")
+    offered = [e for e in events if e.get("algebra_node") == "AggregateJoin"]
+    assert any(e["event"] == "eval_part_start" for e in offered)
+    return rows, not any(e["event"] == "eval_part_fallback" for e in offered)
+
+
+def _rdflib_over_the_same_rows(graph, sparql, monkeypatch):
+    """rdflib's aggregate over the rows the pushdown solves (in the same
+    order): every operator but the aggregate pushed down."""
+    register_sparql_pushdown()
+    with monkeypatch.context() as patched:
+        patched.setattr(SETTINGS, "enabled_ops", SETTINGS.enabled_ops - {"AggregateJoin"})
+        return run(graph, PREFIXES + sparql)
+
+
+def _outcome(answer):
+    """``answer()``'s rows, or the name of the exception it raises."""
+    try:
+        return answer()
+    except Exception as error:
+        return type(error).__name__
+
+
+def _oxigraph(lines, sparql) -> list:
+    """Oxigraph's first solution: each projected term, ``None`` unbound."""
+    store = pyoxigraph.Store()
+    store.load("".join(lines).encode(), pyoxigraph.RdfFormat.N_TRIPLES)
+    solutions = store.query(PREFIXES + sparql)
+    assert isinstance(solutions, pyoxigraph.QuerySolutions)
+    names = [v.value for v in solutions.variables]
+    first = next(iter(solutions))
+    return [first[name] for name in names]
+
+
+def _number(lex: str, datatype: str):
+    """A numeric lexical form's value, NaN as the string ``"NaN"`` so that it
+    equals itself."""
+    if datatype in (str(XSD.float), str(XSD.double)):
+        value = float(lex.replace("INF", "inf"))
+        return "NaN" if value != value else value
+    return Decimal(lex)
+
+
+def _ours(term):
+    return None if term is None else (str(term.datatype), _number(str(term), str(term.datatype)))
+
+
+def _theirs(term):
+    if term is None:
+        return None
+    return term.datatype.value, _number(term.value, term.datatype.value)
+
+
+@pytest.mark.parametrize("aggregate", AGGREGATES)
+@pytest.mark.parametrize("values", list(NUMBERS))
+def test_numbers_fold_as_oxigraph_folds_them(tmp_path, capsys, monkeypatch, values, aggregate):
+    """Each aggregate over each value set, taken by the pushdown, has
+    Oxigraph's value and datatype; a MIN or MAX the value alone, as Oxigraph
+    reads every number into its canonical type (``"7"^^xsd:byte`` comes back
+    an ``xsd:integer``), where the pushdown returns the term as written."""
+    lines = _lines(NUMBERS[values])
+    sparql = f"SELECT ({aggregate} AS ?r) WHERE {{ ?s ex:p ?v }}"
+    rows, taken = _taken(_graph(tmp_path, lines), sparql, capsys, monkeypatch)
+    assert taken
+    [[ours]] = rows
+    [theirs] = _oxigraph(lines, sparql)
+    if aggregate.startswith(("MIN", "MAX")) and "(?v)" in aggregate:
+        assert _ours(ours)[1] == _theirs(theirs)[1]
+    else:
+        assert _ours(ours) == _theirs(theirs)
+
+
+#: Where rdflib breaks SPARQL 1.1: the values, the aggregate, the
+#: pushdown's answer (``None`` unbound) and rdflib's own (``"raises"`` where
+#: the query raises).
+DEPARTURES = [
+    pytest.param(
+        [typed("1.5", "float"), typed("2.25", "float")],
+        "AVG(?v)",
+        typed("1.875", "float"),
+        typed("1.875", "double"),
+        id="avg-of-floats-is-a-float",
+    ),
+    pytest.param(
+        [typed("0.1", "float"), typed("0.10", "float"), typed("0.100", "float")],
+        "SUM(?v)",
+        typed("0.3", "float"),
+        typed("0.30000000000000004", "float"),
+        id="float-sums-at-single-precision",
+    ),
+    pytest.param(
+        [typed("7", "byte")],
+        "SUM(?v)",
+        typed("7", "integer"),
+        typed("7", "byte"),
+        id="sum-of-derived-integers-is-an-integer",
+    ),
+    pytest.param(
+        [typed("1", "integer"), '"abc"'],
+        "SUM(?v)",
+        None,
+        "raises",
+        id="sum-of-a-string-is-an-error",
+    ),
+    pytest.param(
+        [typed("1", "integer"), '"abc"'],
+        "AVG(?v)",
+        None,
+        typed("1", "decimal"),
+        id="avg-of-a-string-is-an-error",
+    ),
+    pytest.param(
+        [typed("1", "integer"), typed("abc", "integer")],
+        "SUM(?v)",
+        None,
+        "raises",
+        id="sum-of-an-ill-typed-literal-is-an-error",
+    ),
+    pytest.param(
+        [typed("1", "integer"), f"<{EX}z>"],
+        "AVG(?v)",
+        None,
+        typed("1", "decimal"),
+        id="avg-of-an-iri-is-an-error",
+    ),
+    pytest.param(
+        ['"a"', '"b"'],
+        "AVG(?v)",
+        None,
+        typed("0", "integer"),
+        id="avg-of-strings-alone-is-an-error",
+    ),
+]
+
+
+@pytest.mark.parametrize(("values", "aggregate", "spec", "rdflib"), DEPARTURES)
+def test_departures_from_rdflib_give_the_specification(
+    tmp_path, capsys, monkeypatch, values, aggregate, spec, rdflib
+):
+    """Each row of docs/pushdown.md's aggregate departures: the pushdown's
+    answer is the specification's, and rdflib's, over the same rows, is the
+    one the table names. (The group key keeps the row of an unbound answer,
+    which rdflib's results drop when nothing else is bound.)"""
+    graph = _graph(tmp_path, _lines(values))
+    sparql = f"SELECT ?g ({aggregate} AS ?r) WHERE {{ ?s ex:p ?v ; ex:g ?g }} GROUP BY ?g"
+    rows, taken = _taken(graph, sparql, capsys, monkeypatch)
+    assert taken
+    [(_, ours)] = rows
+    assert (None if ours is None else ours.n3()) == spec
+    theirs = _outcome(lambda: _rdflib_over_the_same_rows(graph, sparql, monkeypatch))
+    assert ("raises" if isinstance(theirs, str) else theirs[0][1].n3()) == rdflib
+
+
+#: Where rdflib folds as the specification does: each aggregate's exact
+#: term equals rdflib's over the same rows, in the same order — ties and
+#: SAMPLE included, which take the first row.
+AGREEMENTS = {
+    "an average past 28 digits": (
+        [typed("1", "integer"), typed("2", "integer"), typed("2", "integer")],
+        ["AVG(?v)", "SUM(?v)"],
+    ),
+    "trailing zeros": (
+        [typed("1.0", "decimal"), typed("1", "integer"), typed("2.50", "decimal")],
+        ["SUM(?v)", "AVG(?v)", "MIN(?v)", "MAX(?v)", "SAMPLE(?v)"],
+    ),
+    "integers past 64 bits": (
+        [typed(str(2**70), "integer"), typed(str(2**70 + 1), "integer")],
+        ["SUM(?v)", "AVG(?v)", "MIN(?v)", "MAX(?v)"],
+    ),
+    "doubles": (
+        [typed("1e2", "double"), typed("-2.5E-1", "double"), typed("INF", "double")],
+        ["SUM(?v)", "AVG(?v)", "MIN(?v)", "MAX(?v)", "SUM(DISTINCT ?v)"],
+    ),
+    "a NaN in a sum": (
+        [typed("1", "integer"), typed("NaN", "double")],
+        ["SUM(?v)", "AVG(?v)"],
+    ),
+    "equal values, different terms": (
+        [typed("1", "integer"), typed("1.0", "decimal"), typed("01", "integer")],
+        ["MIN(?v)", "MAX(?v)", "SUM(DISTINCT ?v)", "AVG(DISTINCT ?v)", "SAMPLE(?v)"],
+    ),
+    "any term sampled": (
+        [f"<{EX}z>", '"x"@en', "_:b"],
+        ["SAMPLE(?v)"],
+    ),
+}
+
+
+@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
+@pytest.mark.parametrize("values", list(AGREEMENTS))
+def test_agrees_with_rdflib_where_rdflib_folds_as_specified(
+    tmp_path, capsys, monkeypatch, values, in_memory
+):
+    """Grouped and ungrouped, each aggregate of the set (all of them in one
+    query, with a COUNT) is the pushdown's own, and its terms are rdflib's
+    over the same rows."""
+    data, aggregates = AGREEMENTS[values]
+    graph = _graph(tmp_path, _lines(data, groups=2), in_memory)
+    projected = " ".join(f"({a} AS ?r{i})" for i, a in enumerate(aggregates))
+    for sparql in (
+        f"SELECT {projected} (COUNT(*) AS ?n) WHERE {{ ?s ex:p ?v }}",
+        f"SELECT ?g {projected} WHERE {{ ?s ex:p ?v ; ex:g ?g }} GROUP BY ?g",
+        f"SELECT ?g {projected} WHERE {{ ?s ex:g ?g OPTIONAL {{ ?s ex:p ?v }} }} GROUP BY ?g",
+    ):
+        rows, taken = _taken(graph, sparql, capsys, monkeypatch)
+        assert taken, sparql
+        assert rows == _rdflib_over_the_same_rows(graph, sparql, monkeypatch), sparql
+
+
+def test_groups_without_values(tmp_path, capsys, monkeypatch):
+    """Over no row, the implicit group's SUM and AVG are ``0``, its MIN, MAX
+    and SAMPLE unbound (§18.5.1). Over rows that leave the argument unbound
+    — an error each — SUM is an error and AVG, of no value that is not one,
+    ``0``."""
+    graph = _graph(tmp_path, _lines([typed("1", "integer")]))
+    aggregates = (
+        "(SUM(?v) AS ?a) (AVG(?v) AS ?b) (MIN(?v) AS ?c) (MAX(?v) AS ?d) (SAMPLE(?v) AS ?e)"
+    )
+    zero = Literal(0)
+    for body, expected in (
+        ("?s ex:nothing ?v", [(zero, zero, None, None, None)]),
+        ("?s ex:p ?x OPTIONAL { ?s ex:nothing ?v }", [(None, zero, None, None, None)]),
+    ):
+        rows, taken = _taken(graph, f"SELECT {aggregates} WHERE {{ {body} }}", capsys, monkeypatch)
+        assert taken
+        assert rows == expected
+
+
+@pytest.mark.parametrize(
+    ("aggregate", "rdflib"),
+    [("SUM(?v)", typed("1", "integer")), ("AVG(?v)", typed("1", "decimal"))],
+)
+def test_an_unbound_value_is_an_error(tmp_path, capsys, monkeypatch, aggregate, rdflib):
+    """A row that leaves the argument unbound gives it an error (§18.5), so
+    SUM and AVG of a group holding one are errors, as Oxigraph has them;
+    rdflib skips the row."""
+    lines = [*_lines([typed("1", "integer")]), f"<{EX}t> <{EX}g> <{EX}g0> .\n"]
+    graph = _graph(tmp_path, lines)
+    body = "?s ex:g ?g OPTIONAL { ?s ex:p ?v }"
+    sparql = f"SELECT ?g ({aggregate} AS ?r) WHERE {{ {body} }} GROUP BY ?g"
+    rows, taken = _taken(graph, sparql, capsys, monkeypatch)
+    assert taken
+    assert rows == [(URIRef(f"{EX}g0"), None)]
+    assert _oxigraph(lines, sparql)[1] is None
+    assert _rdflib_over_the_same_rows(graph, sparql, monkeypatch)[0][1].n3() == rdflib
+
+
+#: MIN and MAX over values other than numbers, which SPARQL orders only in
+#: part: rdflib's fold of the group's rows.
+BEYOND_NUMBERS = [
+    pytest.param(['"b"', '"a"', '"c"'], id="strings"),
+    pytest.param([typed("1", "integer"), f"<{EX}z>", "_:b"], id="terms-of-every-kind"),
+    pytest.param([typed("2", "integer"), typed("NaN", "double"), typed("1", "integer")], id="nan"),
+    pytest.param([typed("1", "integer"), typed("abc", "integer")], id="ill-typed"),
+    pytest.param(
+        [typed("2020-01-02", "date"), typed("2020-01-01", "date"), typed("1", "integer")],
+        id="dates",
+    ),
+]
+
+
+@pytest.mark.parametrize("values", BEYOND_NUMBERS)
+def test_min_and_max_beyond_numbers_are_rdflibs(tmp_path, capsys, monkeypatch, values):
+    """The pushdown takes the aggregate, and its answer — or the exception
+    rdflib raises — is rdflib's over the same rows."""
+    graph = _graph(tmp_path, _lines(values, groups=2))
+    for aggregate in ("MIN(?v)", "MAX(?v)", "MIN(xsd:string(?v))", "MAX(?v + 0)"):
+        for sparql in (
+            f"SELECT ({aggregate} AS ?r) WHERE {{ ?s ex:p ?v }}",
+            f"SELECT ?g ({aggregate} AS ?r) WHERE {{ ?s ex:p ?v ; ex:g ?g }} GROUP BY ?g",
+        ):
+            ours = _outcome(lambda sparql=sparql: _taken(graph, sparql, capsys, monkeypatch))
+            theirs = _outcome(
+                lambda sparql=sparql: _rdflib_over_the_same_rows(graph, sparql, monkeypatch)
+            )
+            if isinstance(ours, tuple):
+                rows, taken = ours
+                assert taken, sparql
+                ours = rows
+            assert ours == theirs, sparql
+
+
+#: The aggregates the route leaves to rdflib.
+LEFT_TO_RDFLIB = [
+    pytest.param("GROUP_CONCAT(?v)", id="group-concat"),
+    pytest.param("SAMPLE(xsd:string(?v))", id="sample-of-expression"),
+    pytest.param("SUM(?v + STRLEN(STR(?s)))", id="two-variables"),
+    pytest.param("SUM(1)", id="no-variable"),
+    pytest.param("MAX(RAND())", id="impure"),
+]
+
+
+@pytest.mark.parametrize("aggregate", LEFT_TO_RDFLIB)
+def test_left_to_rdflib(tmp_path, capsys, monkeypatch, aggregate):
+    graph = _graph(tmp_path, _lines([typed("1", "integer"), typed("2", "integer")]))
+    sparql = f"SELECT ({aggregate} AS ?r) WHERE {{ ?s ex:p ?v }}"
+    rows, taken = _taken(graph, sparql, capsys, monkeypatch)
+    assert not taken
+    if "RAND" not in aggregate:
+        assert rows == _rdflib_over_the_same_rows(graph, sparql, monkeypatch)
+
+
+def test_average_of_casts_per_group(tmp_path, capsys, monkeypatch):
+    """BSBM BI Q8's inner sub-SELECT: the average of each product's offer
+    prices, cast through ``xsd:string`` from a datatype XML Schema does not
+    know to ``xsd:float``. Each group is Oxigraph's, an ``xsd:float``. (The
+    prices are quarters, which single precision sums exactly in any order:
+    a group's order is the implementation's.)"""
+    usd = "http://ex.org/USD"
+    lines = []
+    for i in range(60):
+        offer, product = f"<{EX}o{i}>", f"<{EX}p{i % 7}>"
+        price = f"{(i * 7919) % 4000 / 4:.2f}"
+        lines.append(f"{offer} <{EX}product> {product} .\n")
+        lines.append(f'{offer} <{EX}price> "{price}"^^<{usd}> .\n')
+    sparql = (
+        "SELECT ?product (AVG(xsd:float(xsd:string(?price))) AS ?avg) "
+        "WHERE { ?offer ex:product ?product ; ex:price ?price } GROUP BY ?product"
+    )
+    rows, taken = _taken(_graph(tmp_path, lines), sparql, capsys, monkeypatch)
+    assert taken
+    store = pyoxigraph.Store()
+    store.load("".join(lines).encode(), pyoxigraph.RdfFormat.N_TRIPLES)
+    solutions = store.query(PREFIXES + sparql)
+    assert isinstance(solutions, pyoxigraph.QuerySolutions)
+    theirs = {s["product"].value: _theirs(s["avg"]) for s in solutions}
+    assert {str(product): _ours(avg) for product, avg in rows} == theirs
+    assert all(avg.datatype == XSD.float for _, avg in rows)
