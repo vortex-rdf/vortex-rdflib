@@ -775,7 +775,7 @@ Python evaluates a conjunct once per distinct value (or tuple of values), never
 once per row. It has two routes
 ([`evaluate_column`](../src/vortex_rdflib/filters/__init__.py#L274)):
 
-- **Fast route.** [`compile_fast`](../src/vortex_rdflib/filters/compiler.py#L467)
+- **Fast route.** [`compile_fast`](../src/vortex_rdflib/filters/compiler.py#L472)
   compiles a known set of expression shapes into a Python function that reads
   the term's spelling ([`parse_spelling`](../src/vortex_rdflib/terms.py#L102))
   instead of building an rdflib term. It covers comparisons, `IN`/`NOT IN`,
@@ -1109,7 +1109,7 @@ merged, and distinct counts compare terms, through the same aliasing as
 The other aggregates are folded over each group's codes
 ([`_Fold`](../src/vortex_rdflib/pushdown/aggregate.py#L103)). The argument is
 a variable, or an expression of one variable that the FILTER fast route
-compiles ([`compile_value`](../src/vortex_rdflib/filters/compiler.py#L501)).
+compiles ([`compile_value`](../src/vortex_rdflib/filters/compiler.py#L506)).
 The block is solved and grouped as for `COUNT`, each group keeping its codes
 of that variable in row order. The argument is then evaluated once per
 distinct code, the codes decoded in one batch
