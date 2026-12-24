@@ -1,12 +1,12 @@
 """The head above a block — ``Project``, ``Distinct``, ``OrderBy`` and
-``Slice`` — applied to its code-space relation (:func:`_eval_head`), and
-``ASK`` over a block (:func:`_eval_ask`): one pattern counted, or one row
-pulled.
+``Slice``, and the computed numbers a sort reads or makes — applied to its
+code-space relation (:func:`_eval_head`), and ``ASK`` over a block
+(:func:`_eval_ask`): one pattern counted, or one row pulled.
 """
 
 import heapq
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import islice
 from operator import itemgetter
 
@@ -14,13 +14,25 @@ from rdflib.plugins.sparql.evalutils import _val
 from rdflib.term import Variable
 
 from .. import boundary, filters, trace
+from ..filters import values
 from ..nodes import field, term_class
 from ..settings import SETTINGS
-from ..terms import BLANK, IRI
-from . import algebra, aliasing, blocks, matching, relation, solutions
+from ..terms import BLANK, IRI, TermView, view_of
+from . import algebra, aliasing, blocks, computed, matching, relation, solutions
 from .algebra import Block
 from .matching import Pattern
 from .relation import Relation
+
+
+@dataclass(frozen=True, slots=True)
+class _Column:
+    """A computed ``Extend`` of the head: ``var`` bound to ``number``'s
+    value, read as rdflib's ``forget`` leaves a solution with ``kept``, the
+    ``Extend``'s ``_vars``."""
+
+    var: Variable
+    number: computed.Computed
+    kept: frozenset
 
 
 @dataclass(slots=True)
@@ -30,15 +42,36 @@ class _Head:
     start: int
     stop: int | None
     distinct: bool
-    order: list  # (variable, descending) per ORDER BY condition
+    #: (key, descending) per ORDER BY condition: a variable, or a computed
+    #: number (:class:`computed.Computed`).
+    order: list
+    #: The computed ``Extend`` nodes between the sort and the block,
+    #: innermost first.
+    columns: tuple = ()
+
+    @property
+    def computes(self) -> bool:
+        """Whether the head evaluates a computed number."""
+        return bool(self.columns) or any(computed_key(key) for key, _ in self.order)
+
+
+def computed_key(key) -> bool:
+    """Whether an ORDER BY key is a computed number, not a variable."""
+    return isinstance(key, computed.Computed)
 
 
 def _plan_head(part) -> _Head:
     """Recognize a ``Slice? -> Distinct? -> Project -> OrderBy? -> block``
-    head (or a bare ``OrderBy -> block``), eagerly.
+    head (or a bare ``OrderBy -> block``), eagerly. An ORDER BY key is a
+    variable or a computed number (:func:`computed.plan`), and below an
+    ORDER BY, ``Extend`` nodes of computed numbers may stand above the block
+    (:class:`_Column`), each binding a variable the block and the ``Extend``
+    nodes below it do not (rdflib's ``merge`` would rebind it, which SPARQL
+    forbids).
 
     Anything else is rdflib's: its evaluator runs the node and re-enters the
-    hook for the nodes below.
+    hook for the nodes below — an ``Extend`` without a sort above it its
+    chain (:mod:`.renames`), which streams rdflib's solutions.
     """
     node, start, stop, distinct, order = part, 0, None, False, []
     if node.name == "Slice":
@@ -57,21 +90,41 @@ def _plan_head(part) -> _Head:
         node = field(node, "p")
     elif distinct or start or stop is not None:
         raise NotImplementedError
+    columns: list[_Column] = []
     if node.name == "OrderBy":
         for condition in field(node, "expr"):
             key = field(condition, "expr")
             if term_class(key) is not Variable:
-                raise NotImplementedError
+                key = computed.plan(key)
+                if key is None:
+                    raise NotImplementedError
             order.append((key, field(condition, "order") == "DESC"))
         node = field(node, "p")
+        while node.name == "Extend":
+            number = computed.plan(field(node, "expr"))
+            if number is None:
+                raise NotImplementedError
+            kept = frozenset(field(node, "_vars") or ())
+            columns.append(_Column(field(node, "var"), number, kept))
+            node = field(node, "p")
+        columns.reverse()
     if pv is None and not order:
         raise NotImplementedError
-    return _Head(algebra.block(node), pv, start, stop, distinct, order)
+    block = algebra.block(node)
+    bound = set(block.vars)
+    for column in columns:
+        if column.var in bound:
+            raise NotImplementedError
+        bound.add(column.var)
+    return _Head(block, pv, start, stop, distinct, order, tuple(columns))
 
 
 def _eval_head(ctx, store, part):
     started = trace.stopwatch()
     head = _plan_head(part)
+    init = ctx.initBindings or {}
+    if any(ctx[column.var] is not None or column.var in init for column in head.columns):
+        raise NotImplementedError  # rdflib's merge would rebind the context's variable
     _trace_head_planned(part, head)
     # Without an ORDER BY or a DISTINCT between them, a LIMIT bounds the
     # block's rows themselves; a block that is one native match takes it.
@@ -81,14 +134,95 @@ def _eval_head(ctx, store, part):
     frame = blocks._Frame(algebra._active_scope(ctx, store), limit=limit, stream=stream)
     rel = blocks._solve_block(ctx, store, head.block, frame)
     _trace_block_solved(store, rel, started())
+    over = computed.OverRows(ctx, store) if head.computes else None
+    early = _sorted_columns(head)
+    rel = _extend(over, rel, [column for column in head.columns if column.var in early])
+    start, stop = head.start, head.stop
     if head.order:
         # DISTINCT narrows the rows after the sort, so only a plain LIMIT
         # can stop the sort at the top k.
-        rows = _order_rows(ctx, store, rel, head.order, None if head.distinct else head.stop)
+        bound = None if head.distinct else head.stop
+        rows = _order_rows(ctx, store, rel, head.order, bound, over, head.columns)
         rel = rel.with_rows(rows)
+    emitted = _emitted_columns(head, early)
+    late = [column for column in head.columns if column.var in emitted]
+    if late:
+        # Only the rows the window keeps are extended: the sort did not read
+        # these columns, and the rows it leaves out are never read.
+        rel = _extend(over, rel.with_rows(relation._rows_of(rel)[start:stop]), late)
+        start, stop = 0, None
     if head.distinct:
         return _eval_distinct(ctx, store, rel, head)
-    return solutions._yield_solutions(ctx, store, rel, head.pv, head.start, head.stop)
+    return solutions._yield_solutions(ctx, store, rel, head.pv, start, stop)
+
+
+def _sorted_columns(head: _Head) -> frozenset:
+    """The variables of the computed columns made before the sort: under
+    DISTINCT, which compares them after it, every one; otherwise those the
+    sort reads — the columns its keys read, the ones those read, and so on.
+    A key that is a column's variable is ranked as its column's number,
+    which reads the columns that number reads, but not itself."""
+    if head.distinct:
+        return frozenset(column.var for column in head.columns)
+    by_var = {column.var: column for column in head.columns}
+    read: list = []
+    for key, _ in head.order:
+        if computed_key(key):
+            read.extend(key.variables)
+        elif key in by_var:
+            read.extend(by_var[key].number.variables)
+    return _closure(by_var, read)
+
+
+def _emitted_columns(head: _Head, early: frozenset) -> frozenset:
+    """The variables of the computed columns made after the sort, for the
+    rows the window keeps: those the solutions carry (every one without a
+    projection), and the columns those read, that are not made already."""
+    by_var = {column.var: column for column in head.columns}
+    wanted = list(by_var) if head.pv is None else [var for var in head.pv if var in by_var]
+    return _closure(by_var, wanted) - early
+
+
+def _closure(by_var: dict, read: list) -> frozenset:
+    """The computed columns of ``by_var`` among the variables ``read``, and
+    those their numbers read, transitively."""
+    found: set = set()
+    while read:
+        var = read.pop()
+        if var in by_var and var not in found:
+            found.add(var)
+            read.extend(by_var[var].number.variables)
+    return frozenset(found)
+
+
+def _extend(over: computed.OverRows | None, rel: Relation, columns: list) -> Relation:
+    """``rel`` with a column per computed ``Extend`` of ``columns``, in
+    order, a row body: each row's value of the column's number
+    (:meth:`computed.OverRows.results`) as the code a column holds, unbound
+    where it errs. The trace reports them as ``computed_columns_complete``."""
+    if not columns:
+        return rel
+    assert over is not None, "a head with a computed column evaluates it (_Head.computes)"
+    elapsed = trace.stopwatch()
+    rows = relation._rows_of(rel)
+    schema, nullable = rel.schema, set(rel.nullable)
+    keys = 0
+    for column in columns:
+        key, results = over.results(column.number, schema, rows, column.kept)
+        codes = over.codes(results)
+        rows = [(*row, codes[key(row)]) for row in rows]
+        schema = (*schema, column.var)
+        if None in codes.values():
+            nullable.add(column.var)
+        keys += len(results)
+    trace.event(
+        "computed_columns_complete",
+        columns=len(columns),
+        rows=len(rows),
+        distinct_keys=keys,
+        elapsed_ns=elapsed(),
+    )
+    return replace(rel.with_rows(rows), schema=schema, nullable=frozenset(nullable))
 
 
 def _trace_head_planned(part, head: _Head) -> None:
@@ -102,6 +236,8 @@ def _trace_head_planned(part, head: _Head) -> None:
         project_variable_count=0 if head.pv is None else len(head.pv),
         order_key_count=len(head.order),
         descending_key_count=sum(descending for _, descending in head.order),
+        computed_key_count=sum(computed_key(key) for key, _ in head.order),
+        computed_column_count=len(head.columns),
         distinct=head.distinct,
         offset=head.start,
         limit=None if head.stop is None else head.stop - head.start,
@@ -123,29 +259,44 @@ def _trace_block_solved(store, rel: Relation, elapsed_ns: int) -> None:
     )
 
 
-def _order_rows(ctx, store, rel: Relation, order, stop) -> list:
+def _order_rows(
+    ctx, store, rel: Relation, order, stop, over: computed.OverRows | None = None, columns=()
+) -> list:
     """The relation's rows in ORDER BY order.
 
-    Each sort variable's distinct codes are ranked once (``_rank_codes``);
-    a row's key is the tuple of its ranks, negated for DESC, so one stable
-    sort reproduces rdflib's chain of stable sorts, and a following LIMIT
-    keeps only the top ``stop`` rows. A variable the block does not bind
-    ties every row, as it does for rdflib.
+    Each sort variable's distinct codes are ranked once (``_rank_codes``),
+    and each computed key's distinct values (:func:`_rank_results`) — a
+    variable a computed column of ``columns`` binds is ranked as its
+    column's number, so the sort reads no literal made of it; a row's key is
+    the tuple of its ranks, negated for DESC, so one stable sort reproduces
+    rdflib's chain of stable sorts, and a following LIMIT keeps only the top
+    ``stop`` rows. A variable the block does not bind ties every row, as it
+    does for rdflib.
     """
     started = trace.stopwatch()
     rows = relation._rows_of(rel)
+    by_var = {column.var: column for column in columns}
     keys = []
-    for var, descending in order:
-        if var not in rel.schema:
+    for key, descending in order:
+        sign = -1 if descending else 1
+        if computed_key(key) or key in by_var:
+            number, kept = (
+                (key, None) if computed_key(key) else (by_var[key].number, by_var[key].kept)
+            )
+            assert over is not None, "a head with a computed key evaluates it (_Head.computes)"
+            row_key, results = over.results(number, rel.schema, rows, kept)
+            keys.append((row_key, _rank_results(results), sign))
             continue
-        index = rel.schema.index(var)
+        if key not in rel.schema:
+            continue
+        index = rel.schema.index(key)
         ranks = _rank_codes(store, {row[index] for row in rows})
-        keys.append((index, ranks, -1 if descending else 1))
+        keys.append((itemgetter(index), ranks, sign))
     if not keys:
         return rows
 
     def sort_key(row):
-        return tuple(sign * ranks[row[i]] for i, ranks, sign in keys)
+        return tuple(sign * ranks[get(row)] for get, ranks, sign in keys)
 
     if stop is not None and stop < len(rows):
         output = heapq.nsmallest(stop, rows, key=sort_key)
@@ -227,6 +378,37 @@ def _rank_codes(store, codes) -> dict:
             decode_cache_misses=len(local) - hits,
             elapsed_ns=elapsed(),
         )
+    return ranks
+
+
+def _rank_results(results: dict) -> dict:
+    """Ranks of a computed ORDER BY key's results
+    (:meth:`computed.OverRows.results`), in ORDER BY order: an error first,
+    as SPARQL orders an expression with no value (rdflib's sort would fail
+    on it); then numbers by value, equal values of any types sharing a rank,
+    as rdflib's comparator ranks numeric literals, with no literal made.
+    Where a result is no number, or NaN, which compares with nothing, every
+    result is ranked by rdflib's comparator (``_val``), a number as the
+    literal it is."""
+    ranks: dict = {}
+    numbers = []
+    for key, found in results.items():
+        if found is None:
+            ranks[key] = -1
+            continue
+        operand = values.numeric_operand(found if isinstance(found, TermView) else view_of(found))
+        if operand is None or operand[1] != operand[1]:
+            break
+        numbers.append((operand[1], key))
+    else:
+        _rank_keyed(ranks, numbers, 0)
+        return ranks
+    keyed = [
+        (_val(computed.literal(found) if isinstance(found, TermView) else found), key)
+        for key, found in results.items()
+        if found is not None
+    ]
+    _rank_keyed(ranks, keyed, 0)
     return ranks
 
 

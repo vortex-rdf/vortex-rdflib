@@ -17,7 +17,7 @@ from vortex_rdf import Cancelled
 from .. import query_scope, settings, trace
 from ..cancel import CANCEL_TOKEN
 from ..settings import SETTINGS
-from . import aggregate, blocks, head, solution_filters, solution_joins, subselect
+from . import aggregate, blocks, head, renames, solution_filters, solution_joins, subselect
 
 _EVAL_KEY = "vortex_rdflib_bgp"
 
@@ -37,6 +37,7 @@ _HANDLERS: dict[str, Callable] = {
     "Distinct": head._eval_head,
     "OrderBy": head._eval_head,
     "AggregateJoin": aggregate._eval_aggregate,
+    "Extend": renames._eval_renames,
     "AskQuery": head._eval_ask,
 }
 assert _HANDLERS.keys() == settings.ALL_OPS

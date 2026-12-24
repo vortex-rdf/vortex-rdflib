@@ -5,11 +5,13 @@ Two matrices, one per route — one variable (the per-variable predicate
 applied to a pattern scan) and every ordered pair of spellings for two (the
 row predicate applied to joined rows). No value is left to rdflib."""
 
+import math
+
 import pytest
 from rdflib import Graph
 from rdflib.term import Literal, URIRef, Variable
 from tests.corpus import SPELLINGS
-from tests.oracle import departs, spec_answer
+from tests.oracle import bound_value, departs, spec_answer
 from tests.support import V, W, file_codes, filter_expr, typed
 
 from vortex_rdflib import filters
@@ -378,6 +380,115 @@ def test_a_cast_an_application_registered_is_left_to_rdflib():
     finally:
         operators._CUSTOM_FUNCTIONS[iri] = rdflib_cast
     assert filters.compiler.compile_fast(expr, (V,), {}) is not None
+
+
+@pytest.mark.parametrize("sparql_expr", ["?v * 2 > 3", "?v / 2 > 1"])
+@pytest.mark.parametrize(
+    ("spelling", "expected"),
+    [
+        (typed("2.5", "decimal"), True),
+        (typed("1e2", "double"), True),
+        (typed("2.5", "float"), True),
+        (typed("NaN", "double"), False),  # NaN is greater than nothing
+        (typed("abc", "integer"), False),  # ill-typed: no number, an error
+        (typed("300", "byte"), False),  # out of range: ill-typed
+        (typed("2020-01-01", "date"), False),
+        ('"5"', False),
+        ("<http://ex.org/x>", False),
+        (None, False),
+    ],
+)
+def test_multiplicative_follows_the_numeric_tower(sparql_expr, spelling, expected):
+    """``*`` and ``/`` answer every operand themselves (§17.3), as ``+`` and
+    ``-`` do: numbers in the wider of their types, anything else an error.
+    None goes to rdflib."""
+    predicate = filters.compiler.compile_fast(filter_expr(sparql_expr), (V,), {})
+    assert predicate is not None
+    assert fast_answer(predicate, spelling) is expected
+
+
+#: Products and quotients whose value and type Oxigraph gives as XPath's
+#: op:numeric-multiply and op:numeric-divide do: both operands promoted to
+#: the wider type, a quotient of integers a decimal, IEEE arithmetic for
+#: floats and doubles (a division by zero an infinity or NaN), and an error
+#: for a decimal or an integer divided by zero and for anything but numbers.
+PRODUCTS = [
+    "2 * 3",
+    "2 * 1.5",
+    "1.5 * 1.5",
+    "7 / 2",
+    "6 / 3",
+    "2 * 3 * 4 / 5",
+    "xsd:float(1.1) * xsd:float(1.1)",
+    "1.1e0 * 1.1e0",
+    "xsd:float(16777217) * 1",
+    "xsd:float(7) / 3",
+    "xsd:float(1) / xsd:float(3)",
+    "1 / xsd:float(3)",
+    "xsd:float(7) / 0",
+    "xsd:float(-7) / 0",
+    "xsd:float(0) / 0",
+    "1e0 / 0",
+    "1 / -0.0e0",
+    '2 * xsd:float("NaN")',
+    'xsd:float("INF") * 0',
+    "-0.0e0 * 1",
+    "7 / 0",
+    "7.0 / 0.0",
+    '"a" * 2',
+    "2 * <http://ex.org/x>",
+]
+
+
+def _number(view) -> tuple:
+    """A numeric term view as ``(rank, value)``, comparable whatever the
+    value: NaN as itself, a zero with its sign."""
+    rank, number = filters.values.numeric_operand(view)
+    if isinstance(number, float):
+        return rank, "NaN" if math.isnan(number) else (number, math.copysign(1, number))
+    return rank, number
+
+
+@pytest.mark.parametrize("sparql_expr", PRODUCTS)
+def test_a_product_or_a_quotient_is_sparqls(sparql_expr):
+    value = filters.compiler.compile_value(filter_expr(sparql_expr), (), {})
+    assert value is not None
+    expected = bound_value(sparql_expr)
+    if expected is None:
+        assert value(()) is filters.values.ERROR
+    else:
+        assert _number(value(())) == _number(parse_spelling(expected))
+
+
+def test_an_integer_product_is_exact():
+    """xsd:integer is unbounded (Oxigraph holds 64 bits and errs past them)."""
+    values = filters.values
+    assert values.multiply((0, 10**20), (0, 10**20)) == (0, 10**40)
+
+
+#: Quotients of decimals and integers, whose precision XPath leaves to the
+#: implementation: the fast route divides as rdflib and the hook's AVG do,
+#: to 28 digits, and writes rdflib's lexical form.
+QUOTIENTS = [
+    ('"1"^^xsd:integer', '"3"^^xsd:integer'),
+    ('"1.0"^^xsd:decimal', '"3.0"^^xsd:decimal'),
+    ('"2"^^xsd:integer', '"3.0"^^xsd:decimal'),
+    ('"10"^^xsd:integer', '"4"^^xsd:integer'),
+    ('"6"^^xsd:integer', '"3"^^xsd:integer'),
+    ('"-7"^^xsd:integer', '"2"^^xsd:integer'),
+]
+
+
+@pytest.mark.parametrize(("left", "right"), QUOTIENTS)
+def test_a_decimal_quotient_is_spelled_as_rdflib_spells_it(left, right):
+    values = filters.values
+    left, right = (spelling.replace("xsd:", f"<{XSD}") + ">" for spelling in (left, right))
+    quotient = values.divide(
+        values.numeric_operand(parse_spelling(left)),
+        values.numeric_operand(parse_spelling(right)),
+    )
+    [row] = Graph().query(f"SELECT ?r WHERE {{ BIND({left} / {right} AS ?r) }}")
+    assert values.number_term(quotient) == parse_spelling(row[0].n3())
 
 
 #: One expression per leaf the fast route compiles, each a test of ``?v``.
