@@ -10,9 +10,11 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from rdflib.plugins.sparql.evaluate import evalPart
+from rdflib.term import BNode, URIRef
 
 from .. import boundary, filters, query_scope, trace
-from ..terms import canonical_spelling, unparseable_iri
+from ..nodes import var_like
+from ..terms import BLANK, IRI, canonical_spelling, unparseable_iri
 from . import algebra, bgp, matching, planner, probes, relation, solutions
 from .algebra import Block
 from .matching import Pattern
@@ -330,12 +332,14 @@ def _apply_exists(
     variables the body shares with the block: the body is solved once (or,
     for a one-pattern body, as :func:`_plan_side` plans it: for a small
     block, probed per row with counts capped at one row, in native batches)
-    instead of once per row. Shapes
+    instead of once per row. A body FILTER that equates a variable of the
+    body with one of the block's is read as that variable shared, where it
+    answers alike (:func:`_shared_equalities`). Shapes
     rdflib would evaluate differently on an independently solved body — a
     shared variable the block or the body's solutions may leave unbound, a
-    body the solver cannot take, a body FILTER that sees the block's bindings
-    — take the generic route, rdflib's own evaluator per distinct tuple of
-    the variables the EXISTS names. The FILTER is left to rdflib where that
+    body the solver cannot take, another body FILTER that sees the block's
+    bindings — take the generic route, rdflib's own evaluator per distinct
+    tuple of the variables the EXISTS names. The FILTER is left to rdflib where that
     route would differ: under a ``GRAPH`` scoping the block to a graph other
     than the context's (see :func:`_reject_graph_exists`), and where the
     body holds a MINUS and the EXISTS names no variable of the block, or one
@@ -343,9 +347,11 @@ def _apply_exists(
 
     ``held``, where given, keeps the keys of a body solved apart from the
     rows — one of several patterns, a pattern matched whole, a body that
-    shares no variable — by the relation's schema: the next relation of
-    that schema (the next batch of rdflib's rows, :mod:`.solution_filters`)
-    is joined to them, the body not solved again. ``few`` says the rows are
+    shares no variable — by the relation's schema and the equalities read
+    as shared variables: the next relation of that schema whose rows let
+    the body be read alike (the next batch of rdflib's rows,
+    :mod:`.solution_filters`) is joined to them, the body not solved
+    again. ``few`` says the rows are
     all there are, and fewer than a first batch: a body of several patterns,
     which would be solved whole, costs more than their lookups one by one,
     and is not solved — ``NotImplementedError``, for the caller to decide
@@ -375,6 +381,7 @@ def _apply_exists(
         node = algebra.block(body)
     except NotImplementedError:
         return generic()
+    node, renamed = _shared_equalities(ctx, store, node, [(rel, rows)], scope)
     shared = [v for v in algebra._block_vars(ctx, node, scope) if v in rel.schema]
     if any(v in rel.nullable for v in shared):
         return generic()
@@ -383,7 +390,8 @@ def _apply_exists(
         ia = [rel.schema.index(v) for v in shared]
         return rel.with_rows([row for row in rows if (tuple(row[i] for i in ia) in keys) != negate])
 
-    keys = None if held is None else held.get(rel.schema)
+    reading = (rel.schema, renamed)
+    keys = None if held is None else held.get(reading)
     if keys is not None:
         return joined(keys)
     if few and shared and node.single is None:
@@ -394,7 +402,7 @@ def _apply_exists(
             body_rel = _solve_block(ctx, store, node, _Frame(scope, env, limit=1))
             found = next(relation._code_rows(body_rel), None) is not None
             if held is not None:
-                held[rel.schema] = {()} if found else set()
+                held[reading] = {()} if found else set()
             if found != negate:
                 return rel
             return rel.with_rows([])
@@ -421,8 +429,114 @@ def _apply_exists(
     ib = [inner.schema.index(v) for v in shared]
     keys = {tuple(row[i] for i in ib) for row in relation._code_rows(inner)}
     if held is not None and apart:
-        held[rel.schema] = keys
+        held[reading] = keys
     return joined(keys)
+
+
+def _shared_equalities(ctx, store, node: Block, sides, scope) -> tuple[Block, tuple]:
+    """An EXISTS body ``node`` with each top-level FILTER conjunct
+    ``?inner = ?outer``, either way round, or ``sameTerm(?inner, ?outer)``
+    read as ``?outer`` shared with the rows the EXISTS filters, the conjunct
+    dropped; and the pairs ``(?inner, ?outer)`` so read, sorted. Where none
+    is, ``node`` as it is and ``()``. ``sides`` are the relations the EXISTS
+    filters, each with its rows: a block's, or a product's two.
+
+    The shared variable answers alike (vortex-rdflib#72) where:
+
+    - the body is a FILTER over a BGP directly inside the EXISTS, where it
+      sees every binding of the row (rdflib joins the BGP to an empty one,
+      :func:`_nonempty_side`), and the BGP binds ``?inner`` in each of its
+      solutions;
+    - ``?outer`` is a side's variable, bound in each of its rows, that the
+      BGP does not name and no ``GRAPH`` binds;
+    - ``?inner`` is no side's variable nor the context's, and no other
+      conjunct reads it;
+    - for ``=``, each row binds ``?outer`` to an IRI or a blank node
+      (:func:`_binds_terms`), which ``=`` compares as terms
+      (``RDFterm-equal``, §17.4.1.7). Two literals compare by value
+      (``1 = 1.0``); ``sameTerm`` compares terms always."""
+    if not isinstance(node, algebra.Filter) or node.kept is not None:
+        return node, ()
+    bgp = _nonempty_side(node.inner)
+    if not isinstance(bgp, algebra.Bgp):
+        return node, ()
+    where = {var: side for side in sides for var in side[0].schema}
+    conjuncts = filters.exprs.flatten_and(node.expr, [])
+    renames: dict = {}
+    dropped: set = set()
+    for k, conjunct in enumerate(conjuncts):
+        pair = filters.exprs.equated_pair(conjunct)
+        if pair is None:
+            continue
+        a, b, same_term = pair
+        for inner, outer in ((a, b), (b, a)):
+            side = where.get(outer)
+            if (
+                side is None
+                or outer == scope.var
+                or outer in bgp.vars
+                or inner not in bgp.bound_vars
+                or inner in where
+                or ctx[inner] is not None
+                or any(
+                    inner in filters.exprs.expr_vars(other)
+                    for j, other in enumerate(conjuncts)
+                    if j != k
+                )
+                or not _binds_terms(store, side[0], side[1], outer, same_term)
+            ):
+                continue
+            renames[inner] = outer
+            dropped.add(k)
+            break
+    if not renames:
+        return node, ()
+    triples = tuple(
+        tuple(renames.get(t, t) if var_like(t) else t for t in triple) for triple in bgp.triples
+    )
+    found = tuple(dict.fromkeys(t for triple in triples for t in triple if var_like(t)))
+    rewritten: Block = algebra.Bgp(found, found, frozenset(), triples)
+    for k in reversed(range(len(conjuncts))):
+        if k not in dropped:
+            rewritten = algebra.Filter(
+                rewritten.vars, rewritten.bound_vars, frozenset(), conjuncts[k], None, rewritten
+            )
+    return rewritten, tuple(sorted(renames.items()))
+
+
+def _nonempty_side(node: Block) -> Block:
+    """``node`` without the joins to an empty BGP, which yields one empty
+    solution, rdflib puts around a group it does not simplify — an EXISTS
+    body's (:func:`algebra._unwrap_empty_joins`)."""
+    while isinstance(node, algebra.Join):
+        if isinstance(node.left, algebra.Bgp) and not node.left.triples:
+            node = node.right
+        elif isinstance(node.right, algebra.Bgp) and not node.right.triples:
+            node = node.left
+        else:
+            break
+    return node
+
+
+def _binds_terms(store, rel: Relation, rows: list, var, any_kind: bool) -> bool:
+    """Whether each of ``rows`` binds ``var`` — to an IRI or a blank node,
+    unless ``any_kind``: none of its distinct codes stands for a literal, as
+    the code ranges tell (:class:`~vortex_rdflib.terms.KindRanges`), or the
+    query's constant terms for a negative one."""
+    if var in rel.nullable:
+        return False
+    index = rel.schema.index(var)
+    codes = {row[index] for row in rows}
+    if None in codes:
+        return False
+    if any_kind:
+        return True
+    kind_of = store._opened().codes.kind_ranges.kind_of
+    foreign = store._terms().foreign
+    return all(
+        isinstance(foreign[code], (URIRef, BNode)) if code < 0 else kind_of(code) in (IRI, BLANK)
+        for code in codes
+    )
 
 
 def _reject_env_references(plan, env) -> None:
