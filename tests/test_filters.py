@@ -294,6 +294,41 @@ def test_a_sum_is_spelled_as_rdflib_spells_it(left, right):
     assert values.number_term(total) == parse_spelling(row[0].n3())
 
 
+def _single_sum(numbers) -> float:
+    """A float sum as xsd:float adds: rounded to single precision at each
+    addition, from zero."""
+    total = 0.0
+    for number in numbers:
+        total = filters.values._single(total + number)
+    return total
+
+
+#: Floats, as xsd:float holds them, whose sum rounds at many of its
+#: additions: by its magnitude, a near-tie, and the largest float, past
+#: which a sum is infinite.
+_LARGEST_FLOAT = 3.4028234663852886e38
+FLOAT_SUMS = {
+    "tenths": [0.10000000149011612] * 1000,
+    "prices": [filters.values._single(1000 + i * 0.37) for i in range(2000)],
+    "near-ties": [16777216.0, 1.0, 1.0, -16777216.0, 1.0],
+    "overflow": [_LARGEST_FLOAT, _LARGEST_FLOAT, -_LARGEST_FLOAT],
+    "negative-overflow": [-_LARGEST_FLOAT, -_LARGEST_FLOAT, 1.0],
+}
+
+
+@pytest.mark.parametrize("numbers", FLOAT_SUMS.values(), ids=FLOAT_SUMS.keys())
+def test_float_sums_round_at_each_addition(numbers):
+    """``numeric_sum`` and ``uniform_sum`` — a segment after another — add
+    xsd:floats as ``_single`` rounds each addition."""
+    values = filters.values
+    rank = values.numeric_operand(parse_spelling(typed("1", "float")))[0]
+    expected = _single_sum(numbers)
+    assert values.numeric_sum([(rank, n) for n in numbers]) == (rank, expected)
+    middle = len(numbers) // 2
+    segments = [numbers[:middle], [], numbers[middle:]]
+    assert values.uniform_sum(rank, segments) == (rank, expected)
+
+
 #: Casts whose value rdflib's evaluator agrees on. The specification leaves
 #: the lexical form of a cast to a number open, so the fast route writes the
 #: one rdflib writes; a cast to xsd:string is the operand's lexical form, as
