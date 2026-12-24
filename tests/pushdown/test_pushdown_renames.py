@@ -78,23 +78,54 @@ RENAMED = {
     "bind": """SELECT ?product ?name WHERE { ?product :label ?label BIND(?label AS ?name) }""",
 }
 
+XSD = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n"
+
+#: Shapes whose computed numbers the hook evaluates too, in the same step as
+#: the renames around them: an expression of the fast route's whose value
+#: is a number (arithmetic, a cast to a number). An error leaves the
+#: variable unbound.
+COMPUTED = {
+    "computed-alias": f"""SELECT ?product (COUNT(?r) + 1 AS ?m) (COUNT(?r) AS ?n)
+        WHERE {{ {REVIEWS} }} GROUP BY ?product""",
+    "ratio-of-aggregates": f"""SELECT ?product (SUM(?rating) / COUNT(?r) AS ?mean)
+        WHERE {{ {REVIEWS} ; :rating ?rating }} GROUP BY ?product""",
+    "float-ratio": f"""{XSD}SELECT ?product (xsd:float(COUNT(?r)) / 3 AS ?third)
+        WHERE {{ {REVIEWS} }} GROUP BY ?product""",
+    "float-over-zero": f"""{XSD}SELECT ?product (xsd:float(COUNT(?r)) / 0 AS ?inf)
+        WHERE {{ {REVIEWS} }} GROUP BY ?product""",
+    "integer-over-zero": f"""SELECT ?product (COUNT(?r) / 0 AS ?none)
+        WHERE {{ {REVIEWS} }} GROUP BY ?product""",
+    "bind-over-a-pattern": """SELECT ?r ?twice
+        WHERE { ?r :rating ?rating BIND(?rating * 2 AS ?twice) }""",
+    "bind-of-a-bind": """SELECT ?r ?twice ?more
+        WHERE { ?r :rating ?rating BIND(?rating * 2 AS ?twice) BIND(?twice + 1 AS ?more) }""",
+}
+
+#: Computed shapes where rdflib's arithmetic is not SPARQL's
+#: (docs/pushdown.md, "SPARQL semantics"): a product of integers and a
+#: float quotient are decimals, and a float divided by zero an error.
+NOT_RDFLIB = {"float-ratio", "float-over-zero", "bind-over-a-pattern", "bind-of-a-bind"}
+
 #: Shapes where rdflib evaluates the ``Extend`` nodes named, outermost
-#: first: an expression other than a variable, and a variable the
-#: ``Extend``'s pattern does not bind; the hook applies the renames around
-#: them.
+#: first: a variable the ``Extend``'s pattern does not bind, an expression
+#: outside the fast route, and one whose value is not a number; the hook
+#: applies the renames around them.
 KEPT = {
-    "computed-alias": (
-        f"""SELECT ?product (COUNT(?r) + 1 AS ?m) (COUNT(?r) AS ?n)
-            WHERE {{ {REVIEWS} }} GROUP BY ?product""",
-        ["m"],
-    ),
     "bind-of-an-unbound-variable": (
         """SELECT ?product ?name WHERE { ?product :label ?label BIND(?nothing AS ?name) }""",
         ["name"],
     ),
+    "string-function": (
+        """SELECT ?product ?name WHERE { ?product :label ?label BIND(UCASE(?label) AS ?name) }""",
+        ["name"],
+    ),
+    "string-value": (
+        f"""SELECT ?product (STR(COUNT(?r)) AS ?n) WHERE {{ {REVIEWS} }} GROUP BY ?product""",
+        ["n"],
+    ),
 }
 
-SHAPES = RENAMED | {name: sparql for name, (sparql, _) in KEPT.items()}
+SHAPES = RENAMED | COMPUTED | {name: sparql for name, (sparql, _) in KEPT.items()}
 
 #: Shapes where rdflib's translation is not SPARQL's: ``?n`` in ``(?n AS
 #: ?m)`` is a SAMPLE over the group's rows, which never bind it.
@@ -139,7 +170,7 @@ def _rows(dataset: Dataset, sparql: str, **bindings) -> list[tuple]:
 
 
 @pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
-@pytest.mark.parametrize("name", list(SHAPES))
+@pytest.mark.parametrize("name", [name for name in SHAPES if name not in NOT_RDFLIB])
 def test_answers_as_with_rdflib_renaming(quads_file, monkeypatch, in_memory, name):
     dataset = _dataset(quads_file, in_memory)
     answer = _rows(dataset, SHAPES[name])
@@ -154,9 +185,9 @@ def test_answers_as_sparql_does(quads_file, in_memory, name):
     assert sorted(rows) == oracle.query_rows(DATA, PREFIX + SHAPES[name])
 
 
-@pytest.mark.parametrize("name", list(RENAMED))
-def test_rdflib_renames_nothing(quads_file, rdflib_extends, name):
-    _rows(_dataset(quads_file), RENAMED[name])
+@pytest.mark.parametrize("name", list(RENAMED) + list(COMPUTED))
+def test_rdflib_extends_nothing(quads_file, rdflib_extends, name):
+    _rows(_dataset(quads_file), (RENAMED | COMPUTED)[name])
     assert rdflib_extends == []
 
 
@@ -168,18 +199,21 @@ def test_rdflib_evaluates_only_what_is_no_rename(quads_file, rdflib_extends, nam
 
 
 def test_each_chain_is_one_step(quads_file, monkeypatch, capsys):
-    """The trace reports each chain once, with its renames and the
-    solutions it renamed: the group key and the count of each of the three
-    products; around rdflib's ``+ 1``, the count above it and the group key
-    below it."""
+    """The trace reports each chain once, with its renames, its computed
+    numbers and the solutions it extended: the group key and the count of
+    each of the three products, with the ``+ 1`` among them; around
+    rdflib's ``STR``, the group key below it."""
     monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
     dataset = _dataset(quads_file)
-    for sparql in (RENAMED["group-key-and-count"], KEPT["computed-alias"][0]):
+    for sparql, expected in (
+        (RENAMED["group-key-and-count"], [(2, 0, 3)]),
+        (COMPUTED["computed-alias"], [(2, 1, 3)]),
+        (KEPT["string-value"][0], [(1, 0, 3)]),
+    ):
         capsys.readouterr()
         _rows(dataset, sparql)
         events = [e for e in captured_trace(capsys) if e["event"] == "renames_complete"]
-        chains = [(e["renames"], e["rows"]) for e in events]
-        assert chains == ([(2, 3)] if "+ 1" not in sparql else [(1, 3), (1, 3)])
+        assert [(e["renames"], e["computed"], e["rows"]) for e in events] == expected
 
 
 @pytest.mark.parametrize(
@@ -193,6 +227,21 @@ def test_init_bindings_answer_as_with_rdflib_renaming(quads_file, monkeypatch, b
     so ``__agg_1__`` reads 7 there."""
     dataset = _dataset(quads_file)
     sparql = RENAMED["sum-that-errs"]
+    answer = _rows(dataset, sparql, **bindings)
+    monkeypatch.setattr(SETTINGS, "enabled_ops", ALL_OPS - {"Extend"})
+    assert _rows(dataset, sparql, **bindings) == answer
+
+
+@pytest.mark.parametrize(
+    "bindings",
+    [{"k": Literal(10)}, {"__agg_1__": Literal(7)}, {"product": URIRef(f"{EX}p2")}],
+    ids=["an-expression-variable", "an-aggregate", "a-group-key"],
+)
+def test_a_computed_number_reads_init_bindings_as_rdflib_does(quads_file, monkeypatch, bindings):
+    """rdflib's ``evalExtend`` reads a variable the solution does not bind
+    from the query's ``initBindings``: ``?k`` only there."""
+    dataset = _dataset(quads_file)
+    sparql = f"""SELECT ?product (COUNT(?r) + ?k AS ?m) WHERE {{ {REVIEWS} }} GROUP BY ?product"""
     answer = _rows(dataset, sparql, **bindings)
     monkeypatch.setattr(SETTINGS, "enabled_ops", ALL_OPS - {"Extend"})
     assert _rows(dataset, sparql, **bindings) == answer

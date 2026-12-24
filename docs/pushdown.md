@@ -17,7 +17,8 @@ feature, and where in the code each step happens.
 | &nbsp;&nbsp;[`hook.py`](../src/vortex_rdflib/pushdown/hook.py) | registering the hook, the query's scope, and dispatching each algebra node to its handler; |
 | &nbsp;&nbsp;[`head.py`](../src/vortex_rdflib/pushdown/head.py) | `Project`, `DISTINCT`, `ORDER BY` and `LIMIT`/`OFFSET` above a block; |
 | &nbsp;&nbsp;[`aggregate.py`](../src/vortex_rdflib/pushdown/aggregate.py) | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `SAMPLE` aggregates; |
-| &nbsp;&nbsp;[`renames.py`](../src/vortex_rdflib/pushdown/renames.py) | a chain of `Extend` renames, such as the names rdflib gives an aggregate's results, applied in one step; |
+| &nbsp;&nbsp;[`renames.py`](../src/vortex_rdflib/pushdown/renames.py) | a chain of `Extend` renames and computed numbers, such as the names rdflib gives an aggregate's results, applied in one step; |
+| &nbsp;&nbsp;[`computed.py`](../src/vortex_rdflib/pushdown/computed.py) | a computed number: a `BIND` or `SELECT` expression whose value is a number, on the value layer; |
 | &nbsp;&nbsp;[`blocks.py`](../src/vortex_rdflib/pushdown/blocks.py) | `FILTER`, group joins, `OPTIONAL`, `MINUS`, `EXISTS`, `VALUES`, `GRAPH`; |
 | &nbsp;&nbsp;[`solution_joins.py`](../src/vortex_rdflib/pushdown/solution_joins.py) | a group join the block solver declines, hash-joined over its sides' solutions; |
 | &nbsp;&nbsp;[`solution_filters.py`](../src/vortex_rdflib/pushdown/solution_filters.py) | a `FILTER` over the rows rdflib solves, its `EXISTS` decided a batch of rows at a time; |
@@ -88,7 +89,7 @@ current around each of its steps
 | `ToMultiSet` | [`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L39): a `VALUES` table as a block, a sub-SELECT from its solutions |
 | `Project`, `Slice`, `Distinct`, `OrderBy` | [`_eval_head`](../src/vortex_rdflib/pushdown/head.py#L72) |
 | `AggregateJoin` | [`_eval_aggregate`](../src/vortex_rdflib/pushdown/aggregate.py#L28) |
-| `Extend` | [`_eval_renames`](../src/vortex_rdflib/pushdown/renames.py#L38): a chain of renames in one step |
+| `Extend` | [`_eval_renames`](../src/vortex_rdflib/pushdown/renames.py#L69): a chain of renames and computed numbers in one step |
 | `AskQuery`, offered again inside the scope | [`_eval_ask`](../src/vortex_rdflib/pushdown/head.py#L299) |
 
 **Plan first, decode later.** rdflib only catches `NotImplementedError` while
@@ -1172,12 +1173,12 @@ Project(?g ?n)
 
 rdflib's `evalExtend` copies the whole solution twice per step, `forget`
 then `merge`, through `FrozenBindings`' `Mapping` methods, which type-check
-every key. [`_eval_renames`](../src/vortex_rdflib/pushdown/renames.py#L38)
+every key. [`_eval_renames`](../src/vortex_rdflib/pushdown/renames.py#L69)
 takes the chain from the top `Extend` down, as long as each expression is a
 variable in its `Extend`'s `_vars`, the variables its pattern may bind
-([`_chain`](../src/vortex_rdflib/pushdown/renames.py#L49)). It copies each
+([`_chain`](../src/vortex_rdflib/pushdown/renames.py#L80)). It copies each
 solution of the node below once, with every rename applied in rdflib's order
-([`_renamed`](../src/vortex_rdflib/pushdown/renames.py#L66)). The node below
+([`_renamed`](../src/vortex_rdflib/pushdown/renames.py#L107)). The node below
 goes through rdflib's `evalPart`, which offers it to the hook again: the
 aggregate is still the hook's, or rdflib's where the hook leaves it to
 rdflib.
@@ -1193,14 +1194,29 @@ The copy is the one rdflib's steps make. With the source in `_vars`,
 
 The copy keeps every variable, the `__agg_n__` ones too: an `ORDER BY` on an
 aggregate reads them above the renames. A `BIND(?x AS ?y)` whose pattern
-binds `?x` is a chain of one rename. An `Extend` whose expression is
-anything else ends the chain, and so does a variable its pattern does not
-bind, which `forget` may drop. rdflib evaluates that `Extend`, and offers the
-hook the node below it again.
+binds `?x` is a chain of one rename.
+
+A computed number is a step of the chain too: an `Extend` whose expression's
+value is a number, arithmetic or a cast to a number, and which the FILTER fast
+route compiles ([`plan`](../src/vortex_rdflib/pushdown/computed.py#L42)), such
+as `(SUM(?x) / COUNT(?x) AS ?mean)` over an aggregate or `BIND(?price * 2 AS
+?p)`. It is evaluated on the value layer, as the fast route evaluates a FILTER
+([SPARQL semantics](#sparql-semantics)): `xsd:float(?a) / ?b` is a float, where
+rdflib's evaluator makes it a decimal. Each variable is read from the solution
+as the step before leaves it, where rdflib's `forget` keeps it, and from
+`initBindings` otherwise; the value is bound, or the solution left as it is
+where it errs. A value is worked out once per distinct tuple of the terms it
+reads, from a bounded memo, and one the fast route leaves to rdflib is
+rdflib's `_eval`, for that solution.
+
+An `Extend` whose expression is anything else ends the chain, and so does a
+variable its pattern does not bind, which `forget` may drop. rdflib evaluates
+that `Extend`, and offers the hook the node below it again.
 
 The renamed solutions are `_Solution`s, so rdflib's `Project` copies each one
 once more straight from its dict. The trace reports each chain as
-`renames_complete`: how many renames it applied, and to how many solutions.
+`renames_complete`: how many renames and computed numbers it applied, and to
+how many solutions.
 Each sub-SELECT of BSBM's Business Intelligence queries 3, 5 and 7 is such a
 chain over thousands of groups.
 
@@ -1870,8 +1886,11 @@ shapes under
   renames left to rdflib (grouped, ungrouped, with `HAVING`, `ORDER BY`,
   `DISTINCT`, an unbound group key, an aggregate that errs, a sub-SELECT,
   named graphs and a `BIND`, file-backed and in memory) and against
-  Oxigraph's; that rdflib's `evalExtend` runs none of the renames, and only
-  the `Extend` that is no rename; that each chain is one step; that
+  Oxigraph's, computed numbers among them (a ratio of aggregates, a float
+  quotient, a division by zero, a `BIND` over a pattern and one of a `BIND`),
+  those where rdflib's arithmetic is SPARQL's against rdflib's too; that
+  rdflib's `evalExtend` runs none of the renames and computed numbers, and
+  only the `Extend` that is neither; that each chain is one step; that
   `initBindings` answer as they do through rdflib's renames; and that a
   solution projects as `FrozenBindings` does.
 - [`tests/pushdown/test_pushdown_optional.py`](../tests/pushdown/test_pushdown_optional.py)
@@ -1965,7 +1984,7 @@ shapes under
 ## What stays with rdflib
 
 - `UNION`, `SERVICE`, and a `BIND` of anything but a variable its pattern
-  binds ([Renames](#renames)). rdflib evaluates these nodes and offers the
+  binds or a number the fast route computes ([Renames](#renames)). rdflib evaluates these nodes and offers the
   nodes below them to the hook, so each `UNION` branch is still pushed down,
   and a `UNION` of BGPs, each under `BIND`s or none, on the right of a join
   is narrowed to the left side's keys, a lazy join's a batch of left rows at
