@@ -5,6 +5,8 @@ Two matrices, one per route — one variable (the per-variable predicate
 applied to a pattern scan) and every ordered pair of spellings for two (the
 row predicate applied to joined rows). No value is left to rdflib."""
 
+from decimal import Decimal
+
 import pytest
 from rdflib import Graph
 from rdflib.term import Literal, URIRef, Variable
@@ -325,6 +327,40 @@ def test_float_sums_round_at_each_addition(numbers):
     middle = len(numbers) // 2
     segments = [numbers[:middle], [], numbers[middle:]]
     assert values.uniform_sum(rank, segments) == (rank, expected)
+
+
+#: Decimals of several exponents, ``None`` where a row holds none.
+_DECIMALS = ["1.10", None, "2.5", "0.001", "-2.5"]
+
+
+@pytest.mark.parametrize("taken", [[], [3], [0, 3], [2, 4], [1, 3], [0, 1, 2, 3, 4]])
+def test_exact_sums_are_written_as_sums_in_order(taken):
+    """``ExactSums`` writes the sum of what remains of some decimals once
+    some are taken away (``without``), of those taken (``only``), and of
+    several parts (``join``) as ``uniform_sum`` writes the sum of those
+    operands in order: 3.601 less 0.001 is "3.60", not "3.600"."""
+    values = filters.values
+    rank = values.numeric_operand(parse_spelling(typed("1.5", "decimal")))[0]
+    numbers = [None if n is None else Decimal(n) for n in _DECIMALS]
+    sums = values.ExactSums(rank, numbers)
+    left = [n for i, n in enumerate(numbers) if i not in taken and n is not None]
+    gone = [numbers[i] for i in taken if numbers[i] is not None]
+
+    def spelled(total):
+        return values.number_term(total).lex
+
+    assert spelled(sums.join([sums.without(taken)])) == spelled(values.uniform_sum(rank, [left]))
+    assert spelled(sums.join([sums.only(taken)])) == spelled(values.uniform_sum(rank, [gone]))
+    parts = [sums.only(taken), sums.without(taken)]
+    assert spelled(sums.join(parts)) == spelled(values.uniform_sum(rank, [gone, left]))
+
+
+def test_exact_sums_of_integers():
+    values = filters.values
+    rank = values.numeric_operand(parse_spelling(typed("1", "integer")))[0]
+    sums = values.ExactSums(rank, [5, None, -2, 10])
+    assert sums.join([sums.every()]) == (rank, 13)
+    assert sums.join([sums.without([0, 1]), sums.only([3])]) == (rank, 18)
 
 
 #: Casts whose value rdflib's evaluator agrees on. The specification leaves
