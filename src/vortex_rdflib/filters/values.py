@@ -13,6 +13,7 @@ ill-typed and has no value.
 import math
 import re
 import struct
+from array import array
 from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Context, Decimal, InvalidOperation, localcontext
 from fractions import Fraction
 from typing import NamedTuple
@@ -284,21 +285,46 @@ def numeric_sum(operands: list) -> tuple:
         for operand in operands:
             total = add(total, operand, False)
         return total
-    numbers = [value for _, value in operands]
+    return uniform_sum(rank, [[value for _, value in operands]])
+
+
+def uniform_sum(rank: int, segments: list) -> tuple:
+    """:func:`numeric_sum` of operands all of the rank ``rank``, given by
+    their values, a segment (a sequence) after another: one sum, in order,
+    across the segments."""
     if rank == _INTEGER_RANK:
-        return rank, sum(numbers)
+        return rank, sum([sum(segment) for segment in segments])
     if rank == _DECIMAL_RANK:
         with localcontext(_EXACT):
-            return rank, sum(numbers, Decimal(0))
-    total = 0.0
+            return rank, sum([sum(segment, Decimal(0)) for segment in segments], Decimal(0))
     if rank == _FLOAT_RANK:
-        for number in numbers:
-            total = _single(total + number)
-        return rank, total
+        # An array item holds what it is given at single precision, rounded
+        # as `_single` rounds it — a C cast, infinite past the largest float
+        # — in one step, where `_single` packs and unpacks.
+        held = array("f", [0.0])
+        try:
+            for segment in segments:
+                for number in segment:
+                    held[0] += number
+        except OverflowError:
+            return rank, _single_sum(segments)
+        return rank, held[0]
     # Not `sum`: Python's float sum compensates its rounding, IEEE does not.
-    for number in numbers:
-        total += number
+    total = 0.0
+    for segment in segments:
+        for number in segment:
+            total += number
     return rank, total
+
+
+def _single_sum(segments: list) -> float:
+    """The float sum of the segments' floats, rounded to single precision at
+    each addition."""
+    total = 0.0
+    for segment in segments:
+        for number in segment:
+            total = _single(total + number)
+    return total
 
 
 #: The precision of an average's decimal quotient: XPath leaves it to the
