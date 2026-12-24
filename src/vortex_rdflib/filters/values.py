@@ -13,7 +13,7 @@ ill-typed and has no value.
 import math
 import re
 import struct
-from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Context, Decimal, InvalidOperation
+from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Context, Decimal, InvalidOperation, localcontext
 from fractions import Fraction
 from typing import NamedTuple
 
@@ -165,7 +165,8 @@ def _adjacent_single(single: float, toward: float) -> float:
 
 def _nearest_single(double: float, exact) -> float:
     """The float nearest a number given as its nearest double and as a
-    callable for its exact value (an ``int`` or a ``Decimal``).
+    callable for its exact value (an ``int``, a ``Decimal`` or a
+    ``Fraction``).
 
     Rounding the double again misleads only when the double is exactly
     halfway between two floats; there the exact value decides."""
@@ -267,6 +268,57 @@ def add(a: tuple, b: tuple, subtract: bool) -> tuple:
         return rank, _EXACT.subtract(x, y) if subtract else _EXACT.add(x, y)
     total = x - y if subtract else x + y
     return rank, _single(total) if rank == _FLOAT_RANK else total
+
+
+def numeric_sum(operands: list) -> tuple:
+    """SPARQL's Sum (§18.5.1) of numeric operands: op:numeric-add over them in
+    order, from ``"0"^^xsd:integer``, as :func:`add` adds two — the widest of
+    their types, exact for integers and decimals, a float sum rounded to
+    single precision at each addition, a double sum in IEEE order. Python
+    adds a list of one type in one call; a mixed list promotes as it goes."""
+    if not operands:
+        return _INTEGER_RANK, 0
+    rank = max(r for r, _ in operands)
+    if any(r != rank for r, _ in operands):
+        total = (_INTEGER_RANK, 0)
+        for operand in operands:
+            total = add(total, operand, False)
+        return total
+    numbers = [value for _, value in operands]
+    if rank == _INTEGER_RANK:
+        return rank, sum(numbers)
+    if rank == _DECIMAL_RANK:
+        with localcontext(_EXACT):
+            return rank, sum(numbers, Decimal(0))
+    total = 0.0
+    if rank == _FLOAT_RANK:
+        for number in numbers:
+            total = _single(total + number)
+        return rank, total
+    # Not `sum`: Python's float sum compensates its rounding, IEEE does not.
+    for number in numbers:
+        total += number
+    return rank, total
+
+
+#: The precision of an average's decimal quotient: XPath leaves it to the
+#: implementation (at least 18 digits); rdflib divides in Python's default
+#: context, 28 digits, rounding half to even.
+_QUOTIENT = Context(prec=28)
+
+
+def numeric_average(total: tuple, count: int) -> tuple:
+    """SPARQL's Avg (§18.5.1) of ``count`` numbers whose Sum is ``total``:
+    op:numeric-divide of the sum by the count — an integer sum's quotient a
+    decimal (28 digits, :data:`_QUOTIENT`), a float's a float rounded once to
+    single precision, a double's a double."""
+    rank, value = total
+    if rank <= _DECIMAL_RANK:
+        return _DECIMAL_RANK, _QUOTIENT.divide(Decimal(value), Decimal(count))
+    quotient = value / count
+    if rank == _FLOAT_RANK:
+        return rank, _nearest_single(quotient, lambda: Fraction(value) / count)
+    return rank, quotient
 
 
 def _float_spelling(value: float, single: bool) -> str:
