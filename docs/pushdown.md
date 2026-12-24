@@ -15,7 +15,7 @@ feature, and where in the code each step happens.
 | --- | --- |
 | [`pushdown/`](../src/vortex_rdflib/pushdown/__init__.py) | The hook and the planner, one module per concern: |
 | &nbsp;&nbsp;[`hook.py`](../src/vortex_rdflib/pushdown/hook.py) | registering the hook, the query's scope, and dispatching each algebra node to its handler; |
-| &nbsp;&nbsp;[`head.py`](../src/vortex_rdflib/pushdown/head.py) | `Project`, `DISTINCT`, `ORDER BY` and `LIMIT`/`OFFSET` above a block; |
+| &nbsp;&nbsp;[`head.py`](../src/vortex_rdflib/pushdown/head.py) | `Project`, `DISTINCT`, `ORDER BY` and `LIMIT`/`OFFSET` above a block, with the computed numbers a sort reads or makes; |
 | &nbsp;&nbsp;[`aggregate.py`](../src/vortex_rdflib/pushdown/aggregate.py) | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `SAMPLE` aggregates; |
 | &nbsp;&nbsp;[`renames.py`](../src/vortex_rdflib/pushdown/renames.py) | a chain of `Extend` renames and computed numbers, such as the names rdflib gives an aggregate's results, applied in one step; |
 | &nbsp;&nbsp;[`computed.py`](../src/vortex_rdflib/pushdown/computed.py) | a computed number: a `BIND` or `SELECT` expression whose value is a number, on the value layer; |
@@ -87,10 +87,10 @@ current around each of its steps
 | `BGP`, `Filter`, `LeftJoin`, `Minus`, `Graph` | [`_eval_block_node`](../src/vortex_rdflib/pushdown/blocks.py#L23) |
 | `Join` | [`_eval_join`](../src/vortex_rdflib/pushdown/solution_joins.py#L52): a block, else the join of its sides' solutions |
 | `ToMultiSet` | [`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L39): a `VALUES` table as a block, a sub-SELECT from its solutions |
-| `Project`, `Slice`, `Distinct`, `OrderBy` | [`_eval_head`](../src/vortex_rdflib/pushdown/head.py#L72) |
+| `Project`, `Slice`, `Distinct`, `OrderBy` | [`_eval_head`](../src/vortex_rdflib/pushdown/head.py#L122) |
 | `AggregateJoin` | [`_eval_aggregate`](../src/vortex_rdflib/pushdown/aggregate.py#L28) |
 | `Extend` | [`_eval_renames`](../src/vortex_rdflib/pushdown/renames.py#L69): a chain of renames and computed numbers in one step |
-| `AskQuery`, offered again inside the scope | [`_eval_ask`](../src/vortex_rdflib/pushdown/head.py#L299) |
+| `AskQuery`, offered again inside the scope | [`_eval_ask`](../src/vortex_rdflib/pushdown/head.py#L481) |
 
 **Plan first, decode later.** rdflib only catches `NotImplementedError` while
 the hook is being called. So every handler makes all its checks, and every call
@@ -196,8 +196,9 @@ unbound. [`_solve_block`](../src/vortex_rdflib/pushdown/blocks.py#L75) then solv
 
 The head is what rdflib puts above a block:
 
-- `Slice? → Distinct? → Project → OrderBy? → block`, read by
-  [`_plan_head`](../src/vortex_rdflib/pushdown/head.py#L36) and run by `_eval_head`;
+- `Slice? → Distinct? → Project → OrderBy? → block`, with computed `Extend`
+  nodes between an `OrderBy` and its block ([ORDER BY](#order-by)), read by
+  [`_plan_head`](../src/vortex_rdflib/pushdown/head.py#L63) and run by `_eval_head`;
 - `AggregateJoin(Group(block))`, run by `_eval_aggregate`;
 - `AskQuery(Project(block))`, run by `_eval_ask`.
 
@@ -551,7 +552,7 @@ rdflib extends a row only where the rows go straight to the emitter
 flag says so, and [`_solve_block`](../src/vortex_rdflib/pushdown/blocks.py#L75)
 hands it down to the BGP.
 [`_eval_block_node`](../src/vortex_rdflib/pushdown/blocks.py#L23) sets it;
-[`_eval_head`](../src/vortex_rdflib/pushdown/head.py#L72) sets it unless the head
+[`_eval_head`](../src/vortex_rdflib/pushdown/head.py#L122) sets it unless the head
 has an `ORDER BY` or a `DISTINCT`. A `FILTER` passes it on unless it holds an
 `EXISTS` ([`_solve_filter`](../src/vortex_rdflib/pushdown/blocks.py#L241)), and
 `GRAPH` passes it on. A group join, `OPTIONAL`, `MINUS`, an aggregate and an
@@ -592,7 +593,9 @@ pattern, and the hook tests each of its rows from the row's own terms
 answer does not depend on which route solved the pattern; the query trace
 records it as a `filter_over_rdflib_rows` event naming the node rdflib solved
 (`algebra_node`). Its `EXISTS` conjuncts are decided a batch of rows at a time
-(see [FILTER (NOT) EXISTS](#filter-not-exists)). The hook reads every term as
+(see [FILTER (NOT) EXISTS](#filter-not-exists)). So does a computed number, a
+`BIND`, `SELECT` or `ORDER BY` expression whose value is a number (see
+[Renames](#renames) and [ORDER BY](#order-by)). The hook reads every term as
 the data writes it, except on those
 rows: rdflib builds the terms it hands on, and those a query returns, with
 their lexical form normalized while `rdflib.NORMALIZE_LITERALS` is on, so
@@ -632,6 +635,7 @@ Where rdflib and the specification part ways:
 | an ill-typed literal (`"300"^^xsd:byte`, `" 7"^^xsd:integer`) in an ordering or a sum | compared or summed as the number it reads, or ordered by datatype IRI | an error, in the data and in the query alike |
 | `+`, `-` | Python's arithmetic on rdflib's values; a decimal sum is not equal to an integer | XPath's: both operands promoted to the wider of integer, decimal, float and double; anything but a number is an error |
 | `*`, `/` | a decimal, or a double with a float or double operand: `2 * 3` is `"6"^^xsd:decimal`, `xsd:float(7) / 3` is `"2.333333333333333333333333333"^^xsd:decimal`; a division by zero is an error | XPath's: promoted as `+` and `-` are, so `2 * 3` is the integer 6 and `xsd:float(7) / 3` the float `"2.3333333"`; a quotient of two integers is a decimal, to 28 digits as rdflib divides; a float or a double divided by zero is an infinity, or NaN for 0 / 0 |
+| an `ORDER BY` key that errs (`ORDER BY (1 / ?v)` where `?v` is 0) | the sort fails (`TypeError`) | ordered as an expression with no value: first, and last under `DESC` |
 | an `xsd:float` against a decimal or an integer | compared as doubles | the float holds single precision, and the other operand is rounded to one (`"0.1"^^xsd:float = 0.1`) |
 | `langMatches` with a language-tagged range (`"de-CH"@fr`) | its lexical form | an error |
 | a string function over language tags that differ in case (`CONTAINS("Bob"@en, "o"@EN)`) | incompatible arguments, an error | one tag: tags compare case-insensitively (RDF 1.1) |
@@ -983,7 +987,7 @@ ASK { ?s <p> "42" }
   On a store with a secondary index, a pattern with a keep is still matched
   whole, since vortex-rdf 0.16 can window a kept match of a by-copy index in
   memory in another order.
-- **`ASK`** ([`_block_nonempty`](../src/vortex_rdflib/pushdown/head.py#L308)) over
+- **`ASK`** ([`_block_nonempty`](../src/vortex_rdflib/pushdown/head.py#L490)) over
   a single pattern, whose `FILTER` (if any) is made of keeps only (see
   [Native predicates](#native-predicates)), is `count_quads(..., limit=1)`: it
   stops at the first match, without matching rows or decoding terms. Any other
@@ -998,13 +1002,13 @@ ASK { ?s <p> "42" }
 SELECT DISTINCT ?p WHERE { ?s ?p ?o }
 ```
 
-[`_eval_distinct`](../src/vortex_rdflib/pushdown/head.py#L248) removes duplicates in
+[`_eval_distinct`](../src/vortex_rdflib/pushdown/head.py#L430) removes duplicates in
 two passes, and decodes only what survives:
 
-1. **By code** ([`_code_distinct`](../src/vortex_rdflib/pushdown/head.py#L260)):
+1. **By code** ([`_code_distinct`](../src/vortex_rdflib/pushdown/head.py#L442)):
    duplicate code tuples are dropped. For a single column this is the native
    `U64Column.distinct`, which keeps the first-seen order.
-2. **By term** ([`_term_distinct`](../src/vortex_rdflib/pushdown/head.py#L281)):
+2. **By term** ([`_term_distinct`](../src/vortex_rdflib/pushdown/head.py#L463)):
    rdflib compares terms, and two spellings can be the same typed literal
    (`"042"^^xsd:integer` and `"42"^^xsd:integer` are both 42).
    [`_alias_codes`](../src/vortex_rdflib/pushdown/aliasing.py#L18) maps each such code
@@ -1198,7 +1202,7 @@ binds `?x` is a chain of one rename.
 
 A computed number is a step of the chain too: an `Extend` whose expression's
 value is a number, arithmetic or a cast to a number, and which the FILTER fast
-route compiles ([`plan`](../src/vortex_rdflib/pushdown/computed.py#L42)), such
+route compiles ([`plan`](../src/vortex_rdflib/pushdown/computed.py#L48)), such
 as `(SUM(?x) / COUNT(?x) AS ?mean)` over an aggregate or `BIND(?price * 2 AS
 ?p)`. It is evaluated on the value layer, as the fast route evaluates a FILTER
 ([SPARQL semantics](#sparql-semantics)): `xsd:float(?a) / ?b` is a float, where
@@ -1631,16 +1635,19 @@ the whole block goes to rdflib (see [Named graphs](#named-graphs)).
 ## ORDER BY
 
 **Shape:** `Project(OrderBy(block))`, possibly under `Slice` and `Distinct`,
-when every sort key is a plain variable.
+when every sort key is a plain variable or a computed number, and
+`Project(OrderBy(Extend(…(block))))` where each `Extend` is a computed number
+(see [Renames](#renames)) binding a variable neither the block, the
+`Extend` nodes below it nor the context binds.
 
 ```sparql
 SELECT ?s ?v WHERE { ?s <p> ?v } ORDER BY DESC(?v) LIMIT 10
 ```
 
-[`_order_rows`](../src/vortex_rdflib/pushdown/head.py#L126) sorts the code rows:
+[`_order_rows`](../src/vortex_rdflib/pushdown/head.py#L262) sorts the code rows:
 
 1. Each sort variable's distinct codes are ranked once
-   ([`_rank_codes`](../src/vortex_rdflib/pushdown/head.py#L167)), in rdflib's order:
+   ([`_rank_codes`](../src/vortex_rdflib/pushdown/head.py#L318)), in rdflib's order:
    unbound first, then blank nodes, then IRIs, then literals. Blank nodes rank
    by code: the spelling `_:label` sorts as the label. IRIs rank by their
    spelling without the brackets, which is the string rdflib compares; no
@@ -1653,7 +1660,43 @@ SELECT ?s ?v WHERE { ?s <p> ?v } ORDER BY DESC(?v) LIMIT 10
 3. With a `LIMIT` and no `DISTINCT`, only the top k rows are kept
    (`heapq.nsmallest`).
 
-**Left to rdflib:** `ORDER BY` on an expression.
+A computed number among the keys is BSBM's Business Intelligence queries 3, 4
+and 8: a ratio of two sub-SELECTs' aggregates, bound by an `Extend` and sorted
+on, under a `LIMIT` of 10.
+
+```sparql
+SELECT ?product (xsd:float(?now) / ?before AS ?ratio) {
+  { SELECT ?product (COUNT(?r) AS ?now) { … } GROUP BY ?product }
+  { SELECT ?product (COUNT(?r) AS ?before) { … } GROUP BY ?product }
+} ORDER BY DESC(xsd:float(?now) / ?before) ?product LIMIT 10
+```
+
+The head evaluates each computed key on the value layer
+([`OverRows.results`](../src/vortex_rdflib/pushdown/computed.py#L115)): once
+per distinct tuple of the codes it reads, each code parsed into a term view
+once, its variables read as rdflib's evaluator reads them. The values are
+ranked once ([`_rank_results`](../src/vortex_rdflib/pushdown/head.py#L384)):
+an error first, as SPARQL orders an expression with no value, where rdflib's
+sort would fail; then numbers by value, equal values of any types sharing a
+rank, as rdflib's comparator ranks numeric literals. No literal is made for
+them. Where a value is no number, or NaN, every value is ranked by rdflib's
+comparator instead. A key that is a variable a computed `Extend` binds is
+ranked as that `Extend`'s number.
+
+A computed `Extend` is a column of codes, the negative codes standing for
+the literals it makes ([`_extend`](../src/vortex_rdflib/pushdown/head.py#L198));
+an error leaves the row's variable unbound. The columns the sort reads are
+made before it; the others are made after the cut, for the rows the window
+keeps, and not at all for a variable no solution carries. Under `DISTINCT`,
+which compares them, every column is made before the sort. The trace reports
+the columns as `computed_columns_complete`: how many, over how many rows,
+and how many distinct keys they evaluated. Without a sort, an `Extend` is
+the chain's ([Renames](#renames)), which streams rdflib's solutions; the
+head would hold every row.
+
+**Left to rdflib:** `ORDER BY` on an expression that is no computed number
+(`STR(?v)`), and the sort above an `Extend` that is none, or that binds a
+variable the block or the context binds, which rdflib's `merge` rebinds.
 
 ## VALUES
 
@@ -1804,7 +1847,7 @@ vortex-rdf opens a file-backed store memory-mapped.
 | `TermDict.filter_codes_all`, `TermPredicate` | A variable's FILTER predicates that read the same codes, in one call, where vortex-rdf has it (0.17; [`_steps`](../src/vortex_rdflib/filters/__init__.py#L292)). |
 | `TermDict.encode` | The terms of every pattern, each once per query ([`_coded`](../src/vortex_rdflib/pushdown/matching.py#L318)). |
 | `TermDict.encode_many` | `VALUES` constants ([`_constant_codes`](../src/vortex_rdflib/pushdown/blocks.py#L207)), the IRIs of an IRI equality or inequality ([`_iri_codes`](../src/vortex_rdflib/filters/native.py#L260)) and the canonical spellings of the typed literals `DISTINCT` and `COUNT` alias ([`_canonical_twins`](../src/vortex_rdflib/pushdown/aliasing.py#L122)). |
-| `TermDict.decode_many` | Decoding results ([`_prime_decode_cache`](../src/vortex_rdflib/store.py#L538)) and the IRIs `ORDER BY` ranks ([`_rank_codes`](../src/vortex_rdflib/pushdown/head.py#L167)). |
+| `TermDict.decode_many` | Decoding results ([`_prime_decode_cache`](../src/vortex_rdflib/store.py#L538)) and the IRIs `ORDER BY` ranks ([`_rank_codes`](../src/vortex_rdflib/pushdown/head.py#L318)). |
 | `TermDict.prefix_range` | The code range of each term kind ([`KindRanges`](../src/vortex_rdflib/terms.py#L301)). |
 | `U64Column.distinct`, `value_counts` | `DISTINCT` over one variable and a variable's candidate codes ([`_distinct_codes`](../src/vortex_rdflib/pushdown/relation.py#L275)), `GROUP BY` counts ([`_columnar_groups`](../src/vortex_rdflib/pushdown/aggregate.py#L435)). |
 | `U64Column.join_indices`, `take` | The columnar join ([`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L366)), which passes the pair budget as `max_pairs=` past the product bound, so the kernel counts the pairs before it builds any; compacting a match to the rows a FILTER keeps ([`_compact_pattern`](../src/vortex_rdflib/pushdown/matching.py#L502)), a group's rows for `COUNT(DISTINCT)`, intersecting keeps ([`intersect_keeps`](../src/vortex_rdflib/filters/native.py#L611)). |
@@ -1949,6 +1992,15 @@ shapes under
 - [`tests/test_order_by.py`](../tests/test_order_by.py) checks that `ORDER BY`
   ranks IRIs by their bare string and blank nodes by their label, as rdflib
   does.
+- [`tests/pushdown/test_pushdown_computed_heads.py`](../tests/pushdown/test_pushdown_computed_heads.py)
+  checks computed numbers in the head ([ORDER BY](#order-by)): each shape (a
+  ratio of two sub-SELECTs' aggregates under `LIMIT`, `OFFSET` or neither,
+  keys that err, a `BIND` sorted on, one of a `BIND`, a cast of `STR`,
+  `DISTINCT`) against Oxigraph's answer in order, file-backed and in memory;
+  that rdflib's `evalExtend` and `evalOrderBy` run for none of them; that only
+  the rows the `LIMIT` keeps make their numbers literals, and a column only
+  the sort reads makes none; that an expression that is no number stays
+  rdflib's; and that `initBindings` answer as they do through rdflib.
 - [`tests/test_term_aliases.py`](../tests/test_term_aliases.py) checks which
   typed literals `DISTINCT` and `COUNT` treat as one term: the by-spelling
   check against rdflib's normalization over generated lexical forms, and the
@@ -2000,8 +2052,9 @@ shapes under
   residual hand-back): tier 3 is refused there, so rdflib evaluates the node
   and offers the BGP below it to the hook alone, where tier 3 applies.
 - `REDUCED`, `GROUP_CONCAT` and the other aggregates
-  [Aggregates and GROUP BY](#aggregates-and-group-by) leaves, and `GROUP BY` or
-  `ORDER BY` on an expression.
+  [Aggregates and GROUP BY](#aggregates-and-group-by) leaves, `GROUP BY` on an
+  expression, and `ORDER BY` on one that is no computed number
+  ([ORDER BY](#order-by)).
 - Parsing. Every query goes through rdflib's `parseQuery` and `translateQuery`;
   use `prepareQuery` and reuse its result when the same query runs many times.
 
@@ -2011,8 +2064,8 @@ In vortex-rdflib:
 
 - Offer an API that returns decoded tuples or code columns, for callers that
   do not need rdflib's per-row result objects.
-- Rank numeric literals for `ORDER BY` by their value, keeping rdflib's
-  comparison for the rest.
+- Rank the numeric literals of a sort variable by their value, as a computed
+  key's values are ranked, keeping rdflib's comparison for the rest.
 - Let `LIMIT` and `ASK` stop a probe join once it has enough rows: they stop a
   streamed join, and a chunked `Store.triples`, at the piece or chunk they have
   reached, but not a probe join.
