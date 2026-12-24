@@ -413,6 +413,37 @@ SPEC_CASES: list[SpecCase] = [
         "SELECT ?s WHERE { ?s ex:p ?o FILTER(?o - 5) }",
         _subjects("b7"),
     ),
+    # `*` and `/` promote as `+` and `-` do; a quotient of two integers is a
+    # decimal (F&O op:numeric-divide). A decimal or an integer divided by
+    # zero is an error; a float or a double divided by zero is an infinity
+    # (IEEE 754).
+    SpecCase(
+        "mult-promotion",
+        ARITH,
+        "SELECT ?s WHERE { ?s ex:p ?o FILTER(?o * 2 IN (10, 14)) }",
+        _subjects("i5", "d5", "f5", "e5", "b7"),
+    ),
+    SpecCase(
+        "div-type",
+        ARITH,
+        "SELECT ?s WHERE { ?s ex:p ?o FILTER(datatype(?o / 1) = xsd:decimal) }",
+        _subjects("i5", "d5", "b7"),
+    ),
+    SpecCase(
+        "div-by-zero",
+        ARITH,
+        "SELECT ?s WHERE { ?s ex:p ?o FILTER(?o / 0 > 0) }",
+        _subjects("f5", "e5"),
+    ),
+    # A float quotient is the float nearest the quotient (a decimal one, 5/3
+    # to 28 digits, equals that float too, once promoted to one).
+    SpecCase(
+        "div-float",
+        ARITH,
+        "SELECT ?s WHERE { ?s ex:p ?o "
+        'FILTER(?o / 3 = "1.6666666"^^xsd:float && datatype(?o / 3) = xsd:float) }',
+        _subjects("f5"),
+    ),
     # A decimal or an integer meets an xsd:float as the nearest float, and an
     # xsd:float meets an xsd:double as the double it is (F&O §B.1).
     SpecCase(
