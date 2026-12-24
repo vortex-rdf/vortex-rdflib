@@ -105,6 +105,50 @@ FOLDED = {
     "key-side-filter": f"""SELECT ?f (COUNT(*) AS ?n) WHERE {{ {_FEATURES}
         ?o <http://ex/product> ?q
         FILTER EXISTS {{ ?x <http://ex/feature> ?f ; <http://ex/label> ?l }} }} GROUP BY ?f""",
+    # A conjunct over one side's variables filters that side before the fold,
+    # as a delivery filter on BSBM BI Q4's offers would.
+    "value-side-conjunct": f"""SELECT ?f (COUNT(*) AS ?n) (SUM(?v) AS ?s) WHERE {{ {_FEATURES}
+        ?o <http://ex/product> ?q ; <http://ex/price> ?v
+        FILTER(?v > 1 && NOT EXISTS {{ ?q <http://ex/feature> ?f }}) }} GROUP BY ?f""",
+    "key-side-conjunct": f"""SELECT ?f (COUNT(*) AS ?n) WHERE {{ {_FEATURES}
+        ?o <http://ex/product> ?q
+        FILTER(?f != <http://ex/f1> && NOT EXISTS {{ ?q <http://ex/feature> ?f }}) }}
+        GROUP BY ?f""",
+    "conjuncts-on-each-side": f"""SELECT ?f (COUNT(*) AS ?n) (SUM(?v) AS ?s) WHERE {{
+        {_FEATURES} ?o <http://ex/product> ?q ; <http://ex/price> ?v
+        FILTER(?v > 1 && ?v != 3 && STRENDS(STR(?f), "3") = false
+            && NOT EXISTS {{ ?q <http://ex/feature> ?f }}) }} GROUP BY ?f""",
+    # No EXISTS: the conjunct alone filters its side.
+    "conjunct-alone": f"""SELECT ?f (COUNT(*) AS ?n) (SUM(?v) AS ?s) WHERE {{ {_FEATURES}
+        ?o <http://ex/price> ?v FILTER(?v >= 3) }} GROUP BY ?f""",
+    # o3's rating is no number: the comparison errs, which drops its rows.
+    "erring-conjunct": f"""SELECT ?f (COUNT(*) AS ?n) (SUM(?r) AS ?s) WHERE {{ {_FEATURES}
+        ?o <http://ex/rating> ?r FILTER(?r < 4) }} GROUP BY ?f""",
+    # A constant decides every pair alike: true keeps them, false leaves no
+    # group, as the made product's rows would.
+    "true-constant": f"""SELECT ?f (COUNT(*) AS ?n) WHERE {{ {_FEATURES}
+        ?o <http://ex/product> ?q FILTER(1 = 1 && NOT EXISTS {{ ?q <http://ex/feature> ?f }}) }}
+        GROUP BY ?f""",
+    "false-constant": f"""SELECT ?f (COUNT(*) AS ?n) WHERE {{ {_FEATURES}
+        ?o <http://ex/product> ?q FILTER(1 = 2 && NOT EXISTS {{ ?q <http://ex/feature> ?f }}) }}
+        GROUP BY ?f""",
+    # A variable neither side binds: the comparison errs on every pair.
+    "unbound-variable": f"""SELECT ?f (COUNT(*) AS ?n) WHERE {{ {_FEATURES}
+        ?o <http://ex/product> ?q
+        FILTER(?nowhere != 1 && NOT EXISTS {{ ?q <http://ex/feature> ?f }}) }} GROUP BY ?f""",
+    # Two groups, the value side solved under the key side's variables.
+    "groups-conjunct": """SELECT ?f (COUNT(*) AS ?n) (SUM(?v) AS ?s) WHERE {
+        { ?p <http://ex/feature> ?f } { ?o <http://ex/price> ?v } FILTER(?v > 2) }
+        GROUP BY ?f""",
+    # p4's row leaves ?f unbound: !BOUND keeps it alone, a group of no key.
+    "unbound-key-conjunct": """SELECT ?f (COUNT(*) AS ?n) WHERE {
+        { ?x <http://ex/label> ?l OPTIONAL { ?x <http://ex/feature> ?f } }
+        { ?o <http://ex/price> ?v } FILTER(!BOUND(?f)) } GROUP BY ?f""",
+    # One BGP of two parts, a conjunct over each.
+    "one-bgp-conjuncts": """SELECT ?f (COUNT(*) AS ?n) WHERE {
+        ?p <http://ex/feature> ?f . ?o <http://ex/price> ?v
+        FILTER(?p != <http://ex/p3> && ?v > 2 && NOT EXISTS { ?o <http://ex/product> ?p }) }
+        GROUP BY ?f""",
     "empty-value-side": f"""SELECT ?f (COUNT(*) AS ?n) WHERE {{ {_FEATURES}
         ?o <http://ex/none> ?v }} GROUP BY ?f""",
     "empty-key-side": """SELECT ?f (COUNT(*) AS ?n) WHERE {
@@ -137,9 +181,16 @@ MADE = {
         ?o <http://ex/price> ?v } GROUP BY ?f""",
     "distinct-count": f"""SELECT ?f (COUNT(DISTINCT ?v) AS ?n) WHERE {{ {_FEATURES}
         ?o <http://ex/product> ?q ; <http://ex/price> ?v . {_LACKS} }} GROUP BY ?f""",
-    "another-conjunct": f"""SELECT ?f (COUNT(*) AS ?n) WHERE {{ {_FEATURES}
+    # A conjunct over both sides' variables is decided per pair.
+    "spanning-conjunct": f"""SELECT ?f (COUNT(*) AS ?n) WHERE {{ {_FEATURES}
         ?o <http://ex/product> ?q ; <http://ex/price> ?v
-        FILTER(?v > 1 && NOT EXISTS {{ ?q <http://ex/feature> ?f }}) }} GROUP BY ?f""",
+        FILTER(STRLEN(STR(?f)) + ?v > 15 && NOT EXISTS {{ ?q <http://ex/feature> ?f }}) }}
+        GROUP BY ?f""",
+    # An EXISTS under another operator, over the value side alone, stays with
+    # rdflib's evaluator on the product's rows.
+    "exists-under-or": f"""SELECT ?f (COUNT(*) AS ?n) WHERE {{ {_FEATURES}
+        ?o <http://ex/price> ?v FILTER(?v > 4 || EXISTS {{ ?o <http://ex/rating> ?r }}) }}
+        GROUP BY ?f""",
     # The sides share ?p: a join, no product.
     "shared-variable": """SELECT ?f (COUNT(*) AS ?n) WHERE {
         ?p <http://ex/feature> ?f . ?o <http://ex/product> ?p } GROUP BY ?f""",
@@ -155,10 +206,16 @@ MADE = {
         GROUP BY ?f""",
 }
 
+#: RAND() draws anew for each of the product's pairs, where a side's FILTER
+#: would draw once per row. Always true here, so the answer is fixed.
+IMPURE = f"""SELECT ?f (COUNT(*) AS ?n) WHERE {{ {_FEATURES} ?o <http://ex/product> ?q
+    FILTER(RAND() < 2 && NOT EXISTS {{ ?q <http://ex/feature> ?f }}) }} GROUP BY ?f"""
+
 #: Aggregates over a product whose answers are checked, by name.
 SHAPES = {
     **FOLDED,
     **MADE,
+    "impure-conjunct": IMPURE,
     "named-graph": """SELECT ?t (COUNT(*) AS ?n) (SUM(?v) AS ?s) WHERE {
         GRAPH <http://ex/g1> { ?a <http://ex/tag> ?t . ?s <http://ex/score> ?v } } GROUP BY ?t""",
 }
@@ -230,6 +287,32 @@ def test_q4_folds_each_feature_over_the_offers_without_it(quads_file, monkeypatc
     (fold,) = _folds(monkeypatch, capsys, dataset, sparql)
     assert (fold["key_rows"], fold["value_rows"], fold["matched_pairs"]) == (3, 5, 4)
     assert (fold["groups"], fold["folded_rows"]) == (3, 9)
+
+
+def test_a_conjunct_that_draws_anew_leaves_the_aggregate_to_rdflib(quads_file, monkeypatch, capsys):
+    """``RAND()`` is drawn once per pair of the made product: the aggregate
+    goes back to rdflib whole, as before, and is not folded."""
+    monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
+    register_sparql_pushdown()
+    capsys.readouterr()
+    _rows(_dataset(quads_file), IMPURE)
+    trace = captured_trace(capsys)
+    handed_back = [e["algebra_node"] for e in trace if e["event"] == "eval_part_fallback"]
+    assert "AggregateJoin" in handed_back
+    assert not [e for e in trace if e["event"] == "product_fold_complete"]
+
+
+def test_a_conjunct_over_one_side_filters_that_side(quads_file, monkeypatch, capsys):
+    """Each side is filtered by its own conjuncts before the fold: the key
+    side keeps f1 and f2, the value side the offers priced over 1 but 3 —
+    o1 (10), o2 (2) and o3 (5). f1 then skips p1's offers, keeping o3, and
+    f2 skips them all."""
+    dataset = _dataset(quads_file)
+    sparql = FOLDED["conjuncts-on-each-side"]
+    assert _rows(dataset, sparql) == [("<http://ex/f1>", *_ints(1, 5))]
+    (fold,) = _folds(monkeypatch, capsys, dataset, sparql)
+    assert (fold["key_rows"], fold["value_rows"]) == (2, 3)
+    assert (fold["groups"], fold["folded_rows"]) == (1, 1)
 
 
 def _decimal(spelling: str) -> str:
