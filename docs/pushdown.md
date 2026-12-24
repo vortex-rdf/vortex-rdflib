@@ -630,6 +630,7 @@ Where rdflib and the specification part ways:
 | `<`, `>`, `<=`, `>=` with NaN | `NaN < 5` is true | false: NaN is less than, equal to and greater than nothing |
 | an ill-typed literal (`"300"^^xsd:byte`, `" 7"^^xsd:integer`) in an ordering or a sum | compared or summed as the number it reads, or ordered by datatype IRI | an error, in the data and in the query alike |
 | `+`, `-` | Python's arithmetic on rdflib's values; a decimal sum is not equal to an integer | XPath's: both operands promoted to the wider of integer, decimal, float and double; anything but a number is an error |
+| `*`, `/` | a decimal, or a double with a float or double operand: `2 * 3` is `"6"^^xsd:decimal`, `xsd:float(7) / 3` is `"2.333333333333333333333333333"^^xsd:decimal`; a division by zero is an error | XPath's: promoted as `+` and `-` are, so `2 * 3` is the integer 6 and `xsd:float(7) / 3` the float `"2.3333333"`; a quotient of two integers is a decimal, to 28 digits as rdflib divides; a float or a double divided by zero is an infinity, or NaN for 0 / 0 |
 | an `xsd:float` against a decimal or an integer | compared as doubles | the float holds single precision, and the other operand is rounded to one (`"0.1"^^xsd:float = 0.1`) |
 | `langMatches` with a language-tagged range (`"de-CH"@fr`) | its lexical form | an error |
 | a string function over language tags that differ in case (`CONTAINS("Bob"@en, "o"@EN)`) | incompatible arguments, an error | one tag: tags compare case-insensitively (RDF 1.1) |
@@ -777,13 +778,14 @@ Python evaluates a conjunct once per distinct value (or tuple of values), never
 once per row. It has two routes
 ([`evaluate_column`](../src/vortex_rdflib/filters/__init__.py#L267)):
 
-- **Fast route.** [`compile_fast`](../src/vortex_rdflib/filters/compiler.py#L409)
+- **Fast route.** [`compile_fast`](../src/vortex_rdflib/filters/compiler.py#L425)
   compiles a known set of expression shapes into a Python function that reads
   the term's spelling ([`parse_spelling`](../src/vortex_rdflib/terms.py#L82))
   instead of building an rdflib term. It covers comparisons, `IN`/`NOT IN`,
   `sameTerm`, `datatype`, `lang`, `langMatches`, `isIRI`/`isBlank`/`isLiteral`,
   `isNumeric`, `bound`, `str`, `regex`, `strstarts`,
-  `strends`, `contains`, `+` and `-`, the XSD casts, and `&&`, `||`, `!`.
+  `strends`, `contains`, `+`, `-`, `*` and `/`, the XSD casts, and `&&`,
+  `||`, `!`.
   Each piece answers as SPARQL 1.1 does ([SPARQL semantics](#sparql-semantics)):
   true, false or an error (treated as false). A comparison of values of an XML
   Schema type SPARQL 1.1 leaves open, and a cast of one to any type but
@@ -797,15 +799,18 @@ once per row. It has two routes
 Because the generic route accepts any expression, the hook takes almost every
 `Filter` above a block (see the exceptions below).
 
-`+` and `-` follow XPath's numeric type promotion over integers, decimals,
-floats and doubles, exactly for integers and decimals; any other operand is an
-error. The specification leaves the lexical form of a result open, so the fast
-route writes the one rdflib writes (`1.5 + 4.5` is `"6.0"^^xsd:decimal`), and
-`STR` and `sameTerm` of a sum agree with rdflib's.
+`+`, `-`, `*` and `/` follow XPath's numeric type promotion over integers,
+decimals, floats and doubles, exactly for integers and decimals; any other
+operand is an error. A quotient of two integers is a decimal, rounded to 28
+digits as rdflib rounds it (XPath leaves the precision open); a decimal divided
+by zero is an error, a float or a double divided by zero an infinity, or NaN
+(IEEE 754). The specification leaves the lexical form of a result open, so the
+fast route writes the one rdflib writes (`1.5 + 4.5` is `"6.0"^^xsd:decimal`),
+and `STR` and `sameTerm` of a sum agree with rdflib's.
 
 The seven XSD casts rdflib's evaluator registers, `xsd:string`, `xsd:float`,
 `xsd:double`, `xsd:decimal`, `xsd:integer`, `xsd:boolean` and `xsd:dateTime`
-(§17.5), are XPath's casts ([`cast`](../src/vortex_rdflib/filters/values.py#L726)).
+(§17.5), are XPath's casts ([`cast`](../src/vortex_rdflib/filters/values.py#L766)).
 That holds while rdflib's own cast (`default_cast`) is the function registered
 under the IRI: a function an application registers there instead keeps the
 generic route, which calls it.
@@ -1081,7 +1086,7 @@ merged, and distinct counts compare terms, through the same aliasing as
 The other aggregates are folded over each group's codes
 ([`_Fold`](../src/vortex_rdflib/pushdown/aggregate.py#L91)). The argument is
 a variable, or an expression of one variable that the FILTER fast route
-compiles ([`compile_value`](../src/vortex_rdflib/filters/compiler.py#L428)).
+compiles ([`compile_value`](../src/vortex_rdflib/filters/compiler.py#L444)).
 The block is solved and grouped as for `COUNT`, each group keeping its codes
 of that variable in row order. The argument is then evaluated once per
 distinct code, the codes decoded in one batch
@@ -1092,13 +1097,13 @@ group is folded as SPARQL 1.1 defines its set function (§18.5.1), so a value
 that is an error leaves the aggregate unbound:
 
 - `SUM` adds the values with `op:numeric-add`, from `0`
-  ([`numeric_sum`](../src/vortex_rdflib/filters/values.py#L273)). The sum
+  ([`numeric_sum`](../src/vortex_rdflib/filters/values.py#L313)). The sum
   has the widest type among them (integer, decimal, float, double); integers
   and decimals are added exactly, floats at single precision. A value that
   is not a number, or an error, makes the sum an error. An unbound variable
   is an error (§18.5).
 - `AVG` divides that sum by the count of values
-  ([`numeric_average`](../src/vortex_rdflib/filters/values.py#L310)). An
+  ([`numeric_average`](../src/vortex_rdflib/filters/values.py#L350)). An
   integer or decimal sum gives a decimal, to 28 digits as rdflib divides; a
   float sum gives a float. Over no value that is not an error, the average is
   `0`.
