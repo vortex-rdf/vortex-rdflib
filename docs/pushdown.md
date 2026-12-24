@@ -17,6 +17,7 @@ feature, and where in the code each step happens.
 | &nbsp;&nbsp;[`hook.py`](../src/vortex_rdflib/pushdown/hook.py) | registering the hook, the query's scope, and dispatching each algebra node to its handler; |
 | &nbsp;&nbsp;[`head.py`](../src/vortex_rdflib/pushdown/head.py) | `Project`, `DISTINCT`, `ORDER BY` and `LIMIT`/`OFFSET` above a block; |
 | &nbsp;&nbsp;[`aggregate.py`](../src/vortex_rdflib/pushdown/aggregate.py) | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `SAMPLE` aggregates; |
+| &nbsp;&nbsp;[`renames.py`](../src/vortex_rdflib/pushdown/renames.py) | a chain of `Extend` renames, such as the names rdflib gives an aggregate's results, applied in one step; |
 | &nbsp;&nbsp;[`blocks.py`](../src/vortex_rdflib/pushdown/blocks.py) | `FILTER`, group joins, `OPTIONAL`, `MINUS`, `EXISTS`, `VALUES`, `GRAPH`; |
 | &nbsp;&nbsp;[`solution_joins.py`](../src/vortex_rdflib/pushdown/solution_joins.py) | a group join the block solver declines, hash-joined over its sides' solutions; |
 | &nbsp;&nbsp;[`solution_filters.py`](../src/vortex_rdflib/pushdown/solution_filters.py) | a `FILTER` over the rows rdflib solves, its `EXISTS` decided a batch of rows at a time; |
@@ -54,8 +55,8 @@ rdflib turns a query into a tree of algebra nodes (`Project`, `Filter`, `BGP`,
 function registered in `rdflib.plugins.sparql.CUSTOM_EVALS`.
 
 1. Creating a `VortexRdflibStore` calls
-   [`register_sparql_pushdown`](../src/vortex_rdflib/pushdown/hook.py#L45), which
-   registers [`_eval_part`](../src/vortex_rdflib/pushdown/hook.py#L60) as such a
+   [`register_sparql_pushdown`](../src/vortex_rdflib/pushdown/hook.py#L46), which
+   registers [`_eval_part`](../src/vortex_rdflib/pushdown/hook.py#L61) as such a
    function.
 2. For each node, `_eval_part` checks that the node is one it handles
    ([`_HANDLERS`](../src/vortex_rdflib/pushdown/hook.py#L27)) and has not
@@ -71,22 +72,23 @@ every supported subtree below them.
 
 **One scope per query.** rdflib offers the hook the query node itself first.
 The hook opens the query's scope there
-([`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L104)) and hands the node
+([`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L105)) and hands the node
 back to rdflib's `evalPart`, so every node below runs inside it. With a scope
 current, the hook answers a node only through a handler: `AskQuery` has one,
 `SelectQuery` none, so rdflib evaluates it. A lazy result keeps the scope
 current around each of its steps
-([`_scoped_iterator`](../src/vortex_rdflib/pushdown/hook.py#L173)). See
+([`_scoped_iterator`](../src/vortex_rdflib/pushdown/hook.py#L174)). See
 [Caches and lifetimes](#caches-and-lifetimes).
 
 | Algebra node | Handler |
 | --- | --- |
-| `SelectQuery`, `AskQuery`, `ConstructQuery`, `DescribeQuery`, offered first, with no scope current | [`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L104): opens the query's scope, then hands the node back to rdflib's `evalPart`, which offers it again |
+| `SelectQuery`, `AskQuery`, `ConstructQuery`, `DescribeQuery`, offered first, with no scope current | [`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L105): opens the query's scope, then hands the node back to rdflib's `evalPart`, which offers it again |
 | `BGP`, `Filter`, `LeftJoin`, `Minus`, `Graph` | [`_eval_block_node`](../src/vortex_rdflib/pushdown/blocks.py#L23) |
 | `Join` | [`_eval_join`](../src/vortex_rdflib/pushdown/solution_joins.py#L52): a block, else the join of its sides' solutions |
 | `ToMultiSet` | [`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L39): a `VALUES` table as a block, a sub-SELECT from its solutions |
 | `Project`, `Slice`, `Distinct`, `OrderBy` | [`_eval_head`](../src/vortex_rdflib/pushdown/head.py#L72) |
 | `AggregateJoin` | [`_eval_aggregate`](../src/vortex_rdflib/pushdown/aggregate.py#L32) |
+| `Extend` | [`_eval_renames`](../src/vortex_rdflib/pushdown/renames.py#L38): a chain of renames in one step |
 | `AskQuery`, offered again inside the scope | [`_eval_ask`](../src/vortex_rdflib/pushdown/head.py#L299) |
 
 **Plan first, decode later.** rdflib only catches `NotImplementedError` while
@@ -114,7 +116,7 @@ probes are calls of one kind or the other, so each is a check point of its
 own. The loops between calls check it too: the pieces of a streamed join, the
 rows rdflib finishes, and the slices
 ([`_column_rows`](../src/vortex_rdflib/pushdown/relation.py#L516)) and decode chunks
-([`_yield_rows`](../src/vortex_rdflib/pushdown/solutions.py#L120)) the rows of a result
+([`_yield_rows`](../src/vortex_rdflib/pushdown/solutions.py#L131)) the rows of a result
 are read in. `token.cancel()`, from any thread, then raises
 `vortex_rdf.Cancelled` at the next of these, so a result whose rows are decoded
 as they are read stops within one decode chunk, at most 4,096 rows. It reaches
@@ -200,17 +202,18 @@ The head is what rdflib puts above a block:
 
 ## Returning solutions
 
-[`_yield_rows`](../src/vortex_rdflib/pushdown/solutions.py#L120) turns code rows into
+[`_yield_rows`](../src/vortex_rdflib/pushdown/solutions.py#L131) turns code rows into
 rdflib solutions, lazily:
 
 - It reads the rows in chunks that grow from 64 to 4096 rows
-  ([`SETTINGS.chunk_start`](../src/vortex_rdflib/settings.py#L247)), and checks the
+  ([`SETTINGS.chunk_start`](../src/vortex_rdflib/settings.py#L248)), and checks the
   query's cancel token before each one.
 - For each chunk, it decodes the codes the query's cache does not hold yet in
   one `TermDict.decode_many` call.
 - It builds each solution as a
   [`_Solution`](../src/vortex_rdflib/pushdown/solutions.py#L19), an rdflib
-  `FrozenBindings` that takes its bindings without copying them.
+  `FrozenBindings` that takes its bindings without copying them, and whose
+  `get` and `project` read them without `Mapping`'s type checks.
 
 A consumer that stops early, such as a `LIMIT` or an `EXISTS` that found a
 match, never decodes the rows it did not read. Columns are turned into Python
@@ -303,7 +306,7 @@ the join from the pattern sizes:
    vortex-rdf how many quads each pattern selects (`count_quads`). From
    vortex-rdf 0.17 on, the pattern's keep narrows the count where a bound
    subject's rows or a `secondary-by-copy` run settle the keep
-   ([`SETTINGS.kept_counts`](../src/vortex_rdflib/settings.py#L171),
+   ([`SETTINGS.kept_counts`](../src/vortex_rdflib/settings.py#L172),
    [`_counts_keep`](../src/vortex_rdflib/pushdown/matching.py#L154)). A subject
    range tests every row of a run (vortex-rdf/vortex-rdf#326), and a scan or a
    run read by reference tests the keep on each row it reaches, so those
@@ -313,7 +316,7 @@ the join from the pattern sizes:
    back. Patterns with more bound terms are counted first — the point patterns
    (a bound subject, or a pattern a secondary index serves) one at a time —
    and a count of zero ends the block before anything is matched. A pattern
-   that counts at most [`SETTINGS.probe_fanout`](../src/vortex_rdflib/settings.py#L196)
+   that counts at most [`SETTINGS.probe_fanout`](../src/vortex_rdflib/settings.py#L197)
    (100) rows marks every pattern not yet counted that shares a variable with
    it: those join after it, so planning does not count them. When one's turn
    comes, it is counted only as far as the probe-or-match decision needs,
@@ -334,7 +337,7 @@ the join from the pattern sizes:
    ranks last) and joins it in one of three ways:
    - **Probe join** ([`_probe_join`](../src/vortex_rdflib/pushdown/probes.py#L285)),
      when the relation is at least
-     [`SETTINGS.probe_fanout`](../src/vortex_rdflib/settings.py#L196) (100) times
+     [`SETTINGS.probe_fanout`](../src/vortex_rdflib/settings.py#L197) (100) times
      smaller than the pattern's count and each probe is a point lookup (a
      bound subject, or a pattern a secondary index serves:
      [`OpenFile.point_lookup`](../src/vortex_rdflib/open_file.py#L101)). The pattern is
@@ -358,7 +361,7 @@ the join from the pattern sizes:
      its run alone (a `secondary-by-copy` run's length, or a run's by
      reference of predicate or object alone), reads no row a batch could
      overlap, and is never batched
-     ([`SETTINGS.index_count_batch_min`](../src/vortex_rdflib/settings.py#L229)).
+     ([`SETTINGS.index_count_batch_min`](../src/vortex_rdflib/settings.py#L230)).
      Other point lookups batch only on a file-backed store, from 256 on. A
      batch is one `match_codes_many` call (`count_quads_many` for counts),
      which runs its probes concurrently and whose answers are pulled as the
@@ -419,7 +422,7 @@ reading a row.
 ### The pair budget
 
 A join can make as many rows as the product of its sides. The pair budget,
-[`SETTINGS.pair_budget`](../src/vortex_rdflib/settings.py#L190), bounds the pairs one
+[`SETTINGS.pair_budget`](../src/vortex_rdflib/settings.py#L191), bounds the pairs one
 join step of a BGP builds at once: 16,777,216 unless `VORTEX_RDF_PAIR_BUDGET`
 sets another value (see [Switches](#switches)). A step is guarded before it is
 built:
@@ -454,7 +457,7 @@ goes to the first of three tiers that takes it.
    when it shares exactly one variable with the relation, is gathered a piece
    at a time. The side with fewer rows is grouped on the shared variable
    (`U64Column.groups`), and the other side is fed through the groups in slices
-   of at most [`SETTINGS.piece_rows`](../src/vortex_rdflib/settings.py#L203) rows
+   of at most [`SETTINGS.piece_rows`](../src/vortex_rdflib/settings.py#L204) rows
    ([`_slices`](../src/vortex_rdflib/pushdown/relation.py#L405), `U64Column.slice`). A
    pattern that is not read yet and counts more rows than both the budget and
    the relation, or whose keep-scan came back over the budget, is not matched
@@ -485,13 +488,13 @@ goes to the first of three tiers that takes it.
    matched to decide. The patterns it was reordered around are tried again
    after it.
 3. **Let rdflib finish** (tier 3,
-   [`_finish_with_rdflib`](../src/vortex_rdflib/pushdown/solutions.py#L66)). When none
+   [`_finish_with_rdflib`](../src/vortex_rdflib/pushdown/solutions.py#L77)). When none
    of the patterns still to join fits, they stay with rdflib: for each row of
    the relation so far, rdflib's `evalBGP` joins them, the pattern with the
    fewest unbound terms first
-   ([`_most_bound_first`](../src/vortex_rdflib/pushdown/solutions.py#L86)). It reads
+   ([`_most_bound_first`](../src/vortex_rdflib/pushdown/solutions.py#L97)). It reads
    them through `Store.triples`, which reads a pattern of more than
-   [`SETTINGS.triples_chunk_rows`](../src/vortex_rdflib/settings.py#L262) (65,536) rows
+   [`SETTINGS.triples_chunk_rows`](../src/vortex_rdflib/settings.py#L263) (65,536) rows
    from vortex-rdf in chunks of that many. Tier 3 has conditions, below.
 
 ### Streamed rows
@@ -534,7 +537,7 @@ it finds one. By reference, where it binds predicate and object, it reads rows
 from the base at their ids until one passes (on vortex-rdf 0.16, its run's first
 4,096 rows), so those batch as reads by reference do. A batch of probes
 that each scan is given a lookahead of
-[`SETTINGS.scan_lookahead`](../src/vortex_rdflib/settings.py#L240) (one per core,
+[`SETTINGS.scan_lookahead`](../src/vortex_rdflib/settings.py#L241) (one per core,
 eight at most): the native layer runs at most twice that many ahead of the
 pulls ([`_probe_lookahead`](../src/vortex_rdflib/pushdown/probes.py#L94)). A batch
 of point lookups, by reference too, names no lookahead and runs under the
@@ -543,7 +546,7 @@ binding's default (twice the machine's parallelism, and at least 64).
 ### Tier 3 and the emitter
 
 rdflib extends a row only where the rows go straight to the emitter
-([`_yield_solutions`](../src/vortex_rdflib/pushdown/solutions.py#L46)). The `stream`
+([`_yield_solutions`](../src/vortex_rdflib/pushdown/solutions.py#L57)). The `stream`
 flag says so, and [`_solve_block`](../src/vortex_rdflib/pushdown/blocks.py#L75)
 hands it down to the BGP.
 [`_eval_block_node`](../src/vortex_rdflib/pushdown/blocks.py#L23) sets it;
@@ -1019,9 +1022,10 @@ two passes, and decodes only what survives:
 **Shape:** `AggregateJoin(Group(block))` with `COUNT(*)`, `COUNT(?v)` or
 `COUNT(DISTINCT ?v)`, the `SAMPLE` that rdflib adds for each `GROUP BY`
 variable, and `SUM`, `AVG`, `MIN`, `MAX` and `SAMPLE` of a variable or of an
-expression of one variable ([below](#sum-avg-min-max-and-sample)). The nodes
-above it (the `Extend` that names the results, and any `HAVING`) stay with
-rdflib and run on the rows the hook returns.
+expression of one variable ([below](#sum-avg-min-max-and-sample)). The
+`Extend` nodes above it that name the results are the hook's too
+([Renames](#renames)); a `HAVING` stays with rdflib and runs on the rows the
+hook returns.
 
 ```sparql
 SELECT ?p (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p
@@ -1068,7 +1072,7 @@ SELECT ?p (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p
   `value_counts` of the key column gives every group and its size. For
   `COUNT(DISTINCT ?v)`, each group's rows are gathered natively
   (`join_indices`, `take`, `distinct`) when there are few groups
-  ([`SETTINGS.native_groups_max`](../src/vortex_rdflib/settings.py#L252)), and read
+  ([`SETTINGS.native_groups_max`](../src/vortex_rdflib/settings.py#L253)), and read
   from the distinct (key, value) pairs otherwise. Other bodies, and every
   body with an aggregate to fold, are counted in a Python loop.
 
@@ -1211,6 +1215,57 @@ or might:
   solutions may leave unbound;
 - a conjunct whose body sees a row's binding through a `FILTER` of its own,
   which no pair of keys stands for.
+
+### Renames
+
+rdflib names an aggregate's results with one `Extend` per projected
+variable: its `AggregateJoin` binds `__agg_1__`, `__agg_2__`, …, and each
+`Extend` copies one of them into its name.
+
+```sparql
+SELECT ?g (COUNT(?s) AS ?n) WHERE { ?s <group> ?g } GROUP BY ?g
+```
+
+```text
+Project(?g ?n)
+└─ Extend(?n := __agg_1__)
+   └─ Extend(?g := __agg_2__)
+      └─ AggregateJoin
+```
+
+rdflib's `evalExtend` copies the whole solution twice per step, `forget`
+then `merge`, through `FrozenBindings`' `Mapping` methods, which type-check
+every key. [`_eval_renames`](../src/vortex_rdflib/pushdown/renames.py#L38)
+takes the chain from the top `Extend` down, as long as each expression is a
+variable in its `Extend`'s `_vars`, the variables its pattern may bind
+([`_chain`](../src/vortex_rdflib/pushdown/renames.py#L49)). It copies each
+solution of the node below once, with every rename applied in rdflib's order
+([`_renamed`](../src/vortex_rdflib/pushdown/renames.py#L66)). The node below
+goes through rdflib's `evalPart`, which offers it to the hook again: the
+aggregate is still the hook's, or rdflib's where the hook leaves it to
+rdflib.
+
+The copy is the one rdflib's steps make. With the source in `_vars`,
+`forget` keeps it, so each step:
+
+- binds the target to the source's binding in the solution, including the
+  `None` rdflib carries for a group key that no row binds;
+- else binds it to the source's value in the query's `initBindings`, where
+  `FrozenBindings` looks next;
+- else leaves the solution as it is.
+
+The copy keeps every variable, the `__agg_n__` ones too: an `ORDER BY` on an
+aggregate reads them above the renames. A `BIND(?x AS ?y)` whose pattern
+binds `?x` is a chain of one rename. An `Extend` whose expression is
+anything else ends the chain, and so does a variable its pattern does not
+bind, which `forget` may drop. rdflib evaluates that `Extend`, and offers the
+hook the node below it again.
+
+The renamed solutions are `_Solution`s, so rdflib's `Project` copies each one
+once more straight from its dict. The trace reports each chain as
+`renames_complete`: how many renames it applied, and to how many solutions.
+Each sub-SELECT of BSBM's Business Intelligence queries 3, 5 and 7 is such a
+chain over thousands of groups.
 
 ## OPTIONAL, MINUS and group joins
 
@@ -1752,7 +1807,7 @@ When rdflib evaluates a `Graph` node itself (with
 `VORTEX_RDF_PUSHDOWN_OPS=bgp`, for example), it changes `solution.ctx.graph`
 while it yields rows. The hook then gives each solution its own context, so
 that change cannot leak into later rows
-([`_pushed_graph`](../src/vortex_rdflib/pushdown/solutions.py#L106)).
+([`_pushed_graph`](../src/vortex_rdflib/pushdown/solutions.py#L117)).
 
 ## Caches and lifetimes
 
@@ -1764,9 +1819,9 @@ live in the query's scope, as do the solutions of each sub-SELECT, one set
 per active graph, and the table of each that is a leaf of a block, made in a
 context that binds none of its variables
 ([Sub-SELECTs and joins over solutions](#sub-selects-and-joins-over-solutions)). That scope is a `ContextVar`:
-[`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L104) opens it when rdflib
+[`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L105) opens it when rdflib
 offers the query node, and it stays current around each step of a lazy result
-([`_scoped_iterator`](../src/vortex_rdflib/pushdown/hook.py#L173)). It is dropped
+([`_scoped_iterator`](../src/vortex_rdflib/pushdown/hook.py#L174)). It is dropped
 when the last solution is produced, or when the result is closed or
 garbage-collected. The scope holds the query's cancel token too
 (`QueryScope.cancel`), copied from the token current when the query starts, so
@@ -1818,7 +1873,7 @@ Every variable is read in [`settings.py`](../src/vortex_rdflib/settings.py),
 which says when, by one parser per kind of value: an on/off switch takes `1`,
 `true`, `yes` or `on`, and `0`, `false`, `no` or `off`; a size takes an
 integer in ASCII digits. Nothing is read on import. Each time a store is constructed or the
-hook registered, [`apply_switches`](../src/vortex_rdflib/settings.py#L303)
+hook registered, [`apply_switches`](../src/vortex_rdflib/settings.py#L304)
 reads every switch but the trace — the README lists the ablation and debugging
 ones too — before it changes any setting; each moves a setting away from its
 default and never back, and a value it refuses raises `ValueError` naming the
@@ -1828,7 +1883,7 @@ the trace is kept on the query's scope
 step of its result, in whatever thread reads it, are one trace, numbered
 from 1. From Python,
 `register_sparql_pushdown()` and
-[`unregister_sparql_pushdown`](../src/vortex_rdflib/pushdown/hook.py#L56) turn
+[`unregister_sparql_pushdown`](../src/vortex_rdflib/pushdown/hook.py#L57) turn
 the hook on and off, and every setting the planner decides by — the pair
 budget, the probe fan-out, batch and chunk sizes, the filter routes — is a
 field of `vortex_rdflib.settings.SETTINGS`, read when each decision is made.
@@ -1880,6 +1935,15 @@ shapes under
   and values of several types. It checks in the trace that each is folded
   per key row, with the rows and pairs it reports for BSBM's query 4, and
   that the shapes the fold leaves alone make the product.
+- [`tests/pushdown/test_pushdown_renames.py`](../tests/pushdown/test_pushdown_renames.py)
+  checks [Renames](#renames): each shape against the hook's answer with the
+  renames left to rdflib (grouped, ungrouped, with `HAVING`, `ORDER BY`,
+  `DISTINCT`, an unbound group key, an aggregate that errs, a sub-SELECT,
+  named graphs and a `BIND`, file-backed and in memory) and against
+  Oxigraph's; that rdflib's `evalExtend` runs none of the renames, and only
+  the `Extend` that is no rename; that each chain is one step; that
+  `initBindings` answer as they do through rdflib's renames; and that a
+  solution projects as `FrozenBindings` does.
 - [`tests/pushdown/test_pushdown_optional.py`](../tests/pushdown/test_pushdown_optional.py)
   checks the `OPTIONAL` shapes rdflib answers against the specification (a
   `VALUES` table on the left, an `UNDEF` in it, a condition reading a left
@@ -1970,7 +2034,8 @@ shapes under
 
 ## What stays with rdflib
 
-- `UNION`, `BIND` and `SERVICE`. rdflib evaluates these nodes and offers the
+- `UNION`, `SERVICE`, and a `BIND` of anything but a variable its pattern
+  binds ([Renames](#renames)). rdflib evaluates these nodes and offers the
   nodes below them to the hook, so each `UNION` branch is still pushed down,
   and a `UNION` of BGPs, each under `BIND`s or none, on the right of a join
   is narrowed to the left side's keys, a lazy join's a batch of left rows at

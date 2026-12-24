@@ -52,6 +52,7 @@ ALL_OPS = frozenset(
         "Distinct",
         "OrderBy",
         "AggregateJoin",
+        "Extend",
         "AskQuery",
     }
 )

@@ -17,13 +17,18 @@ from .relation import Relation
 
 
 class _Solution(FrozenBindings):
-    """The ``FrozenBindings`` the pushdown yields, with a direct ``get``.
+    """The ``FrozenBindings`` the pushdown yields, with a direct ``get`` and
+    ``project``.
 
     rdflib's ``ResultRow`` reads every projected variable of every solution
-    through ``get``, which ``Mapping`` routes through ``__getitem__`` and its
-    type checks. A solution here only ever binds variable-like keys to
-    terms, never to ``None``, so a hit in its own bindings is the answer
-    ``__getitem__`` would give; anything else takes rdflib's own path.
+    through ``get``, and its ``Project`` copies every solution through
+    ``items()``; ``Mapping`` routes both through ``__getitem__`` and its type
+    checks. A solution here only ever binds variable-like keys, which
+    ``__getitem__`` answers from the solution's own bindings, as ``get`` and
+    ``project`` read them. One decoded from codes binds each to a term,
+    never to ``None``; one renamed from rdflib's solutions (:mod:`.renames`)
+    binds ``None`` where rdflib does. ``get`` leaves a miss, and a ``None``,
+    to rdflib's own path.
     """
 
     def get(self, key, default=None):
@@ -31,6 +36,12 @@ class _Solution(FrozenBindings):
         if value is not None:
             return value
         return FrozenBindings.get(self, key, default)
+
+    def project(self, vars) -> "_Solution":
+        """The bindings of ``vars`` among its own, in their order, as
+        ``FrozenBindings.project`` keeps them: ``initBindings`` play no
+        part."""
+        return _solution(self.ctx, {var: term for var, term in self._d.items() if var in vars})
 
 
 def _solution(ctx, bindings: dict) -> _Solution:
