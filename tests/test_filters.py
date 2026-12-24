@@ -242,6 +242,20 @@ def test_a_derived_value_is_keyed_by_its_expression_alone():
     assert derived[0].key != filters.exprs.value_key(other, W)
 
 
+def test_an_operand_without_a_hashable_key_is_computed_in_place():
+    """A subexpression whose key holds a leaf that does not hash, which
+    the query's tables cannot be keyed by, is not compiled apart: the
+    predicate computes it from the view, as it does every other operand."""
+    expr = filter_expr("STR(?v) = ?w")
+    dict.__getitem__(expr, "expr")["note"] = {"not": "hashable"}
+    derived: list = []
+    predicate = filters.compiler.compile_fast(expr, (V, W), {}, derived)
+    assert predicate is not None
+    assert derived == []
+    env = (parse_spelling('"a"'), parse_spelling('"a"'))
+    assert predicate(env) is True
+
+
 def test_a_literal_is_parsed_once_however_often_it_is_compared(monkeypatch):
     """A term view keeps the number its lexical form reads as, or that it
     reads as none: a stored literal a FILTER compares on many rows, and the

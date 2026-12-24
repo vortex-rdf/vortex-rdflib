@@ -160,8 +160,13 @@ def _derive(node, var, slots: _Slots, consts: dict):
     """``node``, an operand of the one variable ``var``, compiled apart
     (:class:`Derived`): its value is read from the env past the variables'
     views where the caller puts it there, and computed otherwise. Two
-    operands of one key and one variable share one place."""
+    operands of one key and one variable share one place. One whose key
+    does not hash, which no table can be keyed by, is compiled in place."""
     index, key = slots[var], exprs.value_key(node, var)
+    try:
+        hash(key)
+    except TypeError:
+        return _compile_node(node, slots, consts)
     derived = slots.derived
     at = next(
         (slots.width + k for k, d in enumerate(derived) if d.index == index and d.key == key),
