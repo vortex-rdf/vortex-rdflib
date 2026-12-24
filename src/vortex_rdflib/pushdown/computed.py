@@ -18,7 +18,7 @@ from rdflib.plugins.sparql.evalutils import _eval
 from rdflib.plugins.sparql.sparql import FrozenBindings, SPARQLError
 from rdflib.term import Literal, URIRef
 
-from .. import filters
+from .. import filters, query_scope
 from ..filters import compiler, exprs, values
 from ..filters.values import ERROR, UNKNOWN
 from ..nodes import field
@@ -50,9 +50,24 @@ def plan(expr) -> Computed | None:
     is not a number stays rdflib's, as does one outside the fast route (or
     with it switched off, ``VORTEX_RDF_FILTER_FAST=0``), one that draws anew
     on each call (``RAND()``), which the fast route would fold once, and one
-    that holds an ``EXISTS``."""
+    that holds an ``EXISTS``.
+
+    Each expression is planned once per query (``QueryScope.plans``):
+    rdflib offers a pattern's ``Extend`` to the hook again for each row it
+    evaluates the pattern for, as it does a ``FILTER EXISTS`` body."""
     if not SETTINGS.fast_filters or not _numeric(expr):
         return None
+    scope = query_scope.current()
+    if scope is None:
+        return _planned(expr)
+    entry = scope.plans.get(id(expr))
+    if entry is None or entry[0] is not expr:
+        entry = scope.plans[id(expr)] = (expr, _planned(expr))
+    return entry[1]
+
+
+def _planned(expr) -> Computed | None:
+    """:func:`plan`'s answer for a number-valued ``expr``."""
     if exprs.is_impure(expr) or exprs.has_exists(expr):
         return None
     variables = tuple(exprs.expr_vars(expr))

@@ -13,6 +13,8 @@ from tests.support import captured_trace
 from vortex_rdf import serialize_rdf
 
 from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
+from vortex_rdflib.filters import compiler
+from vortex_rdflib.pushdown import hook
 from vortex_rdflib.pushdown.solutions import _Solution, _solution
 from vortex_rdflib.settings import ALL_OPS, SETTINGS
 
@@ -214,6 +216,29 @@ def test_computed_numbers_follow_the_fast_route_switch(quads_file, rdflib_extend
     monkeypatch.setattr(SETTINGS, "fast_filters", False)
     _rows(_dataset(quads_file), COMPUTED["bind-over-a-pattern"])
     assert rdflib_extends == ["twice"]
+
+
+def test_a_number_rdflib_extends_per_row_is_compiled_once(quads_file, monkeypatch):
+    """rdflib evaluates a ``FILTER EXISTS`` pattern once per row, offering
+    its ``Extend`` to the hook each time: the computed number is compiled
+    once for the query, not once per row."""
+    offered, compiled = [], []
+    handle, compile_value = hook._HANDLERS["Extend"], compiler.compile_value
+    monkeypatch.setitem(
+        hook._HANDLERS,
+        "Extend",
+        lambda ctx, store, part: offered.append(part) or handle(ctx, store, part),
+    )
+    monkeypatch.setattr(
+        compiler,
+        "compile_value",
+        lambda expr, *rest: compiled.append(expr) or compile_value(expr, *rest),
+    )
+    sparql = """SELECT ?r WHERE { ?r :rating ?rating
+        FILTER EXISTS { ?r :rating ?v BIND(?v + 1 AS ?y) FILTER(?y > 3) } }"""
+    assert _rows(_dataset(quads_file), sparql) == [(f"<{EX}r{i}>",) for i in (1, 2, 3)]
+    assert len(offered) == 5
+    assert len(compiled) == 1
 
 
 def test_each_chain_is_one_step(quads_file, monkeypatch, capsys):

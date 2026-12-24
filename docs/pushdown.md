@@ -1211,7 +1211,10 @@ as the step before leaves it, where rdflib's `forget` keeps it, and from
 `initBindings` otherwise; the value is bound, or the solution left as it is
 where it errs. A value is worked out once per distinct tuple of the terms it
 reads, from a bounded memo, and one the fast route leaves to rdflib is
-rdflib's `_eval`, for that solution.
+rdflib's `_eval`, for that solution. The expression is compiled once per
+query (`QueryScope.plans`), although rdflib offers its `Extend` again for
+each row of a pattern it evaluates per row, as it does a `FILTER EXISTS`
+body.
 
 An `Extend` whose expression is anything else ends the chain, and so does a
 variable its pattern does not bind, which `forget` may drop. rdflib evaluates
@@ -1672,7 +1675,7 @@ SELECT ?product (xsd:float(?now) / ?before AS ?ratio) {
 ```
 
 The head evaluates each computed key on the value layer
-([`OverRows.results`](../src/vortex_rdflib/pushdown/computed.py#L115)): once
+([`OverRows.results`](../src/vortex_rdflib/pushdown/computed.py#L130)): once
 per distinct tuple of the codes it reads, each code parsed into a term view
 once, its variables read as rdflib's evaluator reads them. The values are
 ranked once ([`_rank_results`](../src/vortex_rdflib/pushdown/head.py#L384)):
