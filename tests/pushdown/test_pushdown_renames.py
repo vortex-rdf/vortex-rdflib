@@ -198,6 +198,24 @@ def test_rdflib_evaluates_only_what_is_no_rename(quads_file, rdflib_extends, nam
     assert rdflib_extends == evaluated
 
 
+def test_a_number_that_draws_anew_is_drawn_per_solution(quads_file, rdflib_extends):
+    """``RAND()`` draws a new number for each solution, which the fast
+    route, folding the call once, would not: rdflib evaluates the
+    ``Extend``."""
+    sparql = "SELECT ?r ?x WHERE { ?r :rating ?rating BIND(RAND() + 1 AS ?x) }"
+    rows = _rows(_dataset(quads_file), sparql)
+    assert len({x for _, x in rows}) == len(rows) > 1
+    assert rdflib_extends == ["x"]
+
+
+def test_computed_numbers_follow_the_fast_route_switch(quads_file, rdflib_extends, monkeypatch):
+    """With the fast route switched off (``VORTEX_RDF_FILTER_FAST=0``),
+    rdflib evaluates a computed number."""
+    monkeypatch.setattr(SETTINGS, "fast_filters", False)
+    _rows(_dataset(quads_file), COMPUTED["bind-over-a-pattern"])
+    assert rdflib_extends == ["twice"]
+
+
 def test_each_chain_is_one_step(quads_file, monkeypatch, capsys):
     """The trace reports each chain once, with its renames, its computed
     numbers and the solutions it extended: the group key and the count of

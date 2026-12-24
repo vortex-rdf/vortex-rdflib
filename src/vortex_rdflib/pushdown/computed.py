@@ -18,6 +18,7 @@ from rdflib.term import Literal, URIRef
 from ..filters import compiler, exprs, values
 from ..filters.values import ERROR, UNKNOWN
 from ..nodes import field
+from ..settings import SETTINGS
 
 _XSD = "http://www.w3.org/2001/XMLSchema#"
 
@@ -41,8 +42,13 @@ class Computed:
 
 def plan(expr) -> Computed | None:
     """``expr`` as a computed number, or ``None``: an expression whose value
-    is not a number, or one outside the fast route, stays rdflib's."""
-    if not _numeric(expr):
+    is not a number stays rdflib's, as does one outside the fast route (or
+    with it switched off, ``VORTEX_RDF_FILTER_FAST=0``), one that draws anew
+    on each call (``RAND()``), which the fast route would fold once, and one
+    that holds an ``EXISTS``."""
+    if not SETTINGS.fast_filters or not _numeric(expr):
+        return None
+    if exprs.is_impure(expr) or exprs.has_exists(expr):
         return None
     variables = tuple(exprs.expr_vars(expr))
     value = compiler.compile_value(expr, variables, {})
