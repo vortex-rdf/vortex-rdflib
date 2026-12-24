@@ -1,15 +1,17 @@
 """Blocks: a subtree of the algebra solved into one code-space relation
 (:func:`_solve_block`) — a BGP, a FILTER over a block, a group join, an
-OPTIONAL, a MINUS, a VALUES table, a GRAPH, each a typed block
-(:mod:`.algebra`) with its solver (:data:`_SOLVERS`) — and the handlers of
-the nodes that are blocks.
+OPTIONAL, a MINUS, a VALUES table, a sub-SELECT beside a group, a GRAPH,
+each a typed block (:mod:`.algebra`) with its solver (:data:`_SOLVERS`) —
+and the handlers of the nodes that are blocks.
 """
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 
-from .. import boundary, filters, trace
+from rdflib.plugins.sparql.evaluate import evalPart
+
+from .. import boundary, filters, query_scope, trace
 from ..terms import canonical_spelling, unparseable_iri
 from . import algebra, bgp, matching, planner, probes, relation, solutions
 from .algebra import Block
@@ -157,6 +159,49 @@ def _solve_values(ctx, store, node: algebra.Values, frame: _Frame) -> Relation:
     schema = tuple(variables[i] for i in positions)
     nullable = frozenset(v for i, v in enumerate(schema) if any(row[i] is None for row in rows))
     return Relation(schema, None, rows, len(rows), nullable)
+
+
+def _solve_subselect(ctx, store, node: algebra.SubSelect, frame: _Frame) -> Relation:
+    """A sub-SELECT beside a group, as the VALUES table of its solutions
+    (:func:`_solve_values`), duplicates kept: rdflib's ``evalPart`` of its
+    ``ToMultiSet`` node, which the hook answers with the solutions solved
+    once per query and active graph, on their own, that are compatible with
+    the context's bindings of the variables it projects
+    (``subselect._eval_multiset``). They are the active graph's, so a block
+    that scopes the sub-SELECT to another graph is left to rdflib: an EXISTS
+    body under a ``GRAPH`` (``algebra.block`` takes no ``GRAPH`` over a
+    sub-SELECT). Nothing a FILTER pushes down reaches the table: every
+    variable it projects may be unbound (``algebra.SubSelect``).
+
+    Where the context binds none of those variables, the table is made once
+    per query and active graph (``QueryScope.tables``): a join key the
+    solutions leave unbound refuses the block only once they are solved,
+    and the hook then tries again at each node rdflib offers it — the head,
+    a FILTER, each join. Under a context that binds one, as rdflib's
+    OPTIONAL makes for each left row, the table is that binding's, made
+    each time."""
+    if frame.scope != algebra._active_scope(ctx, store):
+        raise NotImplementedError
+    variables = node.vars
+    scope, tables = query_scope.current(), None
+    if scope is not None and not any(
+        ctx[var] is not None or var in frame.pushed.per_var for var in variables
+    ):
+        tables = scope.tables
+    key = (id(node.part), frame.scope)
+    if tables is not None:
+        made = tables.get(key)
+        if isinstance(made, tuple) and made[0] is node.part:
+            _, schema, rows, nullable = made
+            return Relation(schema, None, list(rows), len(rows), nullable)
+    solved = tuple(
+        [tuple([solution.get(var) for var in variables]) for solution in evalPart(ctx, node.part)]
+    )
+    table = algebra.Values(variables, variables, node.nullable, solved)
+    rel = _solve_values(ctx, store, table, frame)
+    if tables is not None:
+        tables[key] = (node.part, rel.schema, tuple(relation._rows_of(rel)), rel.nullable)
+    return rel
 
 
 def _constant_codes(store, terms: list) -> list:
@@ -846,5 +891,6 @@ _SOLVERS: dict[type[Block], Callable[..., Relation]] = {
     algebra.LeftJoin: _solve_left_join,
     algebra.Minus: _solve_minus,
     algebra.Values: _solve_values,
+    algebra.SubSelect: _solve_subselect,
     algebra.Graph: _solve_graph,
 }

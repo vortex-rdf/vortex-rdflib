@@ -19,26 +19,21 @@ a sub-SELECT evaluated once is streamed, and they are kept only once read to
 their end (:meth:`_Solved.streamed`); a later evaluation reads them kept
 (:meth:`_Solved.compatible`), or solves the sub-SELECT whole when the first
 was left before its end.
+
+A sub-SELECT beside a group is a leaf of the block the group is
+(``algebra.SubSelect``): the block solver evaluates its ``ToMultiSet`` node
+through ``evalPart``, which reaches :func:`_eval_multiset`, and joins the
+solutions as a VALUES table (``blocks._solve_subselect``).
 """
 
 from collections.abc import Iterator
 
 from rdflib.plugins.sparql.evaluate import evalPart
 from rdflib.plugins.sparql.sparql import Bindings
-from rdflib.term import Variable
 
 from .. import query_scope, trace
-from ..nodes import field, term_class
-from . import blocks, solutions
-
-
-def is_subselect(node) -> bool:
-    """Whether an algebra node is a sub-SELECT: a ``ToMultiSet`` over
-    anything but a VALUES table."""
-    return (
-        getattr(node, "name", None) == "ToMultiSet"
-        and getattr(field(node, "p"), "name", None) != "values"
-    )
+from ..nodes import field
+from . import algebra, blocks, solutions
 
 
 def _eval_multiset(ctx, store, part):
@@ -55,7 +50,7 @@ def _eval_multiset(ctx, store, part):
     inner = field(part, "p")
     if getattr(inner, "name", None) == "values":
         return blocks._eval_block_node(ctx, store, part)
-    projected = _projected(inner)
+    projected = algebra._projected(inner)
     if projected is None:
         raise NotImplementedError
     scope = query_scope.current()
@@ -68,20 +63,6 @@ def _eval_multiset(ctx, store, part):
     if solved.rows is None:
         solved.solve(ctx)
     return solved.compatible(ctx, projected)
-
-
-def _projected(node) -> tuple | None:
-    """The variables a sub-SELECT projects: its ``Project``'s, which rdflib
-    wraps in a ``Distinct`` or a ``Reduced`` and then a ``Slice``; ``None``
-    for another shape."""
-    if getattr(node, "name", None) == "Slice":
-        node = field(node, "p")
-    if getattr(node, "name", None) in ("Distinct", "Reduced"):
-        node = field(node, "p")
-    if getattr(node, "name", None) != "Project":
-        return None
-    pv = field(node, "PV")
-    return (pv,) if term_class(pv) is Variable else tuple(pv)
 
 
 def _alone(ctx):

@@ -226,13 +226,36 @@ def _lazy_joins(monkeypatch) -> list:
     return joins
 
 
-def test_a_lazy_join_into_a_sub_select_is_hash_joined(quads_file, monkeypatch, capsys):
-    """Neither side is a block, so the join is the hook's: both sides solved
-    once and hash-joined, rdflib's lazy join never run."""
+def test_a_lazy_join_into_a_sub_select_is_a_block(quads_file, monkeypatch, capsys):
+    """The sub-SELECT is a leaf of the block, the table of its solutions
+    (vortex-rdflib#63): solved once and joined there, rdflib's lazy join
+    never run."""
     lazy_joins = _lazy_joins(monkeypatch)
     dataset = _dataset(quads_file)
     _traced(monkeypatch, capsys)
     _rows(dataset, SPEC_SHAPES["private-variables"])
+    trace = captured_trace(capsys)
+    assert [event for event in trace if event["event"] == "join_over_solutions"] == []
+    leaves = [
+        event["rows"]
+        for event in trace
+        if event["event"] == "block_operator_complete" and event["operator"] == "SubSelect"
+    ]
+    assert leaves == [2]  # the average price of each of the two products
+    assert lazy_joins == []
+
+
+def test_a_lazy_join_into_a_sub_select_is_hash_joined(quads_file, monkeypatch, capsys):
+    """A left side the block solver declines (a BIND) makes the join the
+    hook's: both sides solved once and hash-joined, rdflib's lazy join never
+    run."""
+    lazy_joins = _lazy_joins(monkeypatch)
+    dataset = _dataset(quads_file)
+    _traced(monkeypatch, capsys)
+    sparql = f"""SELECT ?offer ?avg ?one WHERE {{
+        ?offer <http://ex/product> ?product ; <http://ex/price> ?price BIND(1 AS ?one)
+        {_AVERAGE} }}"""
+    assert _rows(dataset, sparql) == oracle.query_rows(DATA, sparql)
     trace = captured_trace(capsys)
     joined = [event for event in trace if event["event"] == "join_over_solutions"]
     assert [(event["lazy"], event["right_node"]) for event in joined] == [(True, "ToMultiSet")]
