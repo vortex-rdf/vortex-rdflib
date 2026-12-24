@@ -38,22 +38,26 @@ class Derived(NamedTuple):
     """An operand of a conjunct compiled apart (:func:`compile_fast`): a
     largest subexpression that reads one of the conjunct's variables and no
     other variable. ``index`` is that variable's place in the env, ``key``
-    the subexpression's :func:`~.exprs.value_key`, and ``value`` its value
-    over the env, as :func:`compile_value` answers (a term view, ``ERROR`` or
-    ``UNKNOWN``), reading ``env[index]`` alone."""
+    the subexpression's :func:`~.exprs.value_key`, ``value`` its value for
+    the one-tuple of that variable's view (``(view,) -> value``, as
+    :func:`compile_value` answers: a term view, ``ERROR`` or ``UNKNOWN``),
+    and ``viewed`` whether the predicate reads the view elsewhere too: where
+    no operand does, an env that carries the operands' values needs no view
+    at ``index``."""
 
     index: int
     key: tuple
     value: Callable
+    viewed: bool = True
 
 
 class _Slots(dict):
     """The env index of each variable of a conjunct (the dict) and, while its
-    operands of one variable are compiled apart, their list (``derived``) and
+    operands of one variable are compiled apart, their list (``derived``),
     the number of variables (``width``), past which the env carries their
-    values."""
+    values, and the indexes of the variables read otherwise (``viewed``)."""
 
-    __slots__ = ("derived", "width")
+    __slots__ = ("derived", "width", "viewed")
 
 
 def _const(value):
@@ -131,6 +135,8 @@ def _compile(node, slots: dict, consts: dict):
     if var_like(node):
         if node in slots:
             index = slots[node]
+            if type(slots) is _Slots:
+                slots.viewed.add(index)
             return lambda env: env[index]
         term = consts.get(node)
         return _const(None if term is None else _view(term))
@@ -162,17 +168,18 @@ def _derive(node, var, slots: _Slots, consts: dict):
         None,
     )
     if at is None:
-        # Compiled over a plain dict: nothing inside it is compiled apart.
-        inner = _compile_node(node, dict(slots), consts)
+        # Over the variable's view alone, a plain dict: nothing inside it is
+        # compiled apart.
+        inner = _compile_node(node, {var: 0}, consts)
 
-        def value(env):
-            return _as_term(inner(env))
+        def value(alone):
+            return _as_term(inner(alone))
 
         at = slots.width + len(derived)
         derived.append(Derived(index, key, value))
     else:
         value = derived[at - slots.width].value
-    return lambda env: env[at] if len(env) > at else value(env)
+    return lambda env: env[at] if len(env) > at else value((env[index],))
 
 
 def _compile_node(node, slots: dict, consts: dict):
@@ -471,17 +478,18 @@ def compile_fast(
     ``derived`` (:class:`Derived`): the predicate reads that operand's
     value from the env past the variables' views, where the caller puts it
     — once per term, as ``filters`` does per code — and computes it where
-    the env stops at the views."""
+    the env stops at the views. A variable only such operands read needs no
+    view in an env that carries their values."""
     slots: dict = {v: i for i, v in enumerate(variables)}
     if derived is not None and sum(v in slots for v in exprs.expr_vars(expr)) > 1:
         slots = _Slots(slots)
-        slots.derived, slots.width = [], len(variables)
+        slots.derived, slots.width, slots.viewed = [], len(variables), set()
     try:
         node = _compile(expr, slots, consts)
     except _NotFast:
         return None
     if type(slots) is _Slots and derived is not None:
-        derived.extend(slots.derived)
+        derived.extend(d._replace(viewed=d.index in slots.viewed) for d in slots.derived)
 
     def predicate(env):
         r = values.truth(node(env))

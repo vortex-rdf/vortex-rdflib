@@ -13,7 +13,7 @@ from rdflib import Graph, Literal, URIRef
 from rdflib.namespace import XSD
 from tests.support import run, store_file, trace_events, typed
 
-from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
+from vortex_rdflib import VortexRdflibStore, filters, register_sparql_pushdown
 from vortex_rdflib.filters import values
 from vortex_rdflib.settings import SETTINGS
 
@@ -409,9 +409,10 @@ def test_average_of_casts_per_group(tmp_path, capsys, monkeypatch):
 def test_a_filter_reads_the_values_its_average_read(tmp_path, monkeypatch):
     """BSBM BI Q8: each product's offers cheaper than its average price. The
     FILTER's cast of ``?price`` is the AVG's argument, so the FILTER reads
-    the value the AVG computed at each price code; and it keeps each
-    average's number, reading it once, not once per row. The query parses
-    each price and each average once. The answer is Oxigraph's."""
+    the value the AVG computed at each price code, without the price's
+    spelling; and it keeps each average's number, reading it once, not once
+    per row. The query decodes each price once, for the AVG, and parses each
+    price and each average once. The answer is Oxigraph's."""
     usd = "http://ex.org/USD"
     lines, prices = [], []
     for i in range(60):
@@ -437,8 +438,12 @@ def test_a_filter_reads_the_values_its_average_read(tmp_path, monkeypatch):
     monkeypatch.setattr(
         values, "_parsed_number", lambda dt, lex: parsed.append(lex) or original(dt, lex)
     )
+    spelled: list = []
+    read = filters.parse_spelling
+    monkeypatch.setattr(filters, "parse_spelling", lambda s: spelled.append(s) or read(s))
     rows = run(graph, PREFIXES + sparql)
     assert sorted(parsed) == sorted([*set(prices), *averages])
+    assert sorted(spelled) == sorted(f'"{price}"^^<{usd}>' for price in set(prices))
     store = pyoxigraph.Store()
     store.load("".join(lines).encode(), pyoxigraph.RdfFormat.N_TRIPLES)
     solutions = store.query(PREFIXES + sparql)

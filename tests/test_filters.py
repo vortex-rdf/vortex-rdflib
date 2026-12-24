@@ -191,36 +191,41 @@ def test_a_derived_value_answers_as_its_subexpression(sparql_expr):
     """A subexpression of one of a conjunct's variables is compiled apart
     (``derived``): the predicate answers alike whether the caller puts that
     subexpression's value in the env, past the variables' views, or leaves
-    the predicate to compute it."""
+    the predicate to compute it; and where the caller puts the values, it
+    needs no view of a variable only such subexpressions read."""
     expr = filter_expr(sparql_expr)
     derived: list = []
     predicate = filters.compiler.compile_fast(expr, (V, W), {}, derived)
     assert predicate is not None
+    unviewed = {d.index for d in derived if not d.viewed}
     views = {s: None if s is None else parse_spelling(s) for s in SPELLINGS}
     for left in SPELLINGS:
         for right in SPELLINGS:
             env = (views[left], views[right])
-            supplied = env + tuple(d.value(env) for d in derived)
+            supplied = tuple(None if i in unviewed else view for i, view in enumerate(env))
+            supplied += tuple(d.value((env[d.index],)) for d in derived)
             assert predicate(supplied) == predicate(env), (sparql_expr, left, right)
 
 
 @pytest.mark.parametrize(
-    ("sparql_expr", "indexes"),
+    ("sparql_expr", "operands"),
     [
-        ("xsd:float(xsd:string(?v)) < ?w", [0]),
-        ("?v - 1 > ?w", [0]),
-        ("?v < ?w + 120 && ?v > ?w - 120", [1, 1]),
-        ("datatype(?v) = datatype(?w)", [0, 1]),
+        ("xsd:float(xsd:string(?v)) < ?w", [(0, False)]),
+        ("?v - 1 > ?w", [(0, False)]),
+        ("?v < ?w + 120 && ?v > ?w - 120", [(1, False), (1, False)]),
+        ("datatype(?v) = datatype(?w)", [(0, False), (1, False)]),
+        ("?v - 1 > ?w || ?v = ?w", [(0, True)]),  # ?v is read itself too
         ("?v < ?w", []),  # a variable is its view already
         ("?v + ?w > 10", []),  # an operand of both
     ],
 )
-def test_the_operands_of_one_variable_are_derived(sparql_expr, indexes):
+def test_the_operands_of_one_variable_are_derived(sparql_expr, operands):
     """The subexpressions a conjunct compiles apart: each largest one that
-    reads one of its variables and nothing else the row binds."""
+    reads one of its variables and nothing else the row binds, with whether
+    the predicate reads that variable's view elsewhere too."""
     derived: list = []
     assert filters.compiler.compile_fast(filter_expr(sparql_expr), (V, W), {}, derived)
-    assert [d.index for d in derived] == indexes
+    assert [(d.index, d.viewed) for d in derived] == operands
 
 
 def test_a_derived_value_is_keyed_by_its_expression_alone():
