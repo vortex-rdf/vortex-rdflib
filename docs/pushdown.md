@@ -87,7 +87,7 @@ current around each of its steps
 | `Join` | [`_eval_join`](../src/vortex_rdflib/pushdown/solution_joins.py#L52): a block, else the join of its sides' solutions |
 | `ToMultiSet` | [`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L39): a `VALUES` table as a block, a sub-SELECT from its solutions |
 | `Project`, `Slice`, `Distinct`, `OrderBy` | [`_eval_head`](../src/vortex_rdflib/pushdown/head.py#L72) |
-| `AggregateJoin` | [`_eval_aggregate`](../src/vortex_rdflib/pushdown/aggregate.py#L32) |
+| `AggregateJoin` | [`_eval_aggregate`](../src/vortex_rdflib/pushdown/aggregate.py#L33) |
 | `Extend` | [`_eval_renames`](../src/vortex_rdflib/pushdown/renames.py#L38): a chain of renames in one step |
 | `AskQuery`, offered again inside the scope | [`_eval_ask`](../src/vortex_rdflib/pushdown/head.py#L299) |
 
@@ -805,7 +805,7 @@ route writes the one rdflib writes (`1.5 + 4.5` is `"6.0"^^xsd:decimal`), and
 
 The seven XSD casts rdflib's evaluator registers, `xsd:string`, `xsd:float`,
 `xsd:double`, `xsd:decimal`, `xsd:integer`, `xsd:boolean` and `xsd:dateTime`
-(§17.5), are XPath's casts ([`cast`](../src/vortex_rdflib/filters/values.py#L752)).
+(§17.5), are XPath's casts ([`cast`](../src/vortex_rdflib/filters/values.py#L831)).
 That holds while rdflib's own cast (`default_cast`) is the function registered
 under the IRI: a function an application registers there instead keeps the
 generic route, which calls it.
@@ -1031,7 +1031,7 @@ hook returns.
 SELECT ?p (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p
 ```
 
-[`_eval_aggregate`](../src/vortex_rdflib/pushdown/aggregate.py#L32) has four paths:
+[`_eval_aggregate`](../src/vortex_rdflib/pushdown/aggregate.py#L33) has four paths:
 
 - **One pattern, no `GROUP BY`, COUNTs only:** a `COUNT(*)` or `COUNT(?v)`
   is a single `count_quads` call
@@ -1066,9 +1066,9 @@ SELECT ?p (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p
   aggregate folds, each row of the first side folds the other side into its
   group, and the pairs are never made ([below](#cross-products)).
 - **Otherwise** the block is solved and counted on codes
-  ([`_aggregate_rows`](../src/vortex_rdflib/pushdown/aggregate.py#L309)). A columnar body
+  ([`_aggregate_rows`](../src/vortex_rdflib/pushdown/aggregate.py#L306)). A columnar body
   grouped by at most one variable is counted one column at a time
-  ([`_columnar_groups`](../src/vortex_rdflib/pushdown/aggregate.py#L694)): the native
+  ([`_columnar_groups`](../src/vortex_rdflib/pushdown/aggregate.py#L934)): the native
   `value_counts` of the key column gives every group and its size. For
   `COUNT(DISTINCT ?v)`, each group's rows are gathered natively
   (`join_indices`, `take`, `distinct`) when there are few groups
@@ -1089,7 +1089,7 @@ compiles ([`compile_value`](../src/vortex_rdflib/filters/compiler.py#L428)).
 The block is solved and grouped as for `COUNT`, each group keeping its codes
 of that variable in row order. The argument is then evaluated once per
 distinct code, the codes decoded in one batch
-([`_arguments`](../src/vortex_rdflib/pushdown/aggregate.py#L803)): a
+([`_arguments`](../src/vortex_rdflib/pushdown/aggregate.py#L1043)): a
 variable's value is its term, and an expression's is what the fast route
 gives, or rdflib's evaluator where the fast route leaves the value open. Each
 group is folded as SPARQL 1.1 defines its set function (§18.5.1), so a value
@@ -1102,7 +1102,7 @@ that is an error leaves the aggregate unbound:
   is not a number, or an error, makes the sum an error. An unbound variable
   is an error (§18.5).
 - `AVG` divides that sum by the count of values
-  ([`numeric_average`](../src/vortex_rdflib/filters/values.py#L336)). An
+  ([`numeric_average`](../src/vortex_rdflib/filters/values.py#L415)). An
   integer or decimal sum gives a decimal, to 28 digits as rdflib divides; a
   float sum gives a float. Over no value that is not an error, the average is
   `0`.
@@ -1170,15 +1170,18 @@ GROUP BY ?feature
 The features and the offers share no variable, so the body is their cross
 product: for the largest type, 1,309 features by 22,511 offers, 29.5 million
 pairs to make and filter. Instead,
-[`_product_fold`](../src/vortex_rdflib/pushdown/aggregate.py#L447) folds each
+[`_product_fold`](../src/vortex_rdflib/pushdown/aggregate.py#L446) folds each
 feature over the offers
 ([`products`](../src/vortex_rdflib/pushdown/products.py)):
 
-- The **key side** binds every group key, and the **value side** every
-  variable a fold reads; a `COUNT` may name either side. The sides are a
-  group join's two sides, or the patterns of a BGP that reach a group key
-  through shared variables, and the other patterns. Each side is solved
-  apart, as the block solver would solve it.
+- The **value side** binds every variable a fold reads, and the **key
+  side** is the other one. Each side may bind group keys, or neither, and a
+  `COUNT` may name either side. The sides are a group join's two sides, or
+  the patterns of a BGP that reach a folded variable through shared
+  variables, and the other patterns. Without folds, the key side is the
+  one that binds the first group key, or the left one: the first pattern's
+  part of a BGP. Each side is solved apart, as the block solver would solve
+  it.
 - A `FILTER` over the product made only of `NOT EXISTS` and `EXISTS`
   conjuncts is solved once per conjunct, as
   [FILTER (NOT) EXISTS](#filter-not-exists) solves it. A conjunct whose body
@@ -1187,28 +1190,40 @@ feature over the offers
   then skips (`NOT EXISTS`) or keeps alone (`EXISTS`) the value rows whose
   keys are paired with its own. A conjunct that names one side's variables
   alone filters that side first.
-- Each key row that keeps a value row joins the group of its keys; groups of
-  equal terms are merged as above. A group's rows are its key rows' pairs
-  with the value rows each one keeps, in key-row order, and each key row's
-  in value-row order: the order the made product's rows would fold in.
-  `COUNT(*)` counts them, `COUNT(?v)` counts those that bind `?v`, and the
-  folds fold the value rows' codes as above. A sum of values of one type
-  adds each key row's kept values in turn
-  ([`uniform_sum`](../src/vortex_rdflib/filters/values.py#L291)), with no
-  row made. Values of several types, errors and non-numbers go through the
-  same fold as a group's codes.
+- The value side's group keys split its rows into value groups; without
+  such keys there is one, of every value row. A group is the key rows of
+  one key-side key, each with the rows it keeps of one value group. Groups
+  of equal terms are merged as above, and without `GROUP BY` there is one
+  group. A key row that keeps no row makes none.
+- A group's rows are its key rows' pairs with the value rows each one
+  keeps, in key-row order, and each key row's in value-row order: the order
+  the made product's rows would fold in. `COUNT(*)` counts them,
+  `COUNT(?v)` counts those that bind `?v`, and the folds fold the value
+  rows' codes as above. `DISTINCT` takes each term once, equal terms one: a
+  `COUNT(DISTINCT ?v)` of a value-side variable counts every term of the
+  value group but those whose rows a key row's `NOT EXISTS` all skips.
+- A sum of integers or decimals of one type is exact, so it is the value
+  group's total less the values of the rows a `NOT EXISTS` skips, or the
+  values of the rows an `EXISTS` keeps
+  ([`ExactSums`](../src/vortex_rdflib/filters/values.py#L337)): the work is
+  the value rows and the matched pairs, not every pair. A decimal is written
+  as a sum in order writes it: `1.10` plus `2.5` is `3.60`, where the total
+  `3.601` less `0.001` is `3.600`. Values of several types, errors and
+  non-numbers go through the same fold as a group's codes.
 
-The sums stay exact: floats are still added at single precision, one
-addition after another, so the value side is folded once per key row. The
-query trace records each fold as a `product_fold_complete` event, with the
-rows of both sides, the pairs the spanning conjunct matched, the groups and
-the rows folded.
+Float and double sums keep their order: they are added at single (double)
+precision, one addition after another, each key row's kept values in turn
+([`uniform_sum`](../src/vortex_rdflib/filters/values.py#L291)), so the value
+group is read once per key row. vortex-rdf/vortex-rdf#373 would fold them
+natively. The query trace records each fold as a `product_fold_complete`
+event, with the rows of both sides, the pairs the spanning conjunct
+matched, the groups and the rows folded.
 
 The block solver makes the product where the fold would answer differently,
 or might:
 
-- a `DISTINCT` aggregate, or no `GROUP BY`;
-- a group key or a folded variable on both sides;
+- a `COUNT(DISTINCT *)`, whose distinct rows are distinct pairs;
+- folded variables on both sides;
 - a `FILTER` with another conjunct, or with two conjuncts that each span
   both sides;
 - a conjunct whose body shares a variable that a side or the body's
@@ -1853,7 +1868,7 @@ vortex-rdf opens a file-backed store memory-mapped.
 | `TermDict.encode_many` | `VALUES` constants ([`_constant_codes`](../src/vortex_rdflib/pushdown/blocks.py#L207)), the IRIs of an IRI equality or inequality ([`_iri_codes`](../src/vortex_rdflib/filters/native.py#L260)) and the canonical spellings of the typed literals `DISTINCT` and `COUNT` alias ([`_canonical_twins`](../src/vortex_rdflib/pushdown/aliasing.py#L122)). |
 | `TermDict.decode_many` | Decoding results ([`_prime_decode_cache`](../src/vortex_rdflib/store.py#L538)) and the IRIs `ORDER BY` ranks ([`_rank_codes`](../src/vortex_rdflib/pushdown/head.py#L167)). |
 | `TermDict.prefix_range` | The code range of each term kind ([`KindRanges`](../src/vortex_rdflib/terms.py#L301)). |
-| `U64Column.distinct`, `value_counts` | `DISTINCT` over one variable and a variable's candidate codes ([`_distinct_codes`](../src/vortex_rdflib/pushdown/relation.py#L275)), `GROUP BY` counts ([`_columnar_groups`](../src/vortex_rdflib/pushdown/aggregate.py#L694)). |
+| `U64Column.distinct`, `value_counts` | `DISTINCT` over one variable and a variable's candidate codes ([`_distinct_codes`](../src/vortex_rdflib/pushdown/relation.py#L275)), `GROUP BY` counts ([`_columnar_groups`](../src/vortex_rdflib/pushdown/aggregate.py#L934)). |
 | `U64Column.join_indices`, `take` | The columnar join ([`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L366)), which passes the pair budget as `max_pairs=` past the product bound, so the kernel counts the pairs before it builds any; compacting a match to the rows a FILTER keeps ([`_compact_pattern`](../src/vortex_rdflib/pushdown/matching.py#L502)), a group's rows for `COUNT(DISTINCT)`, intersecting keeps ([`intersect_keeps`](../src/vortex_rdflib/filters/native.py#L611)). |
 | `U64Column.join_count` | The pairs of a join of Python rows, counted before it is built ([`_hash_join`](../src/vortex_rdflib/pushdown/relation.py#L336)), and whether a pattern fits when a step is reordered ([`_fits`](../src/vortex_rdflib/pushdown/planner.py#L519)). |
 | `U64Column.groups`, `CodeGroups.count` and `gather`, `U64Column.slice` | A streamed join step: the grouped side, the pairs and the columns of each slice or chunk, and the slices of the fed side ([`_streamed_step`](../src/vortex_rdflib/pushdown/streaming.py#L90), [`_gather_pieces`](../src/vortex_rdflib/pushdown/streaming.py#L20), [`_slices`](../src/vortex_rdflib/pushdown/relation.py#L405)). |
@@ -1932,9 +1947,13 @@ shapes under
   checks aggregates over a cross product against Oxigraph, file-backed and
   in memory: a `NOT EXISTS` or an `EXISTS` that spans both sides, one over
   one side, none, sides with duplicates, unbound keys, empty sides, errors
-  and values of several types. It checks in the trace that each is folded
-  per key row, with the rows and pairs it reports for BSBM's query 4, and
-  that the shapes the fold leaves alone make the product.
+  and values of several types; `DISTINCT` counts and sums of either side,
+  no `GROUP BY`, and group keys from both sides or from the value side
+  alone. It checks in the trace that each is folded per key row, with the
+  rows and pairs it reports for BSBM's query 4 and by a value-side key, and
+  that the shapes the fold leaves alone make the product. An integer sum
+  under a `NOT EXISTS` reads no key row's kept values, while a float sum
+  reads them in order; a decimal sum and aliased values answer as rdflib's.
 - [`tests/pushdown/test_pushdown_renames.py`](../tests/pushdown/test_pushdown_renames.py)
   checks [Renames](#renames): each shape against the hook's answer with the
   renames left to rdflib (grouped, ungrouped, with `HAVING`, `ORDER BY`,
