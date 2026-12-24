@@ -1,0 +1,251 @@
+"""A cross product under an aggregate, read as its two sides
+(vortex-rdflib#65): the side that binds every group key and the side that
+binds every variable the aggregate folds, which share no variable. The
+aggregate folds the value side into the group of each key row
+(``aggregate._fold_product``), and the pairs are never made.
+
+A ``FILTER`` over the product made of ``NOT EXISTS`` and ``EXISTS``
+conjuncts alone is answered as the block solver answers it on the made
+product (``blocks._solve_filter``), each conjunct solved once:
+
+- one that names variables of both sides, into the pairs of keys its
+  body's solutions bind — the codes of the variables it shares with each
+  side (:class:`Solved`). A key row skips (keeps) the value rows whose keys
+  its keys are paired with. At most one such conjunct;
+- one that names one side's variables alone, as that side's semi- or
+  anti-join (``blocks._apply_exists``), before the fold.
+
+Any other shape is the block solver's, which makes the product.
+"""
+
+from dataclasses import dataclass
+
+from .. import filters
+from ..filters import ExistsConjunct
+from ..nodes import var_like
+from . import algebra, blocks, relation
+from .algebra import Block
+
+
+@dataclass(frozen=True, slots=True)
+class Product:
+    """A cross product under an aggregate: its ``key`` side, which binds every
+    group key, its ``value`` side, which binds every variable the aggregate
+    folds, the frames the block solver would solve them under, and the
+    (NOT) EXISTS conjuncts over it: at most one ``spanning`` both sides, the
+    others over one side alone (``key_exists``, ``value_exists``)."""
+
+    key: Block
+    value: Block
+    key_frame: blocks._Frame
+    value_frame: blocks._Frame
+    spanning: ExistsConjunct | None
+    key_exists: tuple
+    value_exists: tuple
+
+
+@dataclass(frozen=True, slots=True)
+class Solved:
+    """A :class:`Product` solved: each side's relation and rows, filtered by
+    the EXISTS conjuncts over it alone, and the spanning conjunct's pairs.
+
+    ``matched`` maps the key part of a key row — its codes at
+    ``key_positions``, of the variables the body shares with the key side —
+    to the set of value parts (at ``value_positions``) the body's solutions
+    pair it with; ``None`` without a spanning conjunct. ``negate`` says a
+    key row skips those value rows (NOT EXISTS) rather than keeps them
+    alone (EXISTS); ``pairs`` is how many pairs there are."""
+
+    key: relation.Relation
+    value: relation.Relation
+    key_rows: list
+    value_rows: list
+    matched: dict | None = None
+    key_positions: tuple = ()
+    value_positions: tuple = ()
+    negate: bool = False
+    pairs: int = 0
+
+
+def plan(ctx, store, node: Block, scope, group_vars, fold_vars, count_vars) -> Product | None:
+    """``node`` as a :class:`Product` whose key side binds every one of
+    ``group_vars`` (at least one), its value side every one of
+    ``fold_vars``, and one side each of ``count_vars``; ``None`` for any
+    other block. Nothing is matched: the shape alone decides."""
+    inner = node.inner if isinstance(node, algebra.Filter) else node
+    sides = _sides(inner, scope, frozenset(group_vars))
+    if sides is None:
+        return None
+    exists: list = []
+    if isinstance(node, algebra.Filter):
+        found = _exists_only(ctx, node, scope)
+        if found is None:
+            return None
+        exists = found
+    key, value, key_frame, value_frame = sides
+    if any(ctx[var] is not None for var in (*key.vars, *value.vars)):
+        return None
+    key_vars = frozenset(algebra._block_vars(ctx, key, scope))
+    value_vars = frozenset(algebra._block_vars(ctx, value, scope))
+    if not all(var in key_vars for var in group_vars):
+        return None
+    if not all(var in value_vars for var in fold_vars):
+        return None
+    if not all(var in key_vars or var in value_vars for var in count_vars):
+        return None
+    spanning, key_exists, value_exists = None, [], []
+    for conjunct in exists:
+        names = frozenset(conjunct.conjunct.vars)
+        if names & key_vars and names & value_vars:
+            if spanning is not None:
+                return None
+            spanning = conjunct
+        elif names & value_vars:
+            value_exists.append(conjunct)
+        else:
+            key_exists.append(conjunct)
+    return Product(
+        key, value, key_frame, value_frame, spanning, tuple(key_exists), tuple(value_exists)
+    )
+
+
+def _exists_only(ctx, node: algebra.Filter, scope) -> list | None:
+    """The (NOT) EXISTS conjuncts of a FILTER made of nothing else, which the
+    block solver joins as semi- or anti-joins once it has made the product
+    (``blocks._solve_filter``, whose checks these are); ``None`` otherwise."""
+    if scope.var is not None:
+        return None
+    try:
+        plan = filters.analyze_filter(
+            node.expr, node.kept, algebra._group_vars(ctx, node.inner), ctx
+        )
+        if plan.conjuncts or not plan.exists:
+            return None
+        blocks._reject_forgotten_exists(ctx, [e.conjunct for e in plan.exists], plan.allowed)
+    except NotImplementedError:
+        return None
+    return list(plan.exists)
+
+
+def _sides(node: Block, scope, group_vars: frozenset) -> tuple | None:
+    """The key and the value side of a product, and the frames the block
+    solver would solve them under: a group join's two sides, or the parts of
+    a BGP whose patterns fall in two sets that share no variable — the
+    patterns that reach a group key through shared variables, and the
+    others; ``None`` where the block is no product."""
+    if isinstance(node, algebra.Join):
+        left, right = node.left, node.right
+        left_vars = frozenset(algebra._scoped_vars(left, scope))
+        if left_vars & frozenset(algebra._scoped_vars(right, scope)):
+            return None
+        # As ``blocks._solve_join`` solves them: a lazy join's right side
+        # under the left side's variables, which rdflib binds row by row.
+        frame = blocks._Frame(scope)
+        left_frame = frame.side()
+        right_frame = frame.side(env=left_vars) if node.lazy else frame.side()
+        if group_vars & left_vars:
+            return left, right, left_frame, right_frame
+        return right, left, right_frame, left_frame
+    if isinstance(node, algebra.Bgp):
+        keyed = _reached(node.triples, group_vars)
+        if not keyed or len(keyed) == len(node.triples):
+            return None
+        key = _bgp([t for t in node.triples if t in keyed])
+        value = _bgp([t for t in node.triples if t not in keyed])
+        frame = blocks._Frame(scope)
+        return key, value, frame, frame
+    return None
+
+
+def _reached(triples, start: frozenset) -> set:
+    """The patterns of ``triples`` that reach the variables ``start``
+    through shared variables."""
+    reached: set = set()
+    names = set(start)
+    grew = True
+    while grew:
+        grew = False
+        for triple in triples:
+            if triple not in reached and any(var_like(t) and t in names for t in triple):
+                reached.add(triple)
+                names.update(t for t in triple if var_like(t))
+                grew = True
+    return reached
+
+
+def _bgp(triples: list) -> algebra.Bgp:
+    """The BGP of ``triples``, as :func:`algebra.block` reads one."""
+    found = tuple(dict.fromkeys([t for triple in triples for t in triple if var_like(t)]))
+    return algebra.Bgp(found, found, frozenset(), tuple(triples))
+
+
+def solve(ctx, store, product: Product, scope) -> Solved | None:
+    """Both sides of ``product`` solved, each filtered by the EXISTS
+    conjuncts over it alone, and the spanning conjunct solved into the pairs
+    of keys it matches; ``None`` where the fold would not answer as the
+    made product does: a side rdflib still finishes (``Relation.rest``), and
+    a spanning conjunct ``blocks._apply_exists`` would decide row by row —
+    a body it cannot solve apart, or one that shares a variable a side or
+    the body's solutions may leave unbound. ``NotImplementedError`` from a
+    solver leaves the aggregate to the block solver too."""
+    key = blocks._solve_block(ctx, store, product.key, product.key_frame)
+    value = blocks._solve_block(ctx, store, product.value, product.value_frame)
+    if key.rest or value.rest:
+        return None
+    for exists in product.key_exists:
+        if any(v not in key.schema for v in exists.conjunct.vars):
+            return None
+        key = blocks._apply_exists(ctx, store, key, exists, scope)
+    for exists in product.value_exists:
+        if any(v not in value.schema for v in exists.conjunct.vars):
+            return None
+        value = blocks._apply_exists(ctx, store, value, exists, scope)
+    key_rows, value_rows = relation._rows_of(key), relation._rows_of(value)
+    spanning = product.spanning
+    if spanning is None:
+        return Solved(key, value, key_rows, value_rows)
+    body = algebra.block(algebra._unwrap_empty_joins(spanning.body))
+    names = algebra._block_vars(ctx, body, scope)
+    on_key = [v for v in names if v in key.schema]
+    on_value = [v for v in names if v in value.schema]
+    if any(v in key.nullable for v in on_key) or any(v in value.nullable for v in on_value):
+        return None
+    env = frozenset(key.schema) | frozenset(value.schema)
+    inner = blocks._solve_block(ctx, store, body, blocks._Frame(scope, env))
+    if inner.rest or any(v not in inner.schema or v in inner.nullable for v in on_key + on_value):
+        return None
+    key_at = tuple(inner.schema.index(v) for v in on_key)
+    value_at = tuple(inner.schema.index(v) for v in on_value)
+    matched: dict = {}
+    pairs = 0
+    for row in relation._code_rows(inner):
+        found = matched.setdefault(_part(row, key_at), set())
+        size = len(found)
+        found.add(_part(row, value_at))
+        pairs += len(found) - size
+    return Solved(
+        key,
+        value,
+        key_rows,
+        value_rows,
+        matched,
+        tuple(key.schema.index(v) for v in on_key),
+        tuple(value.schema.index(v) for v in on_value),
+        spanning.negate,
+        pairs,
+    )
+
+
+def _part(row: tuple, positions: tuple):
+    """The codes of ``row`` at ``positions``: the code itself at one."""
+    if len(positions) == 1:
+        return row[positions[0]]
+    return tuple([row[i] for i in positions])
+
+
+def parts(rows: list, positions: tuple) -> list:
+    """Each row's codes at ``positions`` (:func:`_part`)."""
+    if len(positions) == 1:
+        (i,) = positions
+        return [row[i] for row in rows]
+    return [tuple([row[i] for i in positions]) for row in rows]
