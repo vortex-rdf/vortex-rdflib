@@ -1,7 +1,9 @@
-"""A group join the block solver declines — a side that is a sub-SELECT, a
-``UNION``, a ``BIND`` or another node rdflib evaluates — joined over the
-solutions of its sides (:func:`_eval_join`), by a hash join that keeps
-duplicates (vortex-rdflib#44).
+"""A group join the block solver declines — a side that is a ``UNION``, a
+``BIND`` or another node rdflib evaluates, a sub-SELECT whose solutions
+leave a join key unbound — joined over the solutions of its sides
+(:func:`_eval_join`), by a hash join that keeps duplicates
+(vortex-rdflib#44). A sub-SELECT beside a block is a leaf of the block
+(``algebra.SubSelect``).
 
 rdflib joins such a node one of two ways; ``algebra.analyse`` makes a Join
 lazy where no Join, Slice or Distinct is below it. A lazy join solves its
@@ -36,7 +38,7 @@ from .. import trace
 from ..cancel import check_cancelled
 from ..nodes import field, term_class
 from ..settings import SETTINGS
-from . import algebra, blocks, matching, solutions, subselect
+from . import algebra, blocks, matching, solutions
 
 #: Left rows joined between two checks of the query's cancel token.
 _CANCEL_EVERY = 1024
@@ -62,7 +64,7 @@ def _eval_join(ctx, store, part):
         pass
     p1, p2 = field(part, "p1"), field(part, "p2")
     lazy = bool(field(part, "lazy"))
-    if not subselect.is_subselect(p2):
+    if not algebra.is_subselect(p2):
         leaves = _pattern_leaves(p2)
         if leaves is None:
             if lazy:

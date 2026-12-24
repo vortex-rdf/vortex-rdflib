@@ -179,15 +179,31 @@ def test_few_rows_meeting_a_body_of_one_pattern_are_decided_in_a_batch(
     assert both_ways(graph, sparql)[1] == answer
 
 
-def test_a_filter_over_a_join_rdflib_hands_back_is_decided_in_batches(
-    graph, monkeypatch, capsys, rdflib_calls
-):
+def test_bi_q4s_filter_is_an_anti_join_in_its_block(graph, monkeypatch, capsys, rdflib_calls):
     """BI Q4's shape: the FILTER is over the join of a sub-SELECT and a
-    pattern, which the block solver declines; its 1,500 rows, each product
-    with each feature, are decided in batches."""
+    pattern, a block whose leaf is the sub-SELECT's table
+    (vortex-rdflib#63), so the NOT EXISTS is an anti-join there: no row is
+    handed back to rdflib."""
     sparql = f"""{PREFIX}SELECT ?feature ?product WHERE {{
         {{ SELECT DISTINCT ?feature WHERE {{ ?p :feature ?feature }} }}
         ?product a :Product .
+        FILTER NOT EXISTS {{ ?product :feature ?feature }} }}"""
+    answer, events = _traced(graph, monkeypatch, capsys, sparql)
+    assert rdflib_calls == []
+    assert len(answer) == 5 * PRODUCTS - PRODUCTS // 2
+    assert [e for e in events if e["event"] == "exists_over_rdflib_rows"] == []
+    assert both_ways(graph, sparql)[1] == answer
+
+
+def test_a_filter_over_a_join_rdflib_hands_back_is_decided_in_batches(
+    graph, monkeypatch, capsys, rdflib_calls
+):
+    """BI Q4's shape, its pattern in a UNION: the FILTER is over the join of
+    a sub-SELECT and the UNION, which the block solver declines; its 1,500
+    rows, each product with each feature, are decided in batches."""
+    sparql = f"""{PREFIX}SELECT ?feature ?product WHERE {{
+        {{ SELECT DISTINCT ?feature WHERE {{ ?p :feature ?feature }} }}
+        {{ ?product a :Product }} UNION {{ ?product a :Service }}
         FILTER NOT EXISTS {{ ?product :feature ?feature }} }}"""
     answer, events = _traced(graph, monkeypatch, capsys, sparql)
     assert rdflib_calls == []

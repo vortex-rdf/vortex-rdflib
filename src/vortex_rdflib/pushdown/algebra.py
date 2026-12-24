@@ -70,7 +70,8 @@ class Block:
     code-space relation — converted from its algebra node by :func:`block`,
     the one statement of what a block may hold.
 
-    ``name`` is rdflib's name for the algebra node. ``vars`` are the
+    ``name`` is rdflib's name for the algebra node (a sub-SELECT's, its
+    parser's: see :class:`SubSelect`). ``vars`` are the
     variable-like terms the block mentions, in first-seen order (static: what rdflib's ``_vars`` is
     made of); ``bound_vars`` those its solutions can bind (a MINUS's right
     side removes rows, it binds nothing); ``nullable`` those it may leave
@@ -190,6 +191,27 @@ class Values(Block):
 
 
 @dataclass(frozen=True, slots=True, eq=False)
+class SubSelect(Block):
+    """A sub-SELECT beside a group — a side of a group join, an OPTIONAL or
+    a MINUS — as the table of the solutions it projects, solved first and on
+    its own (``blocks._solve_subselect``): SPARQL evaluates it bottom-up
+    (§18.2.1), so no binding of the group reaches it. ``part`` is its
+    ``ToMultiSet`` node. A VALUES table's node has that name too, so the
+    leaf takes the one rdflib's parser gives the clause, and the trace tells
+    the two apart. What its solutions bind is known only once it is solved:
+    every variable it projects may be unbound."""
+
+    name: ClassVar[str] = "SubSelect"
+    part: Any
+
+    def carries_graph(self, var) -> bool:
+        """Never asked: the solutions are those of the graph the context
+        has made active, which no graph column tells apart, and
+        :func:`block` takes no ``GRAPH`` over a sub-SELECT."""
+        raise NotImplementedError
+
+
+@dataclass(frozen=True, slots=True, eq=False)
 class Graph(Block):
     """A GRAPH ``term`` over the ``inner`` block. The graph term binds in
     every row of the block below it, and comes last, as it does in a
@@ -235,6 +257,10 @@ def block(node) -> Block:
         )
     if name == "Graph":
         inner = block(field(node, "p"))
+        if _holds_subselect(inner):
+            # rdflib's evalGraph makes the graph active, and the hook takes
+            # the group below it, its sub-SELECT solved in that graph.
+            raise NotImplementedError
         term = field(node, "term")
         own = (term,) if var_like(term) else ()
         return Graph(
@@ -245,7 +271,7 @@ def block(node) -> Block:
             inner,
         )
     if name in ("Join", "LeftJoin", "Minus"):
-        left, right = block(field(node, "p1")), block(field(node, "p2"))
+        left, right = _side(field(node, "p1")), _side(field(node, "p2"))
         mentioned = _merged(left.vars, right.vars)
         if name == "Minus":
             return Minus(mentioned, left.bound_vars, left.nullable, left, right)
@@ -259,6 +285,53 @@ def block(node) -> Block:
         found, rows, nullable = _values_table(field(values, "res"))
         return Values(found, found, nullable, rows)
     raise NotImplementedError
+
+
+def _side(node) -> Block:
+    """A side of a group join, an OPTIONAL or a MINUS: a block, or a
+    sub-SELECT as the table of its solutions (:class:`SubSelect`). A
+    sub-SELECT alone is no block: read as rdflib solves it, it is streamed
+    (``subselect._Solved.streamed``)."""
+    if not is_subselect(node):
+        return block(node)
+    projected = _projected(field(node, "p"))
+    if projected is None:
+        raise NotImplementedError
+    return SubSelect(projected, projected, frozenset(projected), node)
+
+
+def _holds_subselect(node: Block) -> bool:
+    """Whether a sub-SELECT is a leaf of the block."""
+    if isinstance(node, SubSelect):
+        return True
+    if isinstance(node, (Filter, Graph)):
+        return _holds_subselect(node.inner)
+    if isinstance(node, (Join, LeftJoin, Minus)):
+        return _holds_subselect(node.left) or _holds_subselect(node.right)
+    return False
+
+
+def is_subselect(node) -> bool:
+    """Whether an algebra node is a sub-SELECT: a ``ToMultiSet`` over
+    anything but a VALUES table."""
+    return (
+        getattr(node, "name", None) == "ToMultiSet"
+        and getattr(field(node, "p"), "name", None) != "values"
+    )
+
+
+def _projected(node) -> tuple | None:
+    """The variables a sub-SELECT projects: its ``Project``'s, which rdflib
+    wraps in a ``Distinct`` or a ``Reduced`` and then a ``Slice``; ``None``
+    for another shape."""
+    if getattr(node, "name", None) == "Slice":
+        node = field(node, "p")
+    if getattr(node, "name", None) in ("Distinct", "Reduced"):
+        node = field(node, "p")
+    if getattr(node, "name", None) != "Project":
+        return None
+    pv = field(node, "PV")
+    return (pv,) if term_class(pv) is Variable else tuple(pv)
 
 
 def _kept(node) -> frozenset | None:

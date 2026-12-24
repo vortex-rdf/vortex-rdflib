@@ -84,6 +84,43 @@ def test_conversion_refuses_what_the_solver_does_not_take(sparql):
         _where(sparql)
 
 
+@pytest.mark.parametrize(
+    ("sparql", "kind"),
+    [
+        ("SELECT * { ?a <p> ?b { SELECT ?b ?c { ?b <q> ?c } } }", pd.algebra.Join),
+        ("SELECT * { ?a <p> ?b OPTIONAL { SELECT ?b ?c { ?b <q> ?c } } }", pd.algebra.LeftJoin),
+        ("SELECT * { ?a <p> ?b MINUS { SELECT ?b ?c { ?b <q> ?c } } }", pd.algebra.Minus),
+    ],
+    ids=["join", "optional", "minus"],
+)
+def test_a_sub_select_beside_a_group_is_the_table_of_its_solutions(sparql, kind):
+    """A sub-SELECT on a side of a group join, an OPTIONAL or a MINUS is a
+    leaf of the block: the table of the solutions it projects. What they
+    bind is known only once it is solved, so each of them may be unbound."""
+    node = _where(sparql)
+    assert isinstance(node, kind)
+    assert isinstance(node.right, pd.algebra.SubSelect)
+    assert node.right.vars == node.right.bound_vars == (B, C)
+    assert node.right.nullable == {B, C}
+
+
+@pytest.mark.parametrize(
+    "sparql",
+    [
+        "SELECT * { { SELECT ?b { ?b <q> ?c } } }",
+        "SELECT * { GRAPH <g> { ?a <p> ?b { SELECT ?b { ?b <q> ?c } } } }",
+        "SELECT * { GRAPH ?g { ?a <p> ?b { SELECT ?b { ?b <q> ?c } } } }",
+    ],
+    ids=["alone", "named-graph", "graph-variable"],
+)
+def test_a_sub_select_is_no_leaf_alone_or_under_a_graph(sparql):
+    """A sub-SELECT alone is read as rdflib solves it (``subselect``), and
+    one under a GRAPH is solved in the graph rdflib's ``evalGraph`` makes
+    active, the group below it a block of its own."""
+    with pytest.raises(NotImplementedError):
+        _where(sparql)
+
+
 def test_every_operation_has_a_handler_function():
     assert pd.hook._HANDLERS.keys() == settings.ALL_OPS
     assert all(callable(handler) for handler in pd.hook._HANDLERS.values())
@@ -97,6 +134,7 @@ def test_every_kind_of_block_has_a_solver():
         pd.algebra.LeftJoin,
         pd.algebra.Minus,
         pd.algebra.Values,
+        pd.algebra.SubSelect,
         pd.algebra.Graph,
     }
     assert pd.blocks._SOLVERS.keys() == kinds
