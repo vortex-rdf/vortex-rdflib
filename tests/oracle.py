@@ -198,6 +198,16 @@ def departs(sparql_expr: str, *spellings: str | None) -> str | None:
     return None
 
 
+def bound_value(sparql_expr: str) -> str | None:
+    """The term Oxigraph binds ``BIND(sparql_expr AS ?r)`` to, as N-Triples,
+    or ``None`` where the expression errs and leaves ``?r`` unbound."""
+    solutions = _STORE.query(f"{PREFIXES} SELECT ?r WHERE {{ BIND({sparql_expr} AS ?r) }}")
+    assert isinstance(solutions, pyoxigraph.QuerySolutions)
+    [solution] = solutions
+    term = solution["r"]
+    return None if term is None else str(term)
+
+
 def query_rows(nquads: str, sparql: str) -> list[tuple]:
     """Oxigraph's solutions to ``sparql`` over the quads ``nquads`` (its
     default graph the file's, not the union), each a tuple of N-Triples
