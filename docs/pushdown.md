@@ -1175,14 +1175,21 @@ feature over the offers
   group join's two sides, or the patterns of a BGP that reach a group key
   through shared variables, and the other patterns. Each side is solved
   apart, as the block solver would solve it.
-- A `FILTER` over the product made only of `NOT EXISTS` and `EXISTS`
-  conjuncts is solved once per conjunct, as
-  [FILTER (NOT) EXISTS](#filter-not-exists) solves it. A conjunct whose body
-  shares variables with both sides is solved into the pairs of keys it
-  matches: the codes of the variables it shares with each side. A key row
-  then skips (`NOT EXISTS`) or keeps alone (`EXISTS`) the value rows whose
-  keys are paired with its own. A conjunct that names one side's variables
-  alone filters that side first.
+- A `FILTER` over the product keeps a pair where each of its conjuncts is
+  true, and each conjunct is solved once:
+  - A `NOT EXISTS` or `EXISTS` conjunct is solved as
+    [FILTER (NOT) EXISTS](#filter-not-exists) solves it. One whose body
+    shares variables with both sides is solved into the pairs of keys it
+    matches: the codes of the variables it shares with each side. A key
+    row then skips (`NOT EXISTS`) or keeps alone (`EXISTS`) the value rows
+    whose keys are paired with its own. One that names one side's
+    variables alone filters that side first.
+  - Any other conjunct that names one side's variables alone filters that
+    side, as a `FILTER` over it, so the block solver tests it in that
+    side's scans, as it would on the made product. Its value is the same in
+    every pair that side's row is in. One that names neither side's
+    variables, such as a constant, filters the key side. BI Q4 with a
+    delivery filter on the offers (`?days <= 3`) is folded this way.
 - Each key row that keeps a value row joins the group of its keys; groups of
   equal terms are merged as above. A group's rows are its key rows' pairs
   with the value rows each one keeps, in key-row order, and each key row's
@@ -1205,8 +1212,12 @@ or might:
 
 - a `DISTINCT` aggregate, or no `GROUP BY`;
 - a group key or a folded variable on both sides;
-- a `FILTER` with another conjunct, or with two conjuncts that each span
-  both sides;
+- a `FILTER` conjunct that names both sides' variables, such as
+  `?price < ?limit`, which is decided per pair; one that holds an `EXISTS`
+  under another operator (`?v > 4 || EXISTS { … }`), which rdflib's
+  evaluator decides seeing the whole row; one that draws anew on each call,
+  such as `RAND()`, which the made product draws once per pair;
+- two `NOT EXISTS` or `EXISTS` conjuncts that each span both sides;
 - a conjunct whose body shares a variable that a side or the body's
   solutions may leave unbound;
 - a conjunct whose body sees a row's binding through a `FILTER` of its own,
@@ -1879,7 +1890,11 @@ shapes under
   one side, none, sides with duplicates, unbound keys, empty sides, errors
   and values of several types. It checks in the trace that each is folded
   per key row, with the rows and pairs it reports for BSBM's query 4, and
-  that the shapes the fold leaves alone make the product.
+  that the shapes the fold leaves alone make the product. It checks that
+  the other conjuncts of a `FILTER` over the product filter their side
+  before the fold: over one side or the other, constants, a variable no
+  side binds, a comparison that errs, an unbound key; and that those over
+  both sides, an `EXISTS` under `||` and `RAND()` make the product.
 - [`tests/pushdown/test_pushdown_optional.py`](../tests/pushdown/test_pushdown_optional.py)
   checks the `OPTIONAL` shapes rdflib answers against the specification (a
   `VALUES` table on the left, an `UNDEF` in it, a condition reading a left
