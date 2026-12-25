@@ -110,7 +110,11 @@ def _plan_head(part) -> _Head:
         columns.reverse()
     if pv is None and not order:
         raise NotImplementedError
-    block = algebra.block(node)
+    # A head that sorts or deduplicates reads every row of its block
+    # (``_eval_head`` does not stream it), so a sub-SELECT alone, or a
+    # UNION, is a block whose codes it sorts or deduplicates, as an
+    # aggregate folds them.
+    block = algebra.block(node, every_row=bool(order) or distinct)
     bound = set(block.vars)
     for column in columns:
         if column.var in bound:
