@@ -11,11 +11,16 @@ The scope is a :class:`~contextvars.ContextVar`. The pushdown hook opens one
 at the top of every query — the query node rdflib offers it first, see
 ``pushdown.hook._eval_scoped`` — and makes it current around every step of a lazy
 result, so it covers the iteration too; it is cleared once the last solution
-is produced or the result is closed. A call outside any query (rdflib's
-``Store.triples()`` API, ``len()``) gets fresh state for that call alone.
+is produced or the result is closed. A query run while another is evaluated
+(an application's SPARQL function can run one) gets a scope of its own: the
+scope keeps the blank-node map that rdflib's contexts of one query
+evaluation share (``QueryContext.bnodes``), and a node offered with another
+map opens another scope (vortex-rdflib#108). A call outside any query
+(rdflib's ``Store.triples()`` API, ``len()``) gets fresh state for that call
+alone.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, MutableMapping
 from contextvars import ContextVar, Token
 from typing import TYPE_CHECKING
 
@@ -70,18 +75,30 @@ class QueryTerms:
 
 class QueryScope:
     """The term state of one query, per store it reads (one, in practice);
-    the query's cancel token (``cancel.cancel_scope``), ``None`` for a query
-    started outside a block; its trace (:mod:`vortex_rdflib.trace`),
-    ``None`` for a query not traced; the solutions of its sub-SELECTs, each
-    solved once per active graph (``pushdown.subselect._eval_multiset``);
-    the tables of those that are leaves of a block, each made once per
-    active graph (``pushdown.blocks._solve_subselect``); and the plans of
-    its computed numbers, each made once (``pushdown.computed.plan``)."""
+    the blank-node map of its evaluation's contexts, which tells it from a
+    query run while it is evaluated; the query's cancel token
+    (``cancel.cancel_scope``), ``None`` for a query started outside a block;
+    its trace (:mod:`vortex_rdflib.trace`), ``None`` for a query not traced;
+    the solutions of its sub-SELECTs, each solved once per active graph
+    (``pushdown.subselect._eval_multiset``); the tables of those that are
+    leaves of a block, each made once per active graph
+    (``pushdown.blocks._solve_subselect``); and the plans of its computed
+    numbers, each made once (``pushdown.computed.plan``)."""
 
-    __slots__ = ("_by_store", "cancel", "trace", "subselects", "tables", "plans", "__weakref__")
+    __slots__ = (
+        "_by_store",
+        "bnodes",
+        "cancel",
+        "trace",
+        "subselects",
+        "tables",
+        "plans",
+        "__weakref__",
+    )
 
     def __init__(self) -> None:
         self._by_store: dict[int, tuple[object, QueryTerms]] = {}
+        self.bnodes: MutableMapping | None = None
         self.cancel: CancelToken | None = None
         self.trace: QueryTrace | None = None
         self.subselects: dict[tuple, object] = {}
@@ -95,9 +112,10 @@ class QueryScope:
         return entry[1]
 
     def clear(self) -> None:
-        """Drop everything the query learned, its cancel token and its
-        trace."""
+        """Drop everything the query learned, its blank-node map, its cancel
+        token and its trace."""
         self._by_store.clear()
+        self.bnodes = None
         self.subselects.clear()
         self.tables.clear()
         self.plans.clear()

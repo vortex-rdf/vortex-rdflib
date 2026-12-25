@@ -59,8 +59,9 @@ def unregister_sparql_pushdown():
 
 
 def _eval_part(ctx, part):
-    if query_scope.current() is None:
-        return _eval_scoped(ctx, part)
+    scope = query_scope.current()
+    if scope is None or scope.bnodes is not ctx.bnodes:
+        return _eval_scoped(ctx, part, scope)
     handler = _HANDLERS.get(part.name)
     if handler is None or part.name not in SETTINGS.enabled_ops:
         raise NotImplementedError
@@ -102,11 +103,16 @@ def _traced_eval(run, ctx, store, part):
     return result
 
 
-def _eval_scoped(ctx, part):
+def _eval_scoped(ctx, part, outer):
     """Evaluate ``part`` in a query scope of its own (:mod:`vortex_rdflib.query_scope`).
 
     That is the top of a query — rdflib offers the query node first — or a
-    node reached outside any query (a SPARQL Update's WHERE clause). Inside
+    node reached outside any query (a SPARQL Update's WHERE clause). A query
+    run while another is evaluated, from an application's function, is
+    one too: its contexts share a blank-node map of their own
+    (``QueryContext.bnodes``), which the scope keeps, so it reuses nothing
+    that the ``outer`` scope kept for the same algebra node or store
+    (vortex-rdflib#108). Inside
     the scope the node goes back to rdflib's ``evalPart``, which offers it to
     every ``CUSTOM_EVALS`` entry again — with a scope current, this hook
     answers it only through a handler for it (``AskQuery`` has one,
@@ -116,8 +122,9 @@ def _eval_scoped(ctx, part):
     scope holds the cancel token current when the query starts
     (:func:`~.cancel.cancel_scope`), which every step of a lazy result runs under,
     and the query's trace, made here when tracing is on (the environment is
-    read once per query). A graph whose store is not a VortexRdflibStore is
-    left alone.
+    read once per query). A query run while another is evaluated takes that
+    one's token and trace, as every other call made in its steps does. A
+    graph whose store is not a VortexRdflibStore is left alone.
     """
     from ..store import VortexRdflibStore
 
@@ -125,9 +132,13 @@ def _eval_scoped(ctx, part):
     if not isinstance(store, VortexRdflibStore):
         raise NotImplementedError
     opened = query_scope.QueryScope()
-    opened.cancel = CANCEL_TOKEN.get()
-    if settings.trace_enabled():
-        opened.trace = trace.QueryTrace(settings.trace_query_id())
+    opened.bnodes = ctx.bnodes
+    if outer is not None:
+        opened.cancel, opened.trace = outer.cancel, outer.trace
+    else:
+        opened.cancel = CANCEL_TOKEN.get()
+        if settings.trace_enabled():
+            opened.trace = trace.QueryTrace(settings.trace_query_id())
     token = query_scope.enter(opened)
     try:
         result = evalPart(ctx, part)
