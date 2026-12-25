@@ -142,6 +142,10 @@ NATIVE = {
         GRAPH ?g {{ {_R1} UNION {_R2} }} }} GROUP BY ?g""",
     "having": f"""SELECT ?u (AVG(?s) AS ?a) WHERE {{
         {_R1} UNION {_R2} ?r <http://ex/reviewer> ?u }} GROUP BY ?u HAVING (AVG(?s) > 5)""",
+    # A join key one branch leaves unbound joins every row of the other side
+    # (vortex-rdflib#85).
+    "unbound-join-key": f"""SELECT (COUNT(*) AS ?n) WHERE {{
+        {_R1} UNION {{ ?x <http://ex/rating2> ?s }} ?r <http://ex/reviewer> ?u }}""",
 }
 
 #: Aggregates whose UNION is no block, answered by rdflib's evaluator.
@@ -153,9 +157,6 @@ RDFLIB = {
     # Oxigraph leaves the graph unbound.
     "graph-values-branch": f"""SELECT ?g (COUNT(*) AS ?n) WHERE {{
         GRAPH ?g {{ {_R1} UNION {{ VALUES ?s {{ 1 }} }} }} }} GROUP BY ?g""",
-    # A join key one branch leaves unbound joins every row of the other side.
-    "unbound-join-key": f"""SELECT (COUNT(*) AS ?n) WHERE {{
-        {_R1} UNION {{ ?x <http://ex/rating2> ?s }} ?r <http://ex/reviewer> ?u }}""",
 }
 
 #: BSBM BI Q6 over the reviews: each reviewer whose ratings average over the

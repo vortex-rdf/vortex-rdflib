@@ -56,10 +56,8 @@ def test_minus_is_an_anti_join_in_code_space(graph, monkeypatch):
     assert calls
 
 
-def test_cheated_scope_falls_back_to_rdflib(graph, monkeypatch):
-    """An OPTIONAL whose inner pattern uses a variable bound outside its own
-    left side is re-checked by rdflib with that binding dropped; that shape
-    is handed back, and still answered correctly."""
+def _left_join_fallbacks(monkeypatch) -> list:
+    """Each OPTIONAL the block solver hands back to rdflib, as it is."""
     left_joins = []
     original = pd.blocks._solve_left_join
 
@@ -71,12 +69,37 @@ def test_cheated_scope_falls_back_to_rdflib(graph, monkeypatch):
             raise
 
     monkeypatch.setitem(pd.blocks._SOLVERS, pd.algebra.LeftJoin, spy)
+    return left_joins
+
+
+def test_cheated_scope_falls_back_to_rdflib(graph, monkeypatch):
+    """An OPTIONAL whose inner pattern uses a variable bound outside its own
+    left side is re-checked by rdflib with that binding dropped. Where
+    rdflib substitutes the binding — it solves the enclosing OPTIONAL, whose
+    right side may leave the variable unbound, once per left row — that
+    shape is handed back, and still answered correctly."""
+    left_joins = _left_join_fallbacks(monkeypatch)
+    sparql = """SELECT ?x ?a ?y WHERE {
+        { VALUES ?a { 42 } }
+        OPTIONAL { ?x <http://ex.org/name> ?n OPTIONAL { ?y <http://ex.org/age> ?a } } }"""
+    with_pushdown, without_pushdown = both_ways(graph, sparql)
+    assert with_pushdown == without_pushdown
+    assert "fallback" in left_joins
+
+
+def test_a_join_on_an_optional_variable_is_solved_bottom_up(graph, monkeypatch):
+    """Joined rather than OPTIONAL, the same group is the block's: its join
+    on a variable the OPTIONAL may leave unbound is SPARQL's compatible join
+    (vortex-rdflib#85), so the OPTIONAL is solved bottom-up, rdflib
+    substituting nothing into it, and the answer is the specification's —
+    here rdflib's too, as bob is 42."""
+    left_joins = _left_join_fallbacks(monkeypatch)
     sparql = """SELECT ?x ?a ?y WHERE {
         { VALUES ?a { 42 } }
         { ?x <http://ex.org/name> ?n OPTIONAL { ?y <http://ex.org/age> ?a } } }"""
     with_pushdown, without_pushdown = both_ways(graph, sparql)
     assert with_pushdown == without_pushdown
-    assert "fallback" in left_joins
+    assert left_joins == []
 
 
 def test_exists_is_a_semi_join_in_code_space(graph, monkeypatch):

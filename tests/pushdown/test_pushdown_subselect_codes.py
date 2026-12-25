@@ -234,23 +234,24 @@ def test_a_sub_select_of_another_query_is_joined_as_its_terms(quads_file, monkey
     assert len(tables) == 1
 
 
-#: Two sub-SELECTs whose second leaves the join key unbound in every row:
-#: the block refuses once both are solved, and rdflib's join over solutions
-#: reads each. (Oxigraph labels blank nodes its own way.)
-UNBOUND_JOIN_KEY = """SELECT ?p ?n ?t WHERE {
-    { SELECT ?p (COUNT(*) AS ?n) WHERE { ?o <http://ex/product> ?p } GROUP BY ?p }
+#: Two sub-SELECTs, the first in a UNION outside an aggregate, which is no
+#: block, so rdflib's join over solutions reads each; the second leaves the
+#: join key unbound in every row. (Oxigraph labels blank nodes its own way.)
+UNION_BESIDE = """SELECT ?p ?n ?t WHERE {
+    { { SELECT ?p (COUNT(*) AS ?n) WHERE { ?o <http://ex/product> ?p } GROUP BY ?p }
+      UNION { ?p <http://ex/none> ?n } }
     { SELECT ?p (COUNT(?x) AS ?t) WHERE { ?o <http://ex/price> ?x } GROUP BY ?p }
     FILTER(?n > 0 && isIRI(?p)) }"""
 
 
 def test_rdflib_reads_the_codes_kept(quads_file, monkeypatch, capsys):
     """Each sub-SELECT is solved once, into codes, and rdflib's join reads
-    them decoded."""
+    them decoded: the right side's first."""
     dataset = _dataset(quads_file)
     _traced(monkeypatch, capsys)
-    assert _rows(dataset, UNBOUND_JOIN_KEY) == oracle.query_rows(DATA, UNBOUND_JOIN_KEY)
+    assert _rows(dataset, UNION_BESIDE) == oracle.query_rows(DATA, UNION_BESIDE)
     trace = captured_trace(capsys)
-    assert [event["rows"] for event in _events(trace, "subselect_solved")] == [4, 1]
+    assert [event["rows"] for event in _events(trace, "subselect_solved")] == [1, 4]
     assert _events(trace, "join_over_solutions") != []
 
 
