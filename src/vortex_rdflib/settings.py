@@ -261,6 +261,15 @@ class Settings:
     #: stores pay that already; a smaller size would slow ``triples()`` on
     #: those of up to 65,536 rows too.
     triples_chunk_rows: int = 65_536
+    #: The most rows a read of spellings (a store without term codes, or the
+    #: code path off) takes from vortex-rdf at a time. ``match_column_chunks``
+    #: hands a chunk over as one Python list of strings per column, all alive
+    #: until the chunk's last row is read, beside the terms built from them,
+    #: so a chunk of spellings weighs many times a chunk of codes and is kept
+    #: smaller: a full read peaks at a third or less of what chunks of
+    #: ``triples_chunk_rows`` rows hold, for 5% more instructions, as each
+    #: chunk builds its terms anew.
+    spelling_chunk_rows: int = 16_384
 
 
 #: The settings every module reads.

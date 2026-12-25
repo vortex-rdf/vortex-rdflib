@@ -30,6 +30,20 @@ def _term_debug(t):
         return repr(t)
 
 
+def _string_chunks(native: boundary.NativeHandle, pattern: tuple, columns: tuple[str, ...]):
+    """The match of the quad pattern ``pattern`` as spellings, in chunks of at
+    most ``SETTINGS.spelling_chunk_rows`` rows: per chunk, one list of
+    N-Triples strings per name in ``columns`` (vortex-rdf's
+    ``match_column_chunks``). A read holds about one chunk's terms; its
+    callers walk a chunk's rows with ``zip``, which hands out the next row in
+    the same tuple when the caller has let the last one go. ``native`` is
+    the store's handle through the boundary, which races the query's token
+    on the call and on every chunk."""
+    return native.match_column_chunks(
+        *pattern, columns=columns, batch_rows=SETTINGS.spelling_chunk_rows
+    )
+
+
 class VortexRdflibStore(Store):
     """Read-only rdflib Store over a `.vortex` file.
 
@@ -287,7 +301,7 @@ class VortexRdflibStore(Store):
         one-shot native match or count races it where the token can stop
         that call — a scan of a file-backed store — and checks it before the
         call otherwise, and every pull of a chunk races it, the string
-        fallback's (``iter_quads``) included.
+        fallback's (``match_column_chunks``) included.
 
         Each term it yields is one object per code for the whole call, and on
         the string fallback one object per spelling within a chunk and across
@@ -346,8 +360,10 @@ class VortexRdflibStore(Store):
         matches = None if codes is None else self._code_matches(native, pattern)
         if codes is not None and matches is not None:
             return self._rows_from_codes(opened, codes, matches, g_n3)
-        quads = native.iter_quads(*pattern, batch_rows=SETTINGS.triples_chunk_rows)
-        return self._rows_from_strings(opened, quads, g_n3)
+        # One named graph: every matched row is in it, so the graph column is
+        # not read.
+        columns = ("s", "p", "o", "g") if g_n3 is None else ("s", "p", "o")
+        return self._rows_from_strings(opened, _string_chunks(native, pattern, columns), g_n3)
 
     def _rows_from_codes(self, opened: OpenFile, codes: Codes, matches, g_n3: str | None):
         """The rows of ``matches`` — the code columns of one native match, or
@@ -425,41 +441,51 @@ class VortexRdflibStore(Store):
             # stops or a pull fails.
             del matches
 
-    def _rows_from_strings(self, opened: OpenFile, quads, g_n3: str | None):
+    def _rows_from_strings(self, opened: OpenFile, chunks, g_n3: str | None):
         """The rows of a quad pattern in the graph named ``g_n3`` as
         spellings — a layout without codes, or the code path off — from
-        ``quads``, the pattern's ``iter_quads``, which streams
-        ``SETTINGS.triples_chunk_rows`` rows at a time, so a read holds about
-        one chunk and a consumer that stops early stops the read; the
-        boundary races the query's token on the call and on every chunk.
-        Each term is built once per distinct spelling of a chunk: the memo
-        starts over every ``triples_chunk_rows`` rows, so it never holds more
-        than a chunk's terms, and keeps the last row's, so a triple whose
-        rows straddle the restart is still the same objects — the union's
-        rows of one triple are adjacent, told apart by identity."""
-        chunk_rows = SETTINGS.triples_chunk_rows
+        ``chunks``, the pattern's string columns (:func:`_string_chunks`),
+        ``SETTINGS.spelling_chunk_rows`` rows a chunk at most, so a read holds
+        about one chunk and a consumer that stops early stops the read; the
+        boundary races the query's token on the call and on every chunk. A
+        chunk holds the columns ``s``, ``p``, ``o``, and ``g`` unless
+        ``g_n3`` names the one graph. Each term is built once per distinct
+        spelling of a chunk: the memo starts over every chunk, so it never
+        holds more than a chunk's terms, and keeps the last row's, so a
+        triple whose rows straddle the restart is still the same objects —
+        the union's rows of one triple are adjacent, told apart by
+        identity."""
         fixed = None
         parse = self._from_n3_safe
         memo: dict[str, Node] = {}
-        left = chunk_rows
-        # Unpacked in the loop's target, a quad's tuple is let go at once.
-        for s_raw, p_raw, o_raw, g_raw in quads:
+        for chunk in chunks:
+            if not chunk[0]:
+                continue
             if g_n3 is not None and fixed is None:
                 fixed = opened.context_tuple(self, g_n3)
-            row = []
-            for raw in (s_raw, p_raw, o_raw):
-                node = memo.get(raw)
-                if node is None:
-                    node = memo[raw] = parse(raw)
-                row.append(node)
-            yield (
-                (row[0], row[1], row[2]),
-                (fixed if fixed is not None else opened.context_tuple(self, g_raw)),
-            )
-            left -= 1
-            if not left:
-                memo = {s_raw: memo[s_raw], p_raw: memo[p_raw], o_raw: memo[o_raw]}
-                left = chunk_rows
+            # Unpacked in the loop's target, a row's tuple is let go at once,
+            # and ``zip`` reuses it for the next row. A loop for each shape of
+            # chunk, the same but for the graph, so that no row pays to tell
+            # them apart: this is the read's hot path.
+            if fixed is not None:
+                for s_raw, p_raw, o_raw in zip(*chunk, strict=True):
+                    row = []
+                    for raw in (s_raw, p_raw, o_raw):
+                        node = memo.get(raw)
+                        if node is None:
+                            node = memo[raw] = parse(raw)
+                        row.append(node)
+                    yield (row[0], row[1], row[2]), fixed
+            else:
+                for s_raw, p_raw, o_raw, g_raw in zip(*chunk, strict=True):
+                    row = []
+                    for raw in (s_raw, p_raw, o_raw):
+                        node = memo.get(raw)
+                        if node is None:
+                            node = memo[raw] = parse(raw)
+                        row.append(node)
+                    yield (row[0], row[1], row[2]), opened.context_tuple(self, g_raw)
+            memo = {s_raw: memo[s_raw], p_raw: memo[p_raw], o_raw: memo[o_raw]}
 
     def _code_matches(
         self, native: boundary.NativeHandle, pattern: tuple
@@ -525,9 +551,11 @@ class VortexRdflibStore(Store):
                 # Native distinct, in first-seen order.
                 codes = memoryview(cols[3].distinct()).cast("Q").tolist()
                 return [opened.context_of_code(self, code)[0] for code in codes]
-        # The string fallback: the match streamed, its graph names kept once.
-        quads = native.iter_quads(s_n3, p_n3, o_n3, None, batch_rows=SETTINGS.triples_chunk_rows)
-        names = dict.fromkeys(quad[3] for quad in quads)
+        # The string fallback: the match's graph column streamed, its names
+        # kept once.
+        names: dict[str, None] = {}
+        for (graphs,) in _string_chunks(native, (s_n3, p_n3, o_n3, None), ("g",)):
+            names.update(dict.fromkeys(graphs))
         return [opened.context_tuple(self, name)[0] for name in names]
 
     def _terms(self) -> QueryTerms:
@@ -619,15 +647,13 @@ class VortexRdflibStore(Store):
         adjacent (every sort order a store holds ends in the graph), counted
         by runs of equal ``(s, p, o)`` spellings across chunks — no term is
         built."""
-        quads = boundary.native(self).iter_quads(
-            None, None, None, None, batch_rows=SETTINGS.triples_chunk_rows
-        )
+        chunks = _string_chunks(boundary.native(self), (None, None, None, None), ("s", "p", "o"))
         size, last = 0, None
-        for s, p, o, _ in quads:
-            key = (s, p, o)
-            if key != last:
-                size += 1
-                last = key
+        for chunk in chunks:
+            for key in zip(*chunk, strict=True):
+                if key != last:
+                    size += 1
+                    last = key
         return size
 
     def add(self, triple, context=None, quoted=False):

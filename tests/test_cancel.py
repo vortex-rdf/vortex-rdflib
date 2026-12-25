@@ -581,7 +581,7 @@ def test_a_point_read_checks_the_token_itself(graph, pattern, in_default_graph, 
 @pytest.fixture(scope="module")
 def default_vortex(tmp_path_factory):
     """This module's statements in the Default layout: with no dictionary the
-    store reads through ``iter_quads``, which races the token."""
+    store reads through ``match_column_chunks``, which races the token."""
     d = tmp_path_factory.mktemp("cancel-default")
     nt = d / "cancel.nt"
     nt.write_text(_statements(), encoding="utf-8")
@@ -601,8 +601,8 @@ def default_vortex(tmp_path_factory):
     ids=["pattern", "ground", "contexts"],
 )
 def test_the_string_fallback_races_the_token(default_vortex, in_memory, read):
-    """A store without the code path reads through ``iter_quads``, which
-    takes the token: inside ``cancel_scope`` a read goes through, and once the
+    """A store without the code path reads through ``match_column_chunks``,
+    which takes the token: inside ``cancel_scope`` a read goes through, and once the
     token is cancelled the next raises ``Cancelled`` from the native call."""
     graph = Graph(store=VortexRdflibStore(str(default_vortex), in_memory=in_memory))
     spy = native_spy(graph)
@@ -612,7 +612,7 @@ def test_the_string_fallback_races_the_token(default_vortex, in_memory, read):
         token.cancel()
         with pytest.raises(Cancelled):
             read(graph.store)
-    assert spy.names() == ["iter_quads", "iter_quads"]
+    assert spy.names() == ["match_column_chunks", "match_column_chunks"]
     assert all(options.get("cancel") is token for _, options in spy.calls)
 
 

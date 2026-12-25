@@ -21,8 +21,9 @@ scope's (:mod:`~vortex_rdflib.query_scope`), or outside any query the one
   token before the call (:func:`~vortex_rdflib.cancel.check_cancelled`).
 - ``get_quads`` checks the token before the call.
 - The batches (``count_quads_many``, ``match_codes_many``), the chunked
-  match (``match_code_chunks``) and the streamed quads (``iter_quads``, on the
-  call and on every chunk it pulls) always race it.
+  match (``match_code_chunks``) and its string columns
+  (``match_column_chunks``, on the call and on every chunk it pulls) always
+  race it.
 
 No caller passes ``cancel=`` itself.
 """
@@ -53,7 +54,7 @@ class NativeHandle(Protocol):
 
     def match_code_chunks(self, *pattern: Any, **options: Any) -> Any: ...
 
-    def iter_quads(self, *pattern: Any, **options: Any) -> Any: ...
+    def match_column_chunks(self, *pattern: Any, **options: Any) -> Any: ...
 
     def get_quads(self, *pattern: Any, **options: Any) -> Any: ...
 
@@ -320,12 +321,12 @@ class _Native:
             }
         return _Pulled(chunks, self._counted, "native_chunks_complete", event, started)
 
-    def iter_quads(self, *pattern, **options):
+    def match_column_chunks(self, *pattern, **options):
         # The string read was never traced (``match_columns`` before it), so
-        # its rows pass unwrapped: no event, and nothing per row.
+        # its chunks pass unwrapped: no event, and nothing per chunk.
         if self._counted:
             counters.add(native_calls=1)
-        return self._inner.iter_quads(*pattern, **self._racing(options))
+        return self._inner.match_column_chunks(*pattern, **self._racing(options))
 
     def get_quads(self, *pattern, **options):
         check_cancelled()

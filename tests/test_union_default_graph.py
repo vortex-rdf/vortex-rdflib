@@ -82,7 +82,14 @@ def test_the_union_holds_each_triple_once(
     if small:
         # Matches read in chunks of a few rows, joins streamed past a tiny
         # budget: the runs of one triple cross chunk boundaries.
-        for name in ("triples_chunk_rows", "piece_rows", "pair_budget", "chunk_start", "chunk_max"):
+        for name in (
+            "triples_chunk_rows",
+            "spelling_chunk_rows",
+            "piece_rows",
+            "pair_budget",
+            "chunk_start",
+            "chunk_max",
+        ):
             monkeypatch.setattr(SETTINGS, name, 3)
     store = VortexRdflibStore(str(stores[index]), in_memory=in_memory)
     assert store._union_has_repeats()
