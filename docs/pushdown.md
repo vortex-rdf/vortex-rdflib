@@ -1275,7 +1275,17 @@ feature over the offers
     shares variables with both sides is solved into the pairs of keys it
     matches: the codes of the variables it shares with each side. A key
     row then skips (`NOT EXISTS`) or keeps alone (`EXISTS`) the value rows
-    whose keys are paired with its own. A body `FILTER` that equates a
+    whose keys are paired with its own. The fold looks up no other pair,
+    so a body of one pattern is read for one side's codes alone: those of
+    the side that binds fewer distinct codes of the variables it shares,
+    the value side where both bind as many. It is planned as a lazy join's
+    one-pattern side is for its left rows
+    ([`_plan_side`](../src/vortex_rdflib/pushdown/blocks.py#L892)): probed
+    by those codes where the pattern holds far more rows, keep-scanned
+    where each probe would scan, matched whole otherwise. BI Q4's body is
+    probed by the offers' products, and reads 750 to 24,771 of the store's
+    212,342 feature pairs (vortex-rdflib#84). A body of several patterns is
+    solved whole. A body `FILTER` that equates a
     variable of the body with a side's is read as that variable shared,
     where it answers alike (see
     [An equality with the block](#filter-not-exists)). One that names one
@@ -1313,7 +1323,9 @@ precision, one addition after another, each key row's kept values in turn
 group is read once per key row. vortex-rdf/vortex-rdf#373 would fold them
 natively. The query trace records each fold as a `product_fold_complete`
 event, with the rows of both sides, the pairs the spanning conjunct
-matched, the groups and the rows folded.
+matched among the codes it was read for, the groups and the rows folded.
+A body of one pattern is traced as a lazy join's side, as a
+`join_plan_complete` event whose input rows are the codes it was read for.
 
 The block solver makes the product where the fold would answer differently,
 or might:
@@ -2245,7 +2257,11 @@ shapes under
   `FILTER` over the product filter their side before the fold: over one side
   or the other, constants, a variable no side binds, a comparison that errs,
   an unbound key; and that those over both sides, an `EXISTS` under `||` and
-  `RAND()` make the product.
+  `RAND()` make the product. Over products most of which have no offer, it
+  checks that a spanning body of one pattern is read for the codes of the
+  side that binds fewer of them: the offers' products in BSBM's query 4,
+  the key side's one feature where that is fewer. With every such body
+  probed or keep-scanned, the folded shapes still answer as Oxigraph does.
 - [`tests/pushdown/test_pushdown_exists_equalities.py`](../tests/pushdown/test_pushdown_exists_equalities.py)
   checks `EXISTS` bodies that equate a variable of their own with one of the
   block's against Oxigraph, file-backed and in memory: `=` either way round,

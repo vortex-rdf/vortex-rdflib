@@ -15,7 +15,8 @@ from tests.support import both_ways, captured_trace, store_file
 from vortex_rdf import serialize_rdf
 
 from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
-from vortex_rdflib.pushdown import aggregate
+from vortex_rdflib.pushdown import aggregate, planner
+from vortex_rdflib.settings import SETTINGS
 
 _XSD = "http://www.w3.org/2001/XMLSchema#"
 _INT = f"<{_XSD}integer>"
@@ -304,14 +305,48 @@ SHAPES = {
 }
 
 
-@pytest.fixture(scope="module")
-def quads_file(tmp_path_factory):
-    directory = tmp_path_factory.mktemp("product-folds")
+#: BSBM BI Q4's data in small, where most products have features and no
+#: offer: p1 has the features f1 and f2, p2 f2 and p3 f3, the offers o1 and
+#: o2 are p1's and o3 p2's, and 150 more products, offered by none, have f1
+#: and f2. The NOT EXISTS body ``?q <feature> ?f`` holds 304 pairs.
+UNOFFERED = "".join(
+    [
+        "<http://ex/p1> <http://ex/feature> <http://ex/f1> .\n",
+        "<http://ex/p1> <http://ex/feature> <http://ex/f2> .\n",
+        "<http://ex/p2> <http://ex/feature> <http://ex/f2> .\n",
+        "<http://ex/p3> <http://ex/feature> <http://ex/f3> .\n",
+        "<http://ex/o1> <http://ex/product> <http://ex/p1> .\n",
+        "<http://ex/o2> <http://ex/product> <http://ex/p1> .\n",
+        "<http://ex/o3> <http://ex/product> <http://ex/p2> .\n",
+        f'<http://ex/o1> <http://ex/price> "10"^^{_INT} .\n',
+        f'<http://ex/o2> <http://ex/price> "2"^^{_INT} .\n',
+        f'<http://ex/o3> <http://ex/price> "6"^^{_INT} .\n',
+        *[
+            f"<http://ex/x{i}> <http://ex/feature> <http://ex/f{f}> .\n"
+            for i in range(150)
+            for f in (1, 2)
+        ],
+    ]
+)
+
+
+def _serialized(tmp_path_factory, name: str, quads: str) -> str:
+    directory = tmp_path_factory.mktemp(name)
     source = directory / "data.nq"
-    source.write_text(DATA, encoding="utf-8")
+    source.write_text(quads, encoding="utf-8")
     path = directory / "data.vortex"
     serialize_rdf(str(source), str(path), layout="dictionary")
     return str(path)
+
+
+@pytest.fixture(scope="module")
+def quads_file(tmp_path_factory):
+    return _serialized(tmp_path_factory, "product-folds", DATA)
+
+
+@pytest.fixture(scope="module")
+def unoffered_file(tmp_path_factory):
+    return _serialized(tmp_path_factory, "unoffered", UNOFFERED)
 
 
 def _dataset(path: str, in_memory: bool = False) -> Dataset:
@@ -325,8 +360,8 @@ def _rows(dataset: Dataset, sparql: str) -> list[tuple]:
     )
 
 
-def _folds(monkeypatch, capsys, dataset: Dataset, sparql: str) -> list[dict]:
-    """The product folds the query's trace reports."""
+def _trace(monkeypatch, capsys, dataset: Dataset, sparql: str) -> list[dict]:
+    """The query's trace, its aggregate left to no rdflib evaluator."""
     monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
     register_sparql_pushdown()
     capsys.readouterr()
@@ -334,6 +369,12 @@ def _folds(monkeypatch, capsys, dataset: Dataset, sparql: str) -> list[dict]:
     trace = captured_trace(capsys)
     handed_back = [e["algebra_node"] for e in trace if e["event"] == "eval_part_fallback"]
     assert "AggregateJoin" not in handed_back
+    return trace
+
+
+def _folds(monkeypatch, capsys, dataset: Dataset, sparql: str) -> list[dict]:
+    """The product folds the query's trace reports."""
+    trace = _trace(monkeypatch, capsys, dataset, sparql)
     return [event for event in trace if event["event"] == "product_fold_complete"]
 
 
@@ -370,6 +411,55 @@ def test_q4_folds_each_feature_over_the_offers_without_it(quads_file, monkeypatc
     (fold,) = _folds(monkeypatch, capsys, dataset, sparql)
     assert (fold["key_rows"], fold["value_rows"], fold["matched_pairs"]) == (3, 5, 4)
     assert (fold["groups"], fold["folded_rows"]) == (3, 9)
+
+
+def _body_read(monkeypatch, capsys, path: str, sparql: str) -> tuple[dict, dict]:
+    """The query's answer checked against Oxigraph's over :data:`UNOFFERED`,
+    and its trace's one side join — the spanning body's — and one fold."""
+    dataset = _dataset(path)
+    assert _rows(dataset, sparql) == oracle.query_rows(UNOFFERED, sparql)
+    trace = _trace(monkeypatch, capsys, dataset, sparql)
+    (plan,) = [event for event in trace if event["event"] == "join_plan_complete"]
+    (fold,) = [event for event in trace if event["event"] == "product_fold_complete"]
+    return plan, fold
+
+
+def test_the_body_is_read_for_the_value_sides_codes(unoffered_file, monkeypatch, capsys):
+    """BSBM BI Q4's NOT EXISTS body is matched for the products the offers
+    bind alone, p1 and p2, which are fewer than the key side's features, as
+    a lazy join's one-pattern side is for its left rows: of its 304 pairs it
+    reads p1's two and p2's one, not those of the products no offer has."""
+    plan, fold = _body_read(monkeypatch, capsys, unoffered_file, FOLDED["not-exists"])
+    assert plan["strategy"] in ("probe", "keep_scan")
+    assert plan["input_rows"] == 2
+    assert (fold["key_rows"], fold["value_rows"], fold["matched_pairs"]) == (3, 3, 3)
+
+
+def test_the_body_is_read_for_the_key_sides_codes_where_fewer(unoffered_file, monkeypatch, capsys):
+    """Where the key side binds fewer codes — p3's one feature, against the
+    offers' two products — the body is matched for those: it reads f3's one
+    pair."""
+    sparql = """SELECT ?f (COUNT(*) AS ?n) (SUM(?v) AS ?s) WHERE {
+        <http://ex/p3> <http://ex/feature> ?f . ?o <http://ex/product> ?q ; <http://ex/price> ?v
+        FILTER NOT EXISTS { ?q <http://ex/feature> ?f } } GROUP BY ?f"""
+    plan, fold = _body_read(monkeypatch, capsys, unoffered_file, sparql)
+    assert plan["strategy"] in ("probe", "keep_scan")
+    assert plan["input_rows"] == 1
+    assert (fold["key_rows"], fold["value_rows"], fold["matched_pairs"]) == (1, 3, 1)
+
+
+@pytest.mark.parametrize("keep_scanned", [False, True], ids=["probed", "keep-scanned"])
+@pytest.mark.parametrize("sparql", FOLDED.values(), ids=FOLDED.keys())
+def test_a_body_read_for_one_sides_codes_answers_alike(
+    quads_file, monkeypatch, keep_scanned, sparql
+):
+    """With every one-pattern side planned for its left rows (no fanout
+    asked), probed or, past a probe budget of no rows, keep-scanned, the
+    answers stay SPARQL's."""
+    monkeypatch.setattr(SETTINGS, "probe_fanout", 0)
+    if keep_scanned:
+        monkeypatch.setattr(planner, "probe_budget", lambda: 0)
+    assert _rows(_dataset(quads_file), sparql) == oracle.query_rows(DATA, sparql)
 
 
 def test_a_conjunct_that_draws_anew_leaves_the_aggregate_to_rdflib(quads_file, monkeypatch, capsys):
