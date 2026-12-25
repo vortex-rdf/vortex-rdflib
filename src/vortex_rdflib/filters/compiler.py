@@ -43,12 +43,15 @@ class Derived(NamedTuple):
     :func:`compile_value` answers: a term view, ``ERROR`` or ``UNKNOWN``),
     and ``viewed`` whether the predicate reads the view elsewhere too: where
     no operand does, an env that carries the operands' values needs no view
-    at ``index``."""
+    at ``index``. ``spelled`` is the subexpression's value at a term's
+    spelling, without its view, where :func:`spelled_value` reads it, else
+    ``None``."""
 
     index: int
     key: tuple
     value: Callable
     viewed: bool = True
+    spelled: Callable | None = None
 
 
 class _Slots(dict):
@@ -181,7 +184,7 @@ def _derive(node, var, slots: _Slots, consts: dict):
             return _as_term(inner(alone))
 
         at = slots.width + len(derived)
-        derived.append(Derived(index, key, value))
+        derived.append(Derived(index, key, value, spelled=spelled_value(node, var)))
     else:
         value = derived[at - slots.width].value
     return lambda env: env[at] if len(env) > at else value((env[index],))
@@ -464,9 +467,22 @@ def _compile_regex(node, slots, consts):
 
 def _compile_cast(node, slots, consts):
     """An XSD cast of one operand (§17.5, :func:`.values.cast`), while the
-    function rdflib's evaluator calls for its IRI is rdflib's own cast: a
-    function an application registered under that IRI, any other function and
-    a call of another arity are left to rdflib's evaluator."""
+    function rdflib's evaluator calls for its IRI is rdflib's own cast
+    (:func:`_cast_target`); any other call is left to rdflib's evaluator."""
+    target = _cast_target(node)
+    if target is None:
+        raise _NotFast
+    return _strict(partial(values.cast, target), _compile(field(node, "expr")[0], slots, consts))
+
+
+def _cast_target(node) -> str | None:
+    """The type a ``Function`` node casts its one operand to, where the
+    function rdflib's evaluator calls for its IRI is rdflib's own cast to
+    one of :data:`.values.CAST_TYPES`; ``None`` for a function an
+    application registered under that IRI, any other function, and a call
+    of another arity."""
+    if getattr(node, "name", None) != "Function":
+        return None
     iri, args = field(node, "iri"), field(node, "expr")
     # rdflib keeps its registry and its cast private; without them, every
     # call is rdflib's.
@@ -481,8 +497,29 @@ def _compile_cast(node, slots, consts):
         or not isinstance(args, list)
         or len(args) != 1
     ):
-        raise _NotFast
-    return _strict(partial(values.cast, str(iri)), _compile(args[0], slots, consts))
+        return None
+    return str(iri)
+
+
+def spelled_value(node, var) -> Callable[[str], object] | None:
+    """The value of ``node``, an expression of the variable ``var``, at a term
+    of ``var``'s, read from the term's spelling without its view
+    (vortex-rdflib#94), where ``node`` casts ``var``'s string:
+    ``T(xsd:string(var))`` or ``T(STR(var))``, ``T`` a cast but to
+    xsd:string (:func:`.values.spelled_cast`), as BSBM BI Q5 and Q8 read a
+    price; ``None`` for any other expression. Each cast is rdflib's own
+    (:func:`_cast_target`), as the compiled expression reads it."""
+    target = _cast_target(node)
+    if target is None or target == values.XSD_STRING:
+        return None
+    (string,) = field(node, "expr")
+    if getattr(string, "name", None) == "Builtin_STR":
+        of = field(string, "arg")
+    elif _cast_target(string) == values.XSD_STRING:
+        (of,) = field(string, "expr")
+    else:
+        return None
+    return values.spelled_cast(target) if var_like(of) and of == var else None
 
 
 def compile_fast(

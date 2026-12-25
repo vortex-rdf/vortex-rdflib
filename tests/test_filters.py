@@ -676,6 +676,105 @@ def test_a_cast_an_application_registered_is_left_to_rdflib():
     assert filters.compiler.compile_fast(expr, (V,), {}) is not None
 
 
+#: Casts of a variable's string, which a term's spelling answers without its
+#: view (vortex-rdflib#94): BSBM BI Q5's and Q8's ``xsd:float(xsd:string(?price))``
+#: among them.
+SPELLED_CASTS = [
+    f"xsd:{target}({string}(?v))"
+    for target in ("integer", "decimal", "float", "double", "boolean", "dateTime")
+    for string in ("xsd:string", "STR")
+]
+
+#: Spellings a cast of a string reads besides the corpus's: XML Schema's
+#: whitespace around a value, the edges of the lexical spaces, values past
+#: a float's range, an unknown datatype as BSBM writes prices, a tag, dates,
+#: IRIs whose string is or is not a number, and a tab the spelling escapes.
+CAST_SPELLINGS = [
+    '" 12 "',
+    '"1."',
+    '".5"',
+    '"-.5e-3"',
+    '"1e"',
+    '"+INF"',
+    '"inf"',
+    '"-0"',
+    '"0001"',
+    '"3.4028235e38"',
+    '"1e400"',
+    '"10.11"^^<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/USD>',
+    '"1"@en',
+    '"true"',
+    '"2008-04-26T00:00:00Z"',
+    '"2008-04-26"',
+    "<1>",
+    "<http://ex.org/1>",
+    "<urn:x:2>",
+    '"\\t5"',
+]
+
+
+def _seen(value):
+    """A value as SPARQL sees it: a term view's kind, datatype, tag and
+    lexical form, or the sentinel it is."""
+    if isinstance(value, TermView):
+        return (value.kind, value.dt, value.lang, value.lex)
+    return value
+
+
+@pytest.mark.parametrize("cast", SPELLED_CASTS)
+def test_a_cast_of_a_string_is_read_from_the_spelling(cast):
+    """A cast of a variable's string reads a literal's lexical form or an
+    IRI's string from the term's spelling, without the term's view: at
+    every spelling it is the value the compiled expression computes over the
+    view. A spelling that escapes a character is left to the view."""
+    expr = filter_expr(f"{cast} = 1").expr
+    spelled = filters.compiler.spelled_value(expr, V)
+    value = filters.compiler.compile_value(expr, (V,), {})
+    assert spelled is not None and value is not None
+    for spelling in [s for s in SPELLINGS if s is not None] + CAST_SPELLINGS:
+        read = spelled(spelling)
+        if "\\" in spelling:
+            assert read is None, spelling
+        else:
+            expected = value((parse_spelling(spelling),))
+            assert _seen(read) == _seen(expected), (cast, spelling, read, expected)
+
+
+@pytest.mark.parametrize(
+    "sparql_expr",
+    [
+        "xsd:float(?v)",  # the term's value, not its string
+        "xsd:string(?v)",
+        "STR(?v)",
+        "xsd:string(xsd:string(?v))",
+        "xsd:float(xsd:string(?v)) + 1",
+        "xsd:float(LCASE(?v))",
+        "xsd:float(STR(LCASE(?v)))",
+        "xsd:float(xsd:string(?w))",  # another variable's string
+    ],
+)
+def test_only_a_cast_of_the_variables_string_is_read_from_the_spelling(sparql_expr):
+    assert filters.compiler.spelled_value(filter_expr(f"{sparql_expr} = 1").expr, V) is None
+
+
+@pytest.mark.parametrize("registered", ["float", "string"])
+def test_a_cast_an_application_registered_is_not_read_from_the_spelling(registered):
+    """Where an application registers its own function under the cast's IRI,
+    or under xsd:string's, rdflib's evaluator calls it: the spelling answers
+    neither."""
+    from rdflib.plugins.sparql import operators
+
+    expr = filter_expr("xsd:float(xsd:string(?v)) < 5").expr
+    iri = URIRef(XSD + registered)
+    rdflib_cast = operators._CUSTOM_FUNCTIONS[iri]
+    operators.register_custom_function(iri, lambda expr, ctx: Literal(0.0), override=True, raw=True)
+    try:
+        assert filters.compiler.spelled_value(expr, V) is None
+    finally:
+        operators._CUSTOM_FUNCTIONS[iri] = rdflib_cast
+    assert filters.compiler.spelled_value(expr, V) is not None
+
+
 @pytest.mark.parametrize("sparql_expr", ["?v * 2 > 3", "?v / 2 > 1"])
 @pytest.mark.parametrize(
     ("spelling", "expected"),

@@ -142,6 +142,10 @@ class _Fold:
     #: query's values of it by code (``QueryTerms.values``) are shared with
     #: every FILTER operand of the same expression.
     key: tuple | None = None
+    #: The expression's value at a term's spelling, without its view, where
+    #: :func:`~vortex_rdflib.filters.compiler.spelled_value` reads it, else
+    #: ``None``.
+    spelled: Callable | None = None
 
     @property
     def res(self) -> Variable:
@@ -170,10 +174,11 @@ def _fold(ctx, agg) -> _Fold:
     variables = exprs.expr_vars(arg)
     if len(variables) != 1 or ctx[variables[0]] is not None:
         raise NotImplementedError
-    value = compiler.compile_value(arg, (variables[0],), {})
+    var = variables[0]
+    value = compiler.compile_value(arg, (var,), {})
     if value is None:
         raise NotImplementedError
-    return _Fold(agg, variables[0], value, exprs.value_key(arg, variables[0]))
+    return _Fold(agg, var, value, exprs.value_key(arg, var), compiler.spelled_value(arg, var))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1181,7 +1186,10 @@ def _arguments(ctx, store, fold: _Fold, codes: set) -> tuple[dict, dict]:
     of the fast route's, or rdflib's term where the fast route leaves the
     value ``UNKNOWN``. The fast route's values of an expression are the
     query's (``QueryTerms.values``): each code is computed once, for the
-    fold and for every FILTER operand of the same expression."""
+    fold and for every FILTER operand of the same expression, the codes
+    decoded in one batch — their spellings where the expression is a cast
+    of the variable's string, which they answer without a term view
+    (``filters.operand_values``)."""
     table: dict = {None: values.ERROR}
     results: dict = {}
     if fold.value is None:
@@ -1189,10 +1197,7 @@ def _arguments(ctx, store, fold: _Fold, codes: set) -> tuple[dict, dict]:
             table[code] = _number(view)
         return table, results
     computed = store._terms().values.setdefault(fold.key, {})
-    missing = [code for code in codes if code not in computed]
-    views = _views(store, [c for c in missing if c is not None])
-    for code in missing:
-        computed[code] = fold.value((None if code is None else views[code],))
+    filters.operand_values(store, fold, codes, computed, {})
     unknown = []
     for code in codes:
         value = computed[code]
