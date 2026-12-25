@@ -125,6 +125,10 @@ class _Fold:
     agg: Any
     var: Variable
     value: Callable | None = None
+    #: The expression's :func:`~vortex_rdflib.filters.exprs.value_key`: the
+    #: query's values of it by code (``QueryTerms.values``) are shared with
+    #: every FILTER operand of the same expression.
+    key: tuple | None = None
 
     @property
     def res(self) -> Variable:
@@ -156,7 +160,7 @@ def _fold(ctx, agg) -> _Fold:
     value = compiler.compile_value(arg, (variables[0],), {})
     if value is None:
         raise NotImplementedError
-    return _Fold(agg, variables[0], value)
+    return _Fold(agg, variables[0], value, exprs.value_key(arg, variables[0]))
 
 
 @dataclass(frozen=True, slots=True)
@@ -807,17 +811,23 @@ def _arguments(ctx, store, fold: _Fold, codes: set) -> tuple[dict, dict]:
     :data:`_NOT_NUMBER` for another term, ``ERROR`` — and, for an
     expression, what it evaluates to where that is not an error: a term view
     of the fast route's, or rdflib's term where the fast route leaves the
-    value ``UNKNOWN``."""
-    views = _views(store, [c for c in codes if c is not None])
+    value ``UNKNOWN``. The fast route's values of an expression are the
+    query's (``QueryTerms.values``): each code is computed once, for the
+    fold and for every FILTER operand of the same expression."""
     table: dict = {None: values.ERROR}
     results: dict = {}
     if fold.value is None:
-        for code, view in views.items():
+        for code, view in _views(store, [c for c in codes if c is not None]).items():
             table[code] = _number(view)
         return table, results
+    computed = store._terms().values.setdefault(fold.key, {})
+    missing = [code for code in codes if code not in computed]
+    views = _views(store, [c for c in missing if c is not None])
+    for code in missing:
+        computed[code] = fold.value((None if code is None else views[code],))
     unknown = []
     for code in codes:
-        value = fold.value((None if code is None else views[code],))
+        value = computed[code]
         if value is values.UNKNOWN:
             unknown.append(code)
         elif value is not values.ERROR:

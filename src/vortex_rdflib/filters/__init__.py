@@ -73,7 +73,10 @@ class Conjunct:
     its kind alone holds for (``code_predicates``), an IRI equality or
     inequality (``native_filters`` and ``code_predicates``) or a predicate
     ``filter_codes`` decides (``native_filters``) — and ``keep``, the one of
-    those a native match takes too (``native_filters``). Two conjuncts are
+    those a native match takes too (``native_filters``). For several
+    variables, ``derived`` are the operands of one variable the fast route
+    compiled apart (:class:`.compiler.Derived`), whose values a predicate
+    over codes reads once per code (:func:`_code_env`). Two conjuncts are
     two, however alike: a relation names the ones it applied by identity."""
 
     expr: Any
@@ -83,6 +86,7 @@ class Conjunct:
     ctx: Any = None
     decision: Kinds | IriIn | IriNotIn | FilterCodes | None = None
     keep: Kinds | IriIn | None = None
+    derived: tuple = ()
 
     def decide(self, views: tuple | None, key: Sequence, decode: Callable | None = None) -> bool:
         """Its answer for one assignment of its variables, ``key`` (their
@@ -176,7 +180,10 @@ def _compile_conjunct(expr, variables: tuple, consts: dict, ctx) -> Conjunct:
     IRI equality, or kinds that run together), an IRI inequality, decided
     by codes but no keep, or a ``filter_codes`` predicate
     (:func:`.native.native_shape`)."""
-    fast = compiler.compile_fast(expr, variables, consts) if SETTINGS.fast_filters else None
+    derived: list = []
+    fast = (
+        compiler.compile_fast(expr, variables, consts, derived) if SETTINGS.fast_filters else None
+    )
     decision = keep = None
     if len(variables) == 1:
         if fast is not None and SETTINGS.code_predicates and compiler.is_kind_only(expr):
@@ -191,7 +198,7 @@ def _compile_conjunct(expr, variables: tuple, consts: dict, ctx) -> Conjunct:
                 decision = shape
                 if isinstance(shape, IriIn):
                     keep = shape
-    return Conjunct(expr, variables, fast, consts, ctx, decision, keep)
+    return Conjunct(expr, variables, fast, consts, ctx, decision, keep, tuple(derived))
 
 
 def analyze_expr(expr, block_vars, ctx, visible: dict) -> FilterPlan:
@@ -363,11 +370,10 @@ def _python_routes(store, conjuncts: list, codes, views: dict) -> set:
     return remaining if isinstance(remaining, set) else set(remaining)
 
 
-def _code_views(store, views: dict) -> Callable[[tuple], tuple]:
-    """The term views of a code tuple, for a fast route: each code parsed
-    into a view once, through ``views``, a dictionary code decoded and a
-    negative (query-constant) one taken from the query's foreign terms; an
-    unbound ``None`` stays unbound."""
+def _view_at(store, views: dict) -> Callable[[int], TermView]:
+    """The term view of a code, parsed once, through ``views``: a dictionary
+    code decoded, a negative (query-constant) one taken from the query's
+    foreign terms."""
 
     def view_at(code):
         view = views.get(code)
@@ -378,10 +384,54 @@ def _code_views(store, views: dict) -> Callable[[tuple], tuple]:
                 view = views[code] = parse_spelling(store._opened().codes.spelling(code))
         return view
 
+    return view_at
+
+
+def _code_views(store, views: dict) -> Callable[[tuple], tuple]:
+    """The term views of a code tuple, for a fast route: each code parsed
+    into a view once (:func:`_view_at`); an unbound ``None`` stays
+    unbound."""
+    view_at = _view_at(store, views)
+
     def views_of(key: tuple) -> tuple:
         return tuple(None if code is None else view_at(code) for code in key)
 
     return views_of
+
+
+def _code_env(store, conjunct: Conjunct, views: dict) -> Callable[[tuple], tuple]:
+    """The fast route's env for a tuple of codes: their term views
+    (:func:`_view_at`, parsed into ``views``) and, past them, the value of
+    each operand the conjunct compiled apart (``Conjunct.derived``). That
+    value is read from the query's table of the operand's values by code
+    (``QueryTerms.values``), which each conjunct and aggregate of the query
+    that computes the operand fills: it is computed once per code, from the
+    code's view. A variable only those operands read has no view in the env
+    (``None``): a code whose values are all in the tables is not decoded."""
+    derived = conjunct.derived
+    if not derived:
+        return _code_views(store, views)
+    view_at = _view_at(store, views)
+    unviewed = {d.index for d in derived if not d.viewed}
+    wanted = tuple(index not in unviewed for index in range(len(conjunct.vars)))
+    tables = store._terms().values
+    columns = tuple((d.index, tables.setdefault(d.key, {}), d.value) for d in derived)
+
+    def env_of(key: tuple) -> tuple:
+        env = tuple(
+            view_at(code) if want and code is not None else None
+            for want, code in zip(wanted, key, strict=True)
+        )
+        extra = []
+        for index, table, value in columns:
+            code = key[index]
+            known = table.get(code)
+            if known is None:
+                known = table[code] = value((None if code is None else view_at(code),))
+            extra.append(known)
+        return env + tuple(extra)
+
+    return env_of
 
 
 def tuple_predicate(
@@ -391,18 +441,16 @@ def tuple_predicate(
     distinct code tuple; ``positions`` are the variables' row indexes and
     ``shared_views`` a parsed-term cache shared with the caller."""
     memo: dict = {}
-    views_of = None
+    env_of = None
     if conjunct.fast is not None:
-        views_of = _code_views(store, {} if shared_views is None else shared_views)
+        env_of = _code_env(store, conjunct, {} if shared_views is None else shared_views)
     decode = store._decode_term
 
     def predicate(row) -> bool:
         key = tuple(row[i] for i in positions)
         r = memo.get(key)
         if r is None:
-            r = memo[key] = conjunct.decide(
-                None if views_of is None else views_of(key), key, decode
-            )
+            r = memo[key] = conjunct.decide(None if env_of is None else env_of(key), key, decode)
         return r
 
     return predicate
@@ -509,13 +557,13 @@ def tuple_fast_reject_predicate(
     if fast is None:
         raise ValueError("tuple_fast_reject_predicate requires a fast conjunct")
     memo: dict = {}
-    views_of = _code_views(store, {} if shared_views is None else shared_views)
+    env_of = _code_env(store, conjunct, {} if shared_views is None else shared_views)
 
     def predicate(row) -> bool:
         key = tuple(row[index] for index in positions)
         result = memo.get(key)
         if result is None:
-            result = memo[key] = fast(views_of(key))
+            result = memo[key] = fast(env_of(key))
         return result is not False
 
     return predicate
@@ -547,10 +595,31 @@ def decode_views(store, codes, views: dict) -> None:
         views[code] = parse_spelling(spelling)
 
 
-def prime_tuple_views(store, rows, positions, views: dict) -> None:
-    """Decode, in one batch, the dictionary codes ``rows`` hold at
-    ``positions`` that ``views`` lacks — for tuple predicates about to read
-    every row, which would otherwise decode them one call at a time."""
-    codes = {row[position] for row in rows for position in positions}
+def prime_tuple_views(store, rows, conjuncts, positions, views: dict) -> None:
+    """Decode, in one batch, the dictionary codes ``rows`` hold that the
+    fast routes of ``conjuncts`` will parse and ``views`` lacks — for tuple
+    predicates about to read every row, which would otherwise decode them
+    one call at a time. ``positions`` are each conjunct's variables' row
+    indexes. A variable a route reads only through operands compiled apart
+    (``Conjunct.derived``) needs only the codes one of their tables lacks
+    (:func:`_code_env`)."""
+    tables = store._terms().values
+    every: set = set()
+    codes: set = set()
+    for conjunct, indexes in zip(conjuncts, positions, strict=True):
+        if conjunct.fast is None:
+            continue
+        apart: dict[int, list] = {}
+        for d in conjunct.derived:
+            if not d.viewed:
+                apart.setdefault(d.index, []).append(tables.get(d.key, {}))
+        for index, position in enumerate(indexes):
+            known = apart.get(index)
+            if known is None:
+                every.add(position)
+            else:
+                column = {row[position] for row in rows}
+                codes.update(code for code in column if any(code not in t for t in known))
+    codes.update(row[position] for row in rows for position in every)
     codes.discard(None)
     decode_views(store, [code for code in codes if code >= 0], views)

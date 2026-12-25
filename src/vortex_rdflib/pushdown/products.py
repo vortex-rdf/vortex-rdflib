@@ -4,9 +4,16 @@ binds every variable the aggregate folds, which share no variable. The
 aggregate folds the value side into the group of each key row
 (``aggregate._fold_product``), and the pairs are never made.
 
-A ``FILTER`` over the product made of ``NOT EXISTS`` and ``EXISTS``
-conjuncts alone is answered as the block solver answers it on the made
-product (``blocks._solve_filter``), each conjunct solved once:
+A ``FILTER`` over the product is answered as the block solver answers it
+on the made product (``blocks._solve_filter``), each conjunct solved once.
+A row is kept where every conjunct is true, so a conjunct is tested where
+its variables are bound:
+
+- one that is no (NOT) EXISTS and names one side's variables alone, by that
+  side's FILTER, which the block solver pushes into its scans as it would
+  the made product's (vortex-rdflib#73): it has the same value in every pair
+  that side's row is in. One that names neither side's goes with the key
+  side: it has the same value in every pair;
 
 - one that names variables of both sides, into the pairs of keys its
   body's solutions bind — the codes of the variables it shares with each
@@ -14,10 +21,13 @@ product (``blocks._solve_filter``), each conjunct solved once:
   with a side's read as that variable shared where it answers alike
   (``blocks._shared_equalities``). A key row skips (keeps) the value rows
   whose keys its keys are paired with. At most one such conjunct;
-- one that names one side's variables alone, as that side's semi- or
-  anti-join (``blocks._apply_exists``), before the fold.
+- a (NOT) EXISTS that names one side's variables alone, as that side's
+  semi- or anti-join (``blocks._apply_exists``), before the fold.
 
-Any other shape is the block solver's, which makes the product.
+Any other shape is the block solver's, which makes the product: among
+them a conjunct that names both sides' variables, which is decided per
+pair, and one that holds an EXISTS under another operator, which rdflib's
+evaluator decides seeing the whole row.
 """
 
 from dataclasses import dataclass
@@ -33,7 +43,8 @@ from .algebra import Block
 class Product:
     """A cross product under an aggregate: its ``key`` side, which binds every
     group key, its ``value`` side, which binds every variable the aggregate
-    folds, the frames the block solver would solve them under, and the
+    folds — each under a FILTER of the FILTER's other conjuncts over it —
+    the frames the block solver would solve them under, and the
     (NOT) EXISTS conjuncts over it: at most one ``spanning`` both sides, the
     others over one side alone (``key_exists``, ``value_exists``)."""
 
@@ -79,11 +90,12 @@ def plan(ctx, store, node: Block, scope, group_vars, fold_vars, count_vars) -> P
     if sides is None:
         return None
     exists: list = []
+    others: list = []
     if isinstance(node, algebra.Filter):
-        found = _exists_only(ctx, node, scope)
+        found = _filter_parts(ctx, node, scope)
         if found is None:
             return None
-        exists = found
+        exists, others = found
     key, value, key_frame, value_frame = sides
     if any(ctx[var] is not None for var in (*key.vars, *value.vars)):
         return None
@@ -95,6 +107,16 @@ def plan(ctx, store, node: Block, scope, group_vars, fold_vars, count_vars) -> P
         return None
     if not all(var in key_vars or var in value_vars for var in count_vars):
         return None
+    on_key: list = []
+    on_value: list = []
+    for conjunct in others:
+        names = frozenset(conjunct.vars)
+        if names & key_vars and names & value_vars:
+            return None
+        (on_value if names & value_vars else on_key).append(conjunct.expr)
+    if isinstance(node, algebra.Filter):
+        key = _filtered(key, on_key, node.kept)
+        value = _filtered(value, on_value, node.kept)
     spanning, key_exists, value_exists = None, [], []
     for conjunct in exists:
         names = frozenset(conjunct.conjunct.vars)
@@ -111,22 +133,35 @@ def plan(ctx, store, node: Block, scope, group_vars, fold_vars, count_vars) -> P
     )
 
 
-def _exists_only(ctx, node: algebra.Filter, scope) -> list | None:
-    """The (NOT) EXISTS conjuncts of a FILTER made of nothing else, which the
-    block solver joins as semi- or anti-joins once it has made the product
-    (``blocks._solve_filter``, whose checks these are); ``None`` otherwise."""
+def _filter_parts(ctx, node: algebra.Filter, scope) -> tuple | None:
+    """A FILTER's (NOT) EXISTS conjuncts, which the block solver joins as
+    semi- or anti-joins once it has made the product
+    (``blocks._solve_filter``, whose checks these are), and its other
+    conjuncts; ``None`` where the block solver would not take the FILTER
+    (an impure conjunct such as ``RAND()``, which draws anew for each pair,
+    is one: see ``filters.analyze_expr``), and where a conjunct holds an
+    EXISTS under another operator."""
     if scope.var is not None:
         return None
     try:
         plan = filters.analyze_filter(
             node.expr, node.kept, algebra._group_vars(ctx, node.inner), ctx
         )
-        if plan.conjuncts or not plan.exists:
-            return None
         blocks._reject_forgotten_exists(ctx, [e.conjunct for e in plan.exists], plan.allowed)
     except NotImplementedError:
         return None
-    return list(plan.exists)
+    others = plan.conjuncts
+    if any(filters.exprs.has_exists(conjunct.expr) for conjunct in others):
+        return None
+    return list(plan.exists), others
+
+
+def _filtered(side: Block, exprs: list, kept: frozenset | None) -> Block:
+    """``side`` under a FILTER of each of ``exprs``, which sees the context
+    variables ``kept`` as the product's FILTER does."""
+    for expr in reversed(exprs):
+        side = algebra.Filter(side.vars, side.bound_vars, side.nullable, expr, kept, side)
+    return side
 
 
 def _sides(node: Block, scope, group_vars: frozenset) -> tuple | None:

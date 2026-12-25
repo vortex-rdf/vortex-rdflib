@@ -58,6 +58,34 @@ def test_filter_reuses_the_terms_its_early_pass_decoded(tmp_path):
     assert counting.decoded == 3000
 
 
+def test_an_operand_of_one_variable_is_computed_once_per_code(tmp_path, monkeypatch):
+    """A conjunct over two variables computes its operand of one variable,
+    ``xsd:integer(STR(?a))``, once per code of ``?a``, however many rows
+    carry the code: the 400 rows of this cross product cast 20 terms, the
+    mid-join pass and the FILTER above it reading the same values. The
+    answer is rdflib's."""
+    graph = three_predicate_graph(tmp_path, "t", lambda i: i + 5, n=20)
+    sparql = """PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+        SELECT ?a ?b WHERE {
+            ?s <http://ex.org/p> ?a .
+            ?t <http://ex.org/q> ?b
+            FILTER(xsd:integer(STR(?a)) < ?b) }"""
+    casts: list = []
+    original = filters.values.cast
+    monkeypatch.setattr(
+        filters.values, "cast", lambda target, a: casts.append(a) or original(target, a)
+    )
+    register_sparql_pushdown()
+    rows = run(graph, sparql)
+    assert len(casts) == 20
+    monkeypatch.setattr(filters.values, "cast", original)
+    unregister_sparql_pushdown()
+    try:
+        assert rows == run(graph, sparql)
+    finally:
+        register_sparql_pushdown()
+
+
 def test_filter_is_pushed_into_the_pattern_scan(graph, monkeypatch):
     """A single-variable conjunct restricts the pattern before any row is
     built, on the fast route: rdflib's evaluator is never consulted."""

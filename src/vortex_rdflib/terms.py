@@ -46,6 +46,22 @@ def unescape(raw: str) -> str:
     return _ESCAPE_RE.sub(_unescape_match, raw)
 
 
+class _Unread:
+    """The marker of a view's number before anything has read it."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "UNREAD"
+
+    def __reduce__(self) -> str:
+        return "UNREAD"  # pickled by name: a copied view keeps the one marker
+
+
+#: A view's number before anything has read it (``TermView.operand``).
+UNREAD = _Unread()
+
+
 class TermView:
     """A parsed spelling.
 
@@ -54,15 +70,19 @@ class TermView:
     literal ``lex`` is the unescaped lexical form, ``dt`` the datatype IRI
     (``None`` for plain and language-tagged literals) and ``lang`` the
     language tag; for an IRI ``lex`` is the IRI, for a blank node the label.
+    ``operand`` is the number the view reads as, kept by the first read
+    (``filters.values.numeric_operand``), :data:`UNREAD` until then: a
+    view compared on many rows is parsed once.
     """
 
-    __slots__ = ("kind", "lex", "dt", "lang")
+    __slots__ = ("kind", "lex", "dt", "lang", "operand")
 
     def __init__(self, kind: str, lex: str, dt: str | None = None, lang: str | None = None):
         self.kind = kind
         self.lex = lex
         self.dt = dt
         self.lang = lang
+        self.operand: tuple | _Unread | None = UNREAD
 
     def __repr__(self) -> str:
         return f"TermView({self.kind}, {self.lex!r}, dt={self.dt!r}, lang={self.lang!r})"

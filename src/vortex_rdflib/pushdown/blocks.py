@@ -309,13 +309,7 @@ def _solve_filter(ctx, store, node: algebra.Filter, frame: _Frame) -> Relation:
         if rel.rows is not None:
             # Only the fast route reads parsed terms; a generic-only conjunct
             # decodes through the query's term cache.
-            columns = {
-                index
-                for conjunct, indexes in zip(residual, positions, strict=True)
-                if conjunct.fast is not None
-                for index in indexes
-            }
-            filters.prime_tuple_views(store, rel.rows, columns, views)
+            filters.prime_tuple_views(store, rel.rows, residual, positions, views)
         preds = tuple(
             filters.tuple_predicate(store, conjunct, indexes, views)
             for conjunct, indexes in zip(residual, positions, strict=True)
