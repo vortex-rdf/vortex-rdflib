@@ -68,6 +68,14 @@ FOLDED = {
     "exists": f"""SELECT ?f (COUNT(*) AS ?n) (SUM(?v) AS ?s) (MAX(?v) AS ?hi) WHERE {{
         {_FEATURES} ?o <http://ex/product> ?q ; <http://ex/price> ?v .
         FILTER EXISTS {{ ?q <http://ex/feature> ?f }} }} GROUP BY ?f""",
+    # The same, the feature named in a body FILTER (vortex-rdflib#72): the
+    # features are IRIs, so ?g = ?f is ?f shared.
+    "not-exists-equal": f"""SELECT ?f (COUNT(*) AS ?n) (SUM(?v) AS ?s) WHERE {{ {_FEATURES}
+        ?o <http://ex/product> ?q ; <http://ex/price> ?v .
+        FILTER NOT EXISTS {{ ?q <http://ex/feature> ?g FILTER (?g = ?f) }} }} GROUP BY ?f""",
+    "exists-same-term": f"""SELECT ?f (COUNT(*) AS ?n) (MAX(?v) AS ?hi) WHERE {{
+        {_FEATURES} ?o <http://ex/product> ?q ; <http://ex/price> ?v .
+        FILTER EXISTS {{ ?q <http://ex/feature> ?g FILTER sameTerm(?f, ?g) }} }} GROUP BY ?f""",
     "no-filter": f"""SELECT ?f (COUNT(*) AS ?n) (SUM(?v) AS ?s) WHERE {{ {_FEATURES}
         ?o <http://ex/price> ?v }} GROUP BY ?f""",
     # Four equal floats: any order of the single-precision additions gives
