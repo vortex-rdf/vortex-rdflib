@@ -283,10 +283,13 @@ def block(node, every_row: bool = False) -> Block:
         return Bgp(found, found, frozenset(), triples)
     if name == "Filter":
         inner = block(field(node, "p"), every_row)
-        isolated = not field(node, "no_isolated_scope")
-        kept = (_kept(node) or frozenset()) if isolated else None
         return Filter(
-            inner.vars, inner.bound_vars, inner.nullable, field(node, "expr"), kept, inner
+            inner.vars,
+            inner.bound_vars,
+            inner.nullable,
+            field(node, "expr"),
+            _filter_kept(node),
+            inner,
         )
     if name == "Graph":
         inner = block(field(node, "p"), every_row)
@@ -381,6 +384,16 @@ def _kept(node) -> frozenset | None:
     """rdflib's ``_vars`` of an algebra node, ``None`` where it has none."""
     found = field(node, "_vars")
     return None if found is None else frozenset(found)
+
+
+def _filter_kept(node) -> frozenset | None:
+    """The variables of its context a ``Filter`` node's expression sees, as
+    rdflib's ``evalFilter`` has them: those of its ``_vars``, or every one
+    (``None``) where it shares its group's scope (``no_isolated_scope``), as
+    a ``HAVING`` does."""
+    if field(node, "no_isolated_scope"):
+        return None
+    return _kept(node) or frozenset()
 
 
 def _values_table(rows) -> tuple[tuple, tuple, frozenset]:

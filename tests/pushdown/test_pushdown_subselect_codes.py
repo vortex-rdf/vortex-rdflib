@@ -94,13 +94,65 @@ BESIDE = {
           GROUP BY ?p } }""",
 }
 
-#: Sub-SELECTs whose query is no aggregate's solutions renamed: the block
-#: joins their solutions encoded again.
+#: The offers of each product: the groups the HAVINGs below decide.
+_OFFERS = "SELECT ?p (COUNT(*) AS ?n) WHERE { ?q <http://ex/product> ?p } GROUP BY ?p"
+#: The prices of each product's offers.
+_PRICED = "?q <http://ex/product> ?p ; <http://ex/price> ?x"
+
+#: Sub-SELECTs with a HAVING, which the hook decides over the codes its
+#: aggregate answers with (vortex-rdflib#93), by name; each a leaf of a
+#: block, joined or under an aggregate.
+HAVING = {
+    # BSBM BI Q3's shape: a sub-SELECT whose HAVING keeps some groups, joined.
+    "joined": f"""SELECT ?o ?n WHERE {{ ?o <http://ex/product> ?p .
+        {{ {_OFFERS} HAVING (COUNT(*) > 1) }} }}""",
+    "counted": f"SELECT (COUNT(*) AS ?c) WHERE {{ {{ {_OFFERS} HAVING (COUNT(*) > 1) }} }}",
+    # p3's sum errs on "n/a", and so does its HAVING: the group goes.
+    "sum-errs": f"""SELECT ?o ?t WHERE {{ ?o <http://ex/product> ?p .
+        {{ SELECT ?p (SUM(?x) AS ?t) WHERE {{ {_PRICED} }} GROUP BY ?p
+           HAVING (SUM(?x) > 4) }} }}""",
+    "avg": f"""SELECT ?o ?a WHERE {{ ?o <http://ex/product> ?p .
+        {{ SELECT ?p (AVG(?x) AS ?a) WHERE {{ {_PRICED} }} GROUP BY ?p
+           HAVING (AVG(?x) >= 3) }} }}""",
+    # Two conditions, one over an aggregate the sub-SELECT does not project.
+    "two-conditions": f"""SELECT (COUNT(*) AS ?c) (SUM(?n) AS ?s) WHERE {{
+        {{ SELECT ?p (COUNT(*) AS ?n) WHERE {{ {_PRICED} }} GROUP BY ?p
+           HAVING (COUNT(*) > 1) (SUM(?x) < 10) }} }}""",
+    # A group key, which rdflib reads as a SAMPLE of it.
+    "group-key": f"""SELECT ?o ?n WHERE {{ ?o <http://ex/product> ?p .
+        {{ {_OFFERS} HAVING (isIRI(?p) && ?p != <http://ex/p2>) }} }}""",
+    "distinct": """SELECT ?f ?k WHERE { ?x <http://ex/feature> ?f .
+        { SELECT ?f (COUNT(DISTINCT ?p) AS ?k) WHERE { ?p <http://ex/feature> ?f } GROUP BY ?f
+          HAVING (COUNT(DISTINCT ?p) > 1) } }""",
+    # A term the store holds, p3's "n/a" among them.
+    "lowest": f"""SELECT ?o ?lo WHERE {{ ?o <http://ex/product> ?p .
+        {{ SELECT ?p (MIN(?x) AS ?lo) WHERE {{ {_PRICED} }} GROUP BY ?p
+           HAVING (isLiteral(MIN(?x)) && STR(MIN(?x)) != "2") }} }}""",
+    "false": f"SELECT (COUNT(*) AS ?c) WHERE {{ {{ {_OFFERS} HAVING (false) }} }}",
+    "no-group-by": """SELECT (COUNT(*) AS ?c) (SUM(?n) AS ?s) WHERE {
+        { SELECT (COUNT(*) AS ?n) WHERE { ?o <http://ex/product> ?p } HAVING (COUNT(*) > 5) } }""",
+    "no-group-by-fails": """SELECT (COUNT(*) AS ?c) WHERE {
+        { SELECT (COUNT(*) AS ?n) WHERE { ?o <http://ex/product> ?p } HAVING (COUNT(*) > 6) } }""",
+    # The alias is bound after the HAVING, which sees it unbound.
+    "alias": f"SELECT (COUNT(*) AS ?c) WHERE {{ {{ {_OFFERS} HAVING (?n > 1) }} }}",
+    # A head that sorts, or a DISTINCT, reads a sub-SELECT alone as a block.
+    "sorted": f"""SELECT ?p ?n WHERE {{ {{ {_OFFERS} HAVING (isIRI(?p)) }} }}
+        ORDER BY DESC(?n) ?p""",
+    "distinct-head": f"SELECT DISTINCT ?n WHERE {{ {{ {_OFFERS} HAVING (COUNT(*) >= 1) }} }}",
+    # BSBM BI Q5's greatest count, of the groups a HAVING keeps.
+    "under-max": """SELECT ?f (MAX(?n) AS ?m) (COUNT(*) AS ?c) WHERE {
+        { SELECT ?f ?p (COUNT(*) AS ?n) WHERE { ?p <http://ex/feature> ?f .
+            ?o <http://ex/product> ?p } GROUP BY ?f ?p HAVING (COUNT(*) > 1) } } GROUP BY ?f""",
+}
+
+#: Sub-SELECTs whose query is no aggregate's solutions renamed and filtered
+#: by the FILTER route: the block joins their solutions encoded again.
 TERMS = {
-    "having": """SELECT (COUNT(*) AS ?c) WHERE { { SELECT ?p (COUNT(*) AS ?n)
-        WHERE { ?o <http://ex/product> ?p } GROUP BY ?p HAVING (COUNT(*) > 1) } }""",
     "computed": """SELECT (MAX(?m) AS ?x) WHERE { { SELECT ?p ((COUNT(*) * 2) AS ?m)
         WHERE { ?o <http://ex/product> ?p } GROUP BY ?p } }""",
+    # The FILTER route refuses an impure expression.
+    "impure-having": f"""SELECT ?o ?n WHERE {{ ?o <http://ex/product> ?p .
+        {{ {_OFFERS} HAVING (RAND() < 2) }} }}""",
 }
 
 #: Aggregates over a sub-SELECT in a named graph: rdflib's ``evalGraph``
@@ -108,6 +160,9 @@ TERMS = {
 IN_GRAPHS = {
     "named-graph": """SELECT (MAX(?n) AS ?m) WHERE { GRAPH <http://ex/g2> {
         { SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <http://ex/score> ?v } GROUP BY ?s } } }""",
+    "having-in-graph": """SELECT (MAX(?n) AS ?m) (COUNT(*) AS ?c) WHERE { GRAPH <http://ex/g1> {
+        { SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <http://ex/score> ?v } GROUP BY ?s
+          HAVING (SUM(?v) > 2) } } }""",
 }
 
 #: Where rdflib departs from SPARQL in ways the hook keeps, by name: rdflib
@@ -124,7 +179,7 @@ RDFLIB = {
         {{ {_PER_PRODUCT} }} }} GROUP BY ?p""",
 }
 
-ORACLE = {**OVER, **BESIDE, **TERMS, **IN_GRAPHS}
+ORACLE = {**OVER, **BESIDE, **HAVING, **TERMS, **IN_GRAPHS}
 
 
 @pytest.fixture(scope="module")
@@ -224,11 +279,65 @@ def test_a_block_joins_a_sub_select_s_codes(quads_file, monkeypatch, capsys, spa
     assert tables == []
 
 
+def _filters(monkeypatch) -> list[str]:
+    """The FILTERs rdflib's ``evalFilter`` evaluates, by their expression's
+    name, in order."""
+    evaluated = []
+    eval_filter = evaluate.evalFilter
+
+    def spy(ctx, part):
+        evaluated.append(part.expr.name)
+        return eval_filter(ctx, part)
+
+    monkeypatch.setattr(evaluate, "evalFilter", spy)
+    return evaluated
+
+
+@pytest.mark.parametrize("sparql", HAVING.values(), ids=HAVING.keys())
+def test_a_having_is_decided_over_the_codes(quads_file, monkeypatch, capsys, sparql):
+    """The sub-SELECT is a leaf of the block, its solutions the codes its
+    aggregate answers with, the HAVING decided over them and not over
+    rdflib's solutions, and no table is made of them encoded again."""
+    dataset = _dataset(quads_file)
+    tables = _tables(monkeypatch)
+    _traced(monkeypatch, capsys)
+    _rows(dataset, sparql)
+    trace = captured_trace(capsys)
+    assert _events(trace, "filter_over_rdflib_rows") == []
+    assert len(_leaves(trace)) == len(_events(trace, "subselect_solved")) == 1
+    assert _events(trace, "join_over_solutions") == []
+    assert tables == []
+
+
+def test_a_having_in_a_named_graph_is_decided_over_the_codes(quads_file, monkeypatch, capsys):
+    """Under ``GRAPH``, where rdflib's aggregate reads the sub-SELECT's
+    codes decoded, its HAVING is decided over them too."""
+    dataset = _dataset(quads_file)
+    _traced(monkeypatch, capsys)
+    _rows(dataset, IN_GRAPHS["having-in-graph"])
+    trace = captured_trace(capsys)
+    assert _events(trace, "filter_over_rdflib_rows") == []
+    assert len(_events(trace, "subselect_solved")) == 1
+
+
+def test_a_having_left_to_rdflib_stays_rdflib_s(quads_file, monkeypatch):
+    """With FILTER left to rdflib (``VORTEX_RDF_PUSHDOWN_OPS``), rdflib
+    evaluates the HAVING, once, and the block joins the sub-SELECT's
+    solutions as rdflib's terms."""
+    tables = _tables(monkeypatch)
+    filtered = _filters(monkeypatch)
+    monkeypatch.setattr(SETTINGS, "enabled_ops", SETTINGS.enabled_ops - {"Filter"})
+    sparql = HAVING["joined"]
+    assert _rows(_dataset(quads_file), sparql) == oracle.query_rows(DATA, sparql)
+    assert filtered == ["RelationalExpression"]
+    assert len(tables) == 1
+
+
 @pytest.mark.parametrize("sparql", TERMS.values(), ids=TERMS.keys())
 def test_a_sub_select_of_another_query_is_joined_as_its_terms(quads_file, monkeypatch, sparql):
-    """A HAVING or a computed number over the aggregate is rdflib's, or a
-    step of the hook's renames over its solutions: the block joins the
-    solutions as rdflib's terms, encoded again."""
+    """A computed number over the aggregate is a step of the hook's renames
+    over its solutions, and a HAVING the FILTER route refuses is rdflib's:
+    the block joins the solutions as rdflib's terms, encoded again."""
     tables = _tables(monkeypatch)
     assert _rows(_dataset(quads_file), sparql) == oracle.query_rows(DATA, sparql)
     assert len(tables) == 1
@@ -262,6 +371,23 @@ def test_init_bindings_reach_the_codes(quads_file):
     o1 = URIRef("http://ex/o1")
     rows = _rows(_dataset(quads_file), sparql, initBindings={Variable("o"): o1})
     assert rows == [("<http://ex/o1>", f'"1"^^{_INT}'), ("<http://ex/o1>", f'"1"^^{_INT}')]
+
+
+def test_init_bindings_reach_the_having(quads_file, monkeypatch, capsys):
+    """The HAVING decides the counts the initBindings leave, over the codes:
+    o1's offer alone, whose count of one the first keeps and the second
+    does not."""
+    o1 = URIRef("http://ex/o1")
+    dataset = _dataset(quads_file)
+    _traced(monkeypatch, capsys)
+    found = []
+    for having in ("COUNT(*) >= 1", "COUNT(*) > 1"):
+        sparql = f"""SELECT ?o ?n WHERE {{ ?o <http://ex/product> ?p .
+            {{ SELECT ?p (COUNT(*) AS ?n) WHERE {{ ?o <http://ex/product> ?p }} GROUP BY ?p
+               HAVING ({having}) }} }}"""
+        found.append(_rows(dataset, sparql, initBindings={Variable("o"): o1}))
+    assert found == [[("<http://ex/o1>", f'"1"^^{_INT}')], []]
+    assert _events(captured_trace(capsys), "filter_over_rdflib_rows") == []
 
 
 # rdflib binds each variable a grouped query projects by an Extend of its
