@@ -182,6 +182,37 @@ class Minus(Block):
 
 
 @dataclass(frozen=True, slots=True, eq=False)
+class Union(Block):
+    """A UNION of ``left`` and ``right``: a block under an aggregate alone
+    (:func:`block`'s ``unions``), where every row is read. Its rows are each
+    branch's, solved on its own, after those of the branch before, as
+    rdflib's ``evalUnion`` gives them (``blocks._solve_union``). A variable
+    some branch does not bind may be unbound."""
+
+    name: ClassVar[str] = "Union"
+    left: Block
+    right: Block
+
+    @property
+    def branches(self) -> tuple:
+        """The branches in order, through the UNIONs rdflib nests to the
+        left: ``{A} UNION {B} UNION {C}`` is ``Union(Union(A, B), C)``."""
+        found: list = []
+        for side in (self.left, self.right):
+            found.extend(side.branches if isinstance(side, Union) else (side,))
+        return tuple(found)
+
+    def carries_graph(self, var) -> bool:
+        """Whether every branch carries the column. A branch without it is
+        the same in every named graph and one with it is not, so a UNION of
+        the two raises ``NotImplementedError``."""
+        carried = {branch.carries_graph(var) for branch in self.branches}
+        if len(carried) > 1:
+            raise NotImplementedError
+        return carried.pop()
+
+
+@dataclass(frozen=True, slots=True, eq=False)
 class Values(Block):
     """An inline VALUES table: its ``rows``, each a tuple of its terms in
     ``vars`` order, ``None`` for an UNDEF."""
@@ -239,24 +270,25 @@ def _merged(first: tuple, second) -> tuple:
     return first + tuple(dict.fromkeys([term for term in second if term not in first]))
 
 
-def block(node) -> Block:
+def block(node, unions: bool = False) -> Block:
     """``node`` as the block the solver takes; ``NotImplementedError`` for
     anything it does not — the capability check, made eagerly, before
-    anything is matched."""
+    anything is matched. A UNION is a block where ``unions`` says so: under
+    an aggregate, which reads every row (:class:`Union`)."""
     name = getattr(node, "name", None)
     if name == "BGP":
         triples = tuple(field(node, "triples"))
         found = tuple(dict.fromkeys([t for triple in triples for t in triple if var_like(t)]))
         return Bgp(found, found, frozenset(), triples)
     if name == "Filter":
-        inner = block(field(node, "p"))
+        inner = block(field(node, "p"), unions)
         isolated = not field(node, "no_isolated_scope")
         kept = (_kept(node) or frozenset()) if isolated else None
         return Filter(
             inner.vars, inner.bound_vars, inner.nullable, field(node, "expr"), kept, inner
         )
     if name == "Graph":
-        inner = block(field(node, "p"))
+        inner = block(field(node, "p"), unions)
         if _holds_subselect(inner):
             # rdflib's evalGraph makes the graph active, and the hook takes
             # the group below it, its sub-SELECT solved in that graph.
@@ -270,13 +302,20 @@ def block(node) -> Block:
             term,
             inner,
         )
-    if name in ("Join", "LeftJoin", "Minus"):
-        left, right = _side(field(node, "p1")), _side(field(node, "p2"))
+    if name == "Union" and not unions:
+        raise NotImplementedError
+    if name in ("Join", "LeftJoin", "Minus", "Union"):
+        left, right = _side(field(node, "p1"), unions), _side(field(node, "p2"), unions)
         mentioned = _merged(left.vars, right.vars)
         if name == "Minus":
             return Minus(mentioned, left.bound_vars, left.nullable, left, right)
         bound = _merged(left.bound_vars, right.bound_vars)
         nullable = left.nullable | right.nullable
+        if name == "Union":
+            # A variable one branch binds and the other does not is unbound
+            # in the other's rows.
+            partial = frozenset(left.bound_vars) ^ frozenset(right.bound_vars)
+            return Union(mentioned, bound, nullable | partial, left, right)
         if name == "Join":
             return Join(mentioned, bound, nullable, left, right, bool(field(node, "lazy")))
         nullable |= frozenset(right.vars) - frozenset(left.bound_vars)
@@ -287,13 +326,14 @@ def block(node) -> Block:
     raise NotImplementedError
 
 
-def _side(node) -> Block:
-    """A side of a group join, an OPTIONAL or a MINUS: a block, or a
-    sub-SELECT as the table of its solutions (:class:`SubSelect`). A
-    sub-SELECT alone is no block: read as rdflib solves it, it is streamed
+def _side(node, unions: bool = False) -> Block:
+    """A side of a group join, an OPTIONAL or a MINUS, or a branch of a
+    UNION: a block (:func:`block`, with ``unions``), or a sub-SELECT as the
+    table of its solutions (:class:`SubSelect`). A sub-SELECT alone is no
+    block: read as rdflib solves it, it is streamed
     (``subselect._Solved.streamed``)."""
     if not is_subselect(node):
-        return block(node)
+        return block(node, unions)
     projected = _projected(field(node, "p"))
     if projected is None:
         raise NotImplementedError
@@ -306,7 +346,7 @@ def _holds_subselect(node: Block) -> bool:
         return True
     if isinstance(node, (Filter, Graph)):
         return _holds_subselect(node.inner)
-    if isinstance(node, (Join, LeftJoin, Minus)):
+    if isinstance(node, (Join, LeftJoin, Minus, Union)):
         return _holds_subselect(node.left) or _holds_subselect(node.right)
     return False
 

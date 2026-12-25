@@ -121,6 +121,80 @@ def test_a_sub_select_is_no_leaf_alone_or_under_a_graph(sparql):
         _where(sparql)
 
 
+def _unions(sparql: str):
+    """The block under a SELECT's projection, converted as an aggregate's
+    group is, with UNIONs."""
+    return pd.algebra.block(prepareQuery(sparql).algebra.p.p, unions=True)
+
+
+def test_a_union_is_a_block_under_an_aggregate():
+    """A variable one branch binds and the other does not may be unbound;
+    one both bind is unbound only where a branch may leave it so."""
+    node = _unions("SELECT * { { ?a <p> ?b } UNION { ?a <q> ?c OPTIONAL { ?c <r> ?d } } }")
+    assert isinstance(node, pd.algebra.Union)
+    assert node.vars == (A, B, C, D)
+    assert node.bound_vars == (A, B, C, D)
+    assert node.nullable == {B, C, D}
+
+
+def test_a_union_reads_the_branches_rdflib_nests_in_a_row():
+    node = _unions("SELECT * { { ?a <p> ?b } UNION { ?a <q> ?b } UNION { VALUES ?a { 1 } } }")
+    assert isinstance(node.left, pd.algebra.Union)
+    assert [type(branch) for branch in node.branches] == [
+        pd.algebra.Bgp,
+        pd.algebra.Bgp,
+        pd.algebra.Values,
+    ]
+    assert node.nullable == {B}
+
+
+@pytest.mark.parametrize(
+    ("sparql", "kind"),
+    [
+        ("SELECT * { FILTER(?b > 1) { ?a <p> ?b } UNION { ?a <q> ?b } }", pd.algebra.Filter),
+        ("SELECT * { ?a <r> ?c { ?a <p> ?b } UNION { ?a <q> ?b } }", pd.algebra.Join),
+        (
+            "SELECT * { ?a <r> ?c OPTIONAL { { ?a <p> ?b } UNION { ?a <q> ?b } } }",
+            pd.algebra.LeftJoin,
+        ),
+        ("SELECT * { ?a <r> ?c MINUS { { ?a <p> ?b } UNION { ?a <q> ?b } } }", pd.algebra.Minus),
+        ("SELECT * { GRAPH ?g { { ?a <p> ?b } UNION { ?a <q> ?b } } }", pd.algebra.Graph),
+    ],
+    ids=["filter", "join", "optional", "minus", "graph"],
+)
+def test_a_union_below_a_block_is_one_of_its_blocks(sparql, kind):
+    node = _unions(sparql)
+    assert isinstance(node, kind)
+    with pytest.raises(NotImplementedError):
+        _where(sparql)
+
+
+def test_a_branch_may_be_a_sub_select():
+    node = _unions("SELECT * { { SELECT ?b { ?b <q> ?c } } UNION { ?a <p> ?b } }")
+    assert isinstance(node.left, pd.algebra.SubSelect)
+    assert node.nullable == {A, B}
+
+
+@pytest.mark.parametrize(
+    ("sparql", "carries"),
+    [
+        ("SELECT * { GRAPH ?g { { ?a <p> ?b } UNION { ?a <q> ?b } } }", True),
+        ("SELECT * { GRAPH ?g { { VALUES ?a { 1 } } UNION { VALUES ?a { 2 } } } }", False),
+    ],
+    ids=["patterns", "values"],
+)
+def test_a_union_carries_the_graph_column_where_every_branch_does(sparql, carries):
+    assert _unions(sparql).inner.carries_graph(G) is carries
+
+
+def test_a_union_whose_branches_part_on_the_graph_column_is_refused():
+    """A VALUES branch is the same in every named graph, and a pattern's is
+    not: the solver would leave the table's rows without a graph."""
+    node = _unions("SELECT * { GRAPH ?g { { VALUES ?a { 1 } } UNION { ?a <p> ?b } } }")
+    with pytest.raises(NotImplementedError):
+        node.inner.carries_graph(G)
+
+
 def test_every_operation_has_a_handler_function():
     assert pd.hook._HANDLERS.keys() == settings.ALL_OPS
     assert all(callable(handler) for handler in pd.hook._HANDLERS.values())
@@ -136,6 +210,7 @@ def test_every_kind_of_block_has_a_solver():
         pd.algebra.Values,
         pd.algebra.SubSelect,
         pd.algebra.Graph,
+        pd.algebra.Union,
     }
     assert pd.blocks._SOLVERS.keys() == kinds
 
