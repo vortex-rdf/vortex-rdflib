@@ -411,9 +411,10 @@ def _code_env(store, conjunct: Conjunct, views: dict) -> Callable[[tuple], tuple
     each operand the conjunct compiled apart (``Conjunct.derived``). That
     value is read from the query's table of the operand's values by code
     (``QueryTerms.values``), which each conjunct and aggregate of the query
-    that computes the operand fills: it is computed once per code, from the
-    code's view. A variable only those operands read has no view in the env
-    (``None``): a code whose values are all in the tables is not decoded."""
+    that computes the operand fills: it is computed once per code
+    (:func:`_value_at`). A variable only those operands read has no view in
+    the env (``None``): a code whose values are all in the tables is not
+    decoded."""
     derived = conjunct.derived
     if not derived:
         return _code_views(store, views)
@@ -421,7 +422,9 @@ def _code_env(store, conjunct: Conjunct, views: dict) -> Callable[[tuple], tuple
     unviewed = {d.index for d in derived if not d.viewed}
     wanted = tuple(index not in unviewed for index in range(len(conjunct.vars)))
     tables = store._terms().values
-    columns = tuple((d.index, tables.setdefault(d.key, {}), d.value) for d in derived)
+    columns = tuple(
+        (d.index, tables.setdefault(d.key, {}), _value_at(store, d, view_at)) for d in derived
+    )
 
     def env_of(key: tuple) -> tuple:
         env = tuple(
@@ -429,15 +432,58 @@ def _code_env(store, conjunct: Conjunct, views: dict) -> Callable[[tuple], tuple
             for want, code in zip(wanted, key, strict=True)
         )
         extra = []
-        for index, table, value in columns:
+        for index, table, value_at in columns:
             code = key[index]
             known = table.get(code)
             if known is None:
-                known = table[code] = value((None if code is None else view_at(code),))
+                known = table[code] = value_at(code)
             extra.append(known)
         return env + tuple(extra)
 
     return env_of
+
+
+def _value_at(store, operand, view_at) -> Callable[[int | None], object]:
+    """The value of ``operand``, an operand compiled apart
+    (:class:`.compiler.Derived`), at one code (``None`` unbound), for a
+    caller that meets the codes one at a time: read from the code's spelling
+    where the operand's ``spelled`` reads it (vortex-rdflib#94), otherwise
+    computed from the code's view (``view_at``)."""
+    value, spelled = operand.value, operand.spelled
+    if spelled is None:
+        return lambda code: value((None if code is None else view_at(code),))
+    spelling_of = store._opened().codes.spelling
+
+    def at(code):
+        if code is not None and code >= 0:
+            known = spelled(spelling_of(code))
+            if known is not None:
+                return known
+        return value((None if code is None else view_at(code),))
+
+    return at
+
+
+def operand_values(store, operand, codes, table: dict, views: dict) -> None:
+    """Compute into ``table``, the query's values of ``operand`` by code
+    (``QueryTerms.values``), its value at each code of ``codes`` (``None``
+    unbound) the table lacks, as :func:`_value_at` computes it, the codes
+    decoded in one batch: their spellings where the operand's ``spelled``
+    reads them, so that no term view is parsed (vortex-rdflib#94), else their
+    views, parsed into ``views``."""
+    missing = [code for code in codes if code not in table]
+    spelled = operand.spelled
+    if spelled is not None:
+        coded = [code for code in missing if code is not None and code >= 0]
+        for code, spelling in zip(coded, store._opened().codes.spellings(coded), strict=True):
+            known = spelled(spelling)
+            if known is not None:
+                table[code] = known
+        missing = [code for code in missing if code not in table]
+    decode_views(store, [code for code in missing if code is not None and code >= 0], views)
+    view_at, value = _view_at(store, views), operand.value
+    for code in missing:
+        table[code] = value((None if code is None else view_at(code),))
 
 
 def tuple_predicate(
@@ -546,10 +592,10 @@ def _operand_numbers(
     the term's view, the views decoded in one batch (:func:`decode_views`);
     an operand computed from the variable reads its value from the query's
     table of that operand's values by code (``QueryTerms.values``), and
-    computes it there for a code the table lacks, as :func:`_code_env`
-    does. Nothing is kept per code but the two dictionaries' entries: as
-    many tuples kept alive would set the collector walking the query's
-    objects."""
+    computes it there for the codes the table lacks, in one batch
+    (:func:`operand_values`). Nothing is kept per code but the two
+    dictionaries' entries: as many tuples kept alive would set the collector
+    walking the query's objects."""
     derived = operand.derived
     if derived is None:
         codes = {code for code in codes if code is not None}
@@ -557,10 +603,7 @@ def _operand_numbers(
         term_at = view_at
     else:
         table = tables.setdefault(derived.key, {})
-        missing = [code for code in codes if code not in table]
-        decode_views(store, [c for c in missing if c is not None and c >= 0], views)
-        for code in missing:
-            table[code] = derived.value((None if code is None else view_at(code),))
+        operand_values(store, derived, codes, table, views)
         term_at = table.__getitem__
     exact, binary = {}, {}
     for code in codes:
@@ -718,7 +761,8 @@ def prime_tuple_views(store, rows, conjuncts, positions, views: dict) -> None:
     one call at a time. ``positions`` are each conjunct's variables' row
     indexes. A variable a route reads only through operands compiled apart
     (``Conjunct.derived``) needs only the codes one of their tables lacks
-    (:func:`_code_env`)."""
+    (:func:`_code_env`); an operand its codes' spellings answer has its
+    table filled from them instead (:func:`operand_values`)."""
     tables = store._terms().values
     every: set = set()
     codes: set = set()
@@ -728,14 +772,19 @@ def prime_tuple_views(store, rows, conjuncts, positions, views: dict) -> None:
         apart: dict[int, list] = {}
         for d in conjunct.derived:
             if not d.viewed:
-                apart.setdefault(d.index, []).append(tables.get(d.key, {}))
+                apart.setdefault(d.index, []).append(d)
         for index, position in enumerate(indexes):
-            known = apart.get(index)
-            if known is None:
+            derived = apart.get(index)
+            if derived is None:
                 every.add(position)
-            else:
-                column = {row[position] for row in rows}
-                codes.update(code for code in column if any(code not in t for t in known))
+                continue
+            column = {row[position] for row in rows}
+            for d in derived:
+                table = tables.setdefault(d.key, {})
+                if d.spelled is None:
+                    codes.update(code for code in column if code not in table)
+                else:
+                    operand_values(store, d, column, table, views)
     codes.update(row[position] for row in rows for position in every)
     codes.discard(None)
     decode_views(store, [code for code in codes if code >= 0], views)
