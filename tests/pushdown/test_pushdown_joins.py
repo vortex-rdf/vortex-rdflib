@@ -362,6 +362,73 @@ def test_hash_join_kernels_join_like_a_nested_loop(tail_width):
     assert pd.relation._cols_to_rows(joined[1]) == expected
 
 
+@pytest.mark.parametrize("tail_width", [0, 1, 2], ids=["no-tail", "one-tail", "two-tails"])
+@pytest.mark.parametrize("native_key", [False, True], ids=["key-from-rows", "key-column"])
+def test_a_key_column_join_joins_like_a_nested_loop(tail_width, native_key):
+    """Rows joined with a columnar side on the one variable they share
+    (``_join_key_column``) give the row join's exact rows, in nested-loop
+    order: the left rows as they are — the left value of row 1 unbound, of
+    row 2 a term outside the dictionary, which no native column holds —
+    extended by the side's other codes. The left key column is built from
+    the rows, or given. The keys are those of the kernels above, and key 13
+    only on the left."""
+    from array import array
+
+    keys_a = [5, 7, 9, 3, 5, 13]
+    keys_b = [5, 7, 7, 9, 9, 9, 3, 11, 5]
+    values_a = [100, None, -3, 103, 104, 105]
+    rows_a = list(zip(keys_a, values_a, strict=True))
+    rows_b = [(k, 200 + j, 300 + j)[: 1 + tail_width] for j, k in enumerate(keys_b)]
+    schema_a, schema_b = ("k", "x"), ("k", "y", "z")[: 1 + tail_width]
+    expected = [ra + rb[1:] for ra in rows_a for rb in rows_b if ra[0] == rb[0]]
+    assert pd.relation._join(schema_a, rows_a, schema_b, rows_b) == (
+        schema_a + schema_b[1:],
+        expected,
+    )
+    cols_b = tuple(array("Q", column) for column in zip(*rows_b, strict=True))
+    key = pd.relation.U64Column(keys_a) if native_key else None
+    joined = pd.relation._join_key_column(schema_a, rows_a, schema_b, cols_b, key)
+    assert joined == (schema_a + schema_b[1:], expected)
+
+
+@pytest.mark.parametrize(
+    ("schema_a", "rows_a"),
+    [
+        (("k", "x"), [(5, 1), (-3, 2)]),
+        (("k", "x"), [(5, 1), (None, 2)]),
+        (("k", "y"), [(5, 1)]),
+        (("j",), [(5,)]),
+    ],
+    ids=["key-outside-the-dictionary", "key-unbound", "two-shared", "none-shared"],
+)
+def test_a_key_column_join_declines_what_the_row_join_handles(schema_a, rows_a):
+    """A left key no native column holds — a term outside the dictionary,
+    or unbound — and a side sharing several variables or none: ``None``,
+    for the row join."""
+    from array import array
+
+    cols_b = (array("Q", [5, 5]), array("Q", [7, 8]))
+    assert pd.relation._join_key_column(schema_a, rows_a, ("k", "y"), cols_b) is None
+
+
+def test_a_key_column_join_declines_more_rows_than_both_sides_hold():
+    """Three left rows and three side rows on one key make nine pairs: more
+    than the six rows of both sides, so the row join, which shares each side
+    row's codes among its pairs, builds them. With one of two left rows on
+    the key, the three pairs are within the five rows of both sides: the
+    kernel builds them."""
+    from array import array
+
+    cols_b = (array("Q", [5, 5, 5]), array("Q", [7, 8, 9]))
+    many = [(5, 1), (5, 2), (5, 3)]
+    assert pd.relation._join_key_column(("k", "x"), many, ("k", "y"), cols_b) is None
+    few = [(5, 1), (6, 2)]
+    assert pd.relation._join_key_column(("k", "x"), few, ("k", "y"), cols_b) == (
+        ("k", "x", "y"),
+        [(5, 1, 7), (5, 1, 8), (5, 1, 9)],
+    )
+
+
 def test_repeated_pattern_is_matched_once(graph):
     """Two triples that differ only in their variable names resolve to the
     same quad — variables are `None` in a resolved pattern — so a self-chain

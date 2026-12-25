@@ -2,6 +2,7 @@
 streamed pieces — read as rows, and the join kernels over them.
 """
 
+from array import array
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from operator import itemgetter
@@ -494,6 +495,57 @@ def _join_columns(schema_a, cols_a, schema_b, cols_b):
     out = [col.take(a_idx) for col in left]
     out += [_native_column(cols_b[i]).take(b_idx) for i in keep_b]
     return schema, tuple(memoryview(col).cast("Q") for col in out), pairs
+
+
+def _join_key_column(schema_a, rows_a, schema_b, cols_b, key_a: U64Column | None = None):
+    """Hash join of rows with a columnar relation sharing exactly one
+    variable, rows out: :func:`_join`'s schema and rows, in its order,
+    with the pairs found natively. ``join_indices`` pairs the left rows'
+    key codes (``key_a``, or a column built from the rows) with the
+    side's key column in nested-loop order, and ``take`` gathers the
+    side's other columns by those pairs. Only the joined rows are built,
+    each a left row as it is, extended by the side's codes, so the left
+    rows' other values may be unbound or outside the dictionary.
+
+    ``None`` when the shape is not its case: several or no shared
+    variables, or a left key no native column holds (unbound, or a term
+    outside the dictionary, which no columnar side holds either). The row
+    join handles those, and a join that makes more rows than both sides
+    hold together, which ``join_indices`` refuses before it builds any
+    pair (``max_pairs``): the row join makes a tuple of each side row's
+    codes once, shared by every pair that takes it, where this kernel
+    makes a Python int of each index and code of every pair. It wins
+    while the side outweighs the joined rows.
+    """
+    shared = [v for v in schema_b if v in schema_a]
+    if len(shared) != 1:
+        return None
+    ia = schema_a.index(shared[0])
+    ib = schema_b.index(shared[0])
+    if key_a is None:
+        try:
+            key_a = U64Column(array("Q", map(itemgetter(ia), rows_a)))
+        except (OverflowError, TypeError):
+            return None
+    keep_b = [i for i, v in enumerate(schema_b) if v not in schema_a]
+    schema = schema_a + tuple(schema_b[i] for i in keep_b)
+    key_b = _native_column(cols_b[ib])
+    rows = len(rows_a) + len(key_b)
+    if len(rows_a) * len(key_b) <= rows:
+        a_idx, b_idx = key_a.join_indices(key_b)
+    else:
+        try:
+            a_idx, b_idx = key_a.join_indices(key_b, max_pairs=rows)
+        except JoinTooLarge:
+            return None
+    picks = memoryview(a_idx).cast("Q").tolist()
+    if not keep_b:
+        return schema, [rows_a[a] for a in picks]
+    tails = [memoryview(_native_column(cols_b[i]).take(b_idx)).cast("Q").tolist() for i in keep_b]
+    if len(tails) == 1:
+        return schema, [rows_a[a] + (code,) for a, code in zip(picks, tails[0], strict=True)]
+    tail_rows = zip(*tails, strict=True)
+    return schema, [rows_a[a] + tail for a, tail in zip(picks, tail_rows, strict=True)]
 
 
 def _slices(cols: Sequence[U64Column], nrows: int) -> Iterator[tuple[U64Column, ...]]:
