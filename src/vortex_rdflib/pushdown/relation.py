@@ -138,9 +138,21 @@ def _rows_of(rel: Relation) -> list:
     return rows
 
 
+def _unbound_in(schema, rows, variables) -> frozenset:
+    """Those of ``variables``, columns of ``schema``, that some row leaves
+    unbound (``None``)."""
+    found = []
+    for var in variables:
+        i = schema.index(var)
+        if any(row[i] is None for row in rows):
+            found.append(var)
+    return frozenset(found)
+
+
 def _shared_key_ok(left: Relation, right: Relation, shared) -> None:
-    # A join key that may be unbound needs rdflib's compatibility semantics
-    # (unbound matches anything); a hash join cannot give them.
+    # MINUS on a key that may be unbound needs SPARQL's compatibility
+    # (unbound matches anything) and its disjointness test; the anti-join
+    # on the keys' codes gives neither.
     if any(v in left.nullable or v in right.nullable for v in shared):
         raise NotImplementedError
 
@@ -219,6 +231,88 @@ def _compatible_left_join(rows_a: list, rows_b, ia, ib, keep_b, preds, pad) -> l
         else:
             out.append(ra + pad)
     return out
+
+
+def _compatible_join(schema_a, rows_a, schema_b, rows_b) -> tuple[tuple, list]:
+    """The join of two code-space relations whose rows may leave a shared
+    variable unbound (``None``), as SPARQL joins compatible solutions
+    (§18.5): a left row joins each right row that agrees with it on the
+    shared variables both bind, and the joined row takes the right row's
+    code for each the left row leaves unbound. The joined schema and rows,
+    in nested-loop order — each left row's matches in right-row order — as
+    :func:`_join` gives them, which joins them where no row leaves a shared
+    variable unbound.
+
+    The right rows are grouped by the shared variables they bind, and a
+    group is indexed, on first use, on those of them a left row binds too:
+    a left row looks its key up once per group, and one that binds none of
+    them joins the whole group."""
+    shared = [v for v in schema_b if v in schema_a]
+    if not _unbound_in(schema_a, rows_a, shared) and not _unbound_in(schema_b, rows_b, shared):
+        return _join(schema_a, rows_a, schema_b, rows_b)
+    ia = [schema_a.index(v) for v in shared]
+    ib = [schema_b.index(v) for v in shared]
+    keep_b = [i for i, v in enumerate(schema_b) if v not in schema_a]
+    schema = schema_a + tuple(schema_b[i] for i in keep_b)
+    tails = [tuple([rb[i] for i in keep_b]) for rb in rows_b]
+    groups: dict[tuple, list[int]] = {}
+    for n, rb in enumerate(rows_b):
+        groups.setdefault(tuple([s for s, j in enumerate(ib) if rb[j] is not None]), []).append(n)
+    tables: dict[tuple, dict] = {}
+
+    def table(bound: tuple, key: tuple) -> dict:
+        found = tables.get((bound, key))
+        if found is None:
+            found = tables[(bound, key)] = {}
+            for n in groups[bound]:
+                rb = rows_b[n]
+                found.setdefault(tuple([rb[ib[s]] for s in key]), []).append(n)
+        return found
+
+    plans: dict[tuple, list] = {}
+    out: list = []
+    append = out.append
+    for ra in rows_a:
+        bound_a = tuple([s for s, i in enumerate(ia) if ra[i] is not None])
+        plan = plans.get(bound_a)
+        if plan is None:
+            # Per group: its index on the shared variables both rows bind,
+            # where the left row reads its key, and the codes it takes from
+            # the right row, for those only the right row binds.
+            plan = plans[bound_a] = [
+                (
+                    table(bound, tuple([s for s in bound if s in bound_a])),
+                    [ia[s] for s in bound if s in bound_a],
+                    [(ia[s], ib[s]) for s in bound if s not in bound_a],
+                )
+                for bound in groups
+            ]
+        if len(plan) == 1:
+            index, at, fill = plan[0]
+            matched = index.get(tuple([ra[i] for i in at]), ())
+            if not fill:
+                out.extend([ra + tails[n] for n in matched])
+                continue
+            hits = [(n, fill) for n in matched]
+        else:
+            hits = sorted(
+                [
+                    (n, fill)
+                    for index, at, fill in plan
+                    for n in index.get(tuple([ra[i] for i in at]), ())
+                ],
+                key=itemgetter(0),
+            )
+        for n, fill in hits:
+            if fill:
+                merged = list(ra)
+                rb = rows_b[n]
+                for i, j in fill:
+                    merged[i] = rb[j]
+                append(tuple(merged) + tails[n])
+            else:
+                append(ra + tails[n])
+    return schema, out
 
 
 def _filter_relation(rel: Relation, preds) -> Relation:

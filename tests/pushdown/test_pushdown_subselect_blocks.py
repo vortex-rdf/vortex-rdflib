@@ -45,6 +45,18 @@ _OFFERS = """{ SELECT ?p (COUNT(*) AS ?n) WHERE { ?x <http://ex/product> ?p } GR
 
 #: Groups joining a sub-SELECT, each solved in code space, by name.
 BLOCK_SHAPES = {
+    # A join key the sub-SELECT leaves unbound (p4 has no feature) is
+    # compatible with every left row (vortex-rdflib#85).
+    "unbound-key": """SELECT ?p ?f ?l WHERE { ?p <http://ex/feature> ?f .
+        { SELECT ?f ?l WHERE { ?q <http://ex/label> ?l
+            OPTIONAL { ?q <http://ex/feature> ?f } } } }""",
+    # BSBM BI Q5's shape: the second sub-SELECT projects a ?p its pattern
+    # never binds, so the key is unbound in each of its rows, each of which
+    # joins every row of the first.
+    "unbound-key-under-filter": """SELECT ?p ?n ?l WHERE {
+        { SELECT ?p (COUNT(*) AS ?n) WHERE { ?o <http://ex/product> ?p } GROUP BY ?p }
+        { SELECT ?p ?l WHERE { ?q <http://ex/label> ?l } }
+        FILTER(?n > 0) } ORDER BY ?p""",
     # BSBM BI Q4's shape: offers whose product lacks a feature, per feature.
     "aggregate-not-exists": """SELECT ?f (COUNT(*) AS ?n) WHERE {
         { SELECT DISTINCT ?f WHERE { ?p <http://ex/feature> ?f } }
@@ -93,16 +105,12 @@ SHAPES = {
     # A BIND's terms the store lacks, joined with a VALUES table's.
     "foreign-terms": """SELECT ?p ?k WHERE { VALUES ?k { "p-one" "p-none" }
         { SELECT ?p (CONCAT("p-", STR(?l)) AS ?k) WHERE { ?p <http://ex/label> ?l } } }""",
-    # A join key the sub-SELECT leaves unbound (p4 has no feature) is
-    # compatible with every left row: the join over solutions answers it.
-    "unbound-key": """SELECT ?p ?f ?l WHERE { ?p <http://ex/feature> ?f .
-        { SELECT ?f ?l WHERE { ?q <http://ex/label> ?l
-            OPTIONAL { ?q <http://ex/feature> ?f } } } }""",
-    # BSBM BI Q5's shape: the second sub-SELECT projects a ?p its pattern
-    # never binds, so the key is unbound in each of its rows.
-    "unbound-key-under-filter": """SELECT ?p ?n ?l WHERE {
+    # A MINUS key the sub-SELECT never binds: no row shares a bound
+    # variable with the left rows, so none is removed. The block refuses it
+    # only once both sub-SELECTs are solved.
+    "unbound-minus-key": """SELECT ?p ?n WHERE {
         { SELECT ?p (COUNT(*) AS ?n) WHERE { ?o <http://ex/product> ?p } GROUP BY ?p }
-        { SELECT ?p ?l WHERE { ?q <http://ex/label> ?l } }
+        MINUS { SELECT ?p ?l WHERE { ?q <http://ex/label> ?l } }
         FILTER(?n > 0) } ORDER BY ?p""",
     # rdflib's OPTIONAL, its left side no block, solves the group on its
     # right once per left row, the sub-SELECT's table under each row's ?p.
@@ -239,16 +247,16 @@ def _tables(monkeypatch) -> list[tuple]:
 def test_a_sub_select_s_table_is_made_once_however_often_the_block_is_tried(
     quads_file, monkeypatch, capsys
 ):
-    """A join key that a sub-SELECT's solutions leave unbound refuses the
+    """A MINUS key that a sub-SELECT's solutions leave unbound refuses the
     block only once they are solved, and the hook tries the block again at
-    each node rdflib then offers it: the head, the FILTER, each join. Each
+    each node rdflib then offers it: the head, the FILTER, the MINUS. Each
     sub-SELECT is solved once in the query, and its table made once, not
     once per try: the first's of the codes its aggregate answers with
     (vortex-rdflib#83), the second's of its solutions encoded again."""
     tables = _tables(monkeypatch)
     dataset = _dataset(quads_file)
     _traced(monkeypatch, capsys)
-    sparql = SHAPES["unbound-key-under-filter"]
+    sparql = SHAPES["unbound-minus-key"]
     assert _rows(dataset, sparql) == oracle.query_rows(DATA, sparql)
     trace = captured_trace(capsys)
     assert len(_leaves(trace)) > 2

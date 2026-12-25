@@ -177,11 +177,12 @@ def _solve_subselect(ctx, store, node: algebra.SubSelect, frame: _Frame) -> Rela
     table: every variable it projects may be unbound (``algebra.SubSelect``).
 
     Where the context binds none of those variables, the table is made once
-    per query and active graph (``QueryScope.tables``): a join key the
-    solutions leave unbound refuses the block only once they are solved,
-    and the hook then tries again at each node rdflib offers it — the head,
-    a FILTER, each join. The solutions of an aggregate's query are kept as
-    the codes it answers with, which are the table as they are
+    per query and active graph (``QueryScope.tables``): a MINUS key the
+    solutions leave unbound, or a key an OPTIONAL's right side leaves
+    unbound, refuses the block only once they are solved, and the hook then
+    tries again at each node rdflib offers it — the head, a FILTER, the
+    MINUS. The solutions of an aggregate's query are kept as the codes it
+    answers with, which are the table as they are
     (``subselect._Solutions.codes``). Under a context that binds one, as
     rdflib's OPTIONAL makes for each left row, the table is that binding's,
     made each time."""
@@ -631,10 +632,23 @@ def _joined(
     """The left rows of ``node`` joined with ``p2``, its right side or a
     branch of it: where ``planned``, a side of one pattern as
     :func:`_plan_side` plans it; any other solved — under the left side's
-    variables where rdflib solves it lazily — and hash-joined."""
+    variables where rdflib solves it lazily — and hash-joined.
+
+    A shared variable a side may leave unbound — a sub-SELECT's ``GROUP
+    BY`` key its pattern never binds, a variable only an OPTIONAL or some
+    branches of a UNION bind — joins by SPARQL's compatibility instead
+    (:func:`relation._compatible_join`): an unbound value matches every
+    code, and the joined row takes the code the other side binds. Such a
+    variable on the left cannot key a probe, so the side of one pattern is
+    then solved whole (vortex-rdflib#85); one that each left row binds keys
+    it as any shared variable does."""
     scope = frame.scope
     single = p2.single
-    if planned and single is not None:
+    keys = [v for v in algebra._scoped_vars(p2, scope) if v in left.nullable and v in left.schema]
+    unbound = relation._unbound_in(left.schema, left_rows, keys)
+    if len(unbound) < len(keys):
+        left = replace(left, nullable=left.nullable.difference(keys) | unbound)
+    if planned and single is not None and not unbound:
         pat, strategy = _plan_side(ctx, store, single, scope, left, left_rows, frame.pushed.per_var)
         counted = frame.counted
         counts = counted is not None and not any(
@@ -662,9 +676,17 @@ def _joined(
         right = _solve_block(ctx, store, p2, frame.side(env=frame.env | lazy_vars, pushed=pushed))
     right_rows = relation._rows_of(right)
     shared = [v for v in right.schema if v in left.schema]
-    relation._shared_key_ok(left, right, shared)
-    schema, rows = relation._join(left.schema, left_rows, right.schema, right_rows)
-    nullable = left.nullable | right.nullable
+    if any(v in left.nullable or v in right.nullable for v in shared):
+        join = relation._compatible_join
+    else:
+        join = relation._join
+    schema, rows = join(left.schema, left_rows, right.schema, right_rows)
+    # A shared variable is unbound in a joined row only where both rows leave it so.
+    nullable = frozenset(
+        v
+        for v in left.nullable | right.nullable
+        if v not in shared or (v in left.nullable and v in right.nullable)
+    )
     return Relation(schema, None, rows, len(rows), nullable, applied=left.applied | right.applied)
 
 
@@ -911,12 +933,13 @@ def _plan_side(
     EXISTS probes even where each probe would scan, unless a free variable
     takes two positions, which a count cannot test.
 
-    A shared variable the left side may leave unbound needs rdflib's
-    compatibility semantics (unbound matches anything), and is left to it.
-    The per-variable restrictions over the pattern's free variables
-    (``var_preds``) narrow its native match where they are keeps, and the
-    rest travel with it as deferred restrictions; a variable the left side
-    binds was restricted there.
+    A shared variable the left side may leave unbound keys neither a probe
+    nor a keep, as an unbound value matches every code: the callers solve
+    such a side otherwise — a join or an OPTIONAL whole, an EXISTS by its
+    generic route — and it refuses one. The per-variable restrictions over
+    the pattern's free variables (``var_preds``) narrow its native match
+    where they are keeps, and the rest travel with it as deferred
+    restrictions; a variable the left side binds was restricted there.
     """
     pat = matching.resolve(ctx, store, triple, scope)
     shared = [v for v in pat.varpos if v in left.schema]
