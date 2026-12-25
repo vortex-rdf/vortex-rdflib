@@ -237,17 +237,23 @@ def _tables(monkeypatch) -> list[tuple]:
 
 
 def test_a_sub_select_s_table_is_made_once_however_often_the_block_is_tried(
-    quads_file, monkeypatch
+    quads_file, monkeypatch, capsys
 ):
     """A join key that a sub-SELECT's solutions leave unbound refuses the
     block only once they are solved, and the hook tries the block again at
     each node rdflib then offers it: the head, the FILTER, each join. Each
-    sub-SELECT's table is made once in the query, not once per try."""
+    sub-SELECT is solved once in the query, and its table made once, not
+    once per try: the first's of the codes its aggregate answers with
+    (vortex-rdflib#83), the second's of its solutions encoded again."""
     tables = _tables(monkeypatch)
+    dataset = _dataset(quads_file)
+    _traced(monkeypatch, capsys)
     sparql = SHAPES["unbound-key-under-filter"]
-    assert _rows(_dataset(quads_file), sparql) == oracle.query_rows(DATA, sparql)
-    p, n, label = Variable("p"), Variable("n"), Variable("l")
-    assert tables == [(p, n), (p, label)]
+    assert _rows(dataset, sparql) == oracle.query_rows(DATA, sparql)
+    trace = captured_trace(capsys)
+    assert len(_leaves(trace)) > 2
+    assert len(_events(trace, "subselect_solved")) == 2
+    assert tables == [(Variable("p"), Variable("l"))]
 
 
 def test_a_sub_select_s_table_is_made_under_each_binding(quads_file, monkeypatch):

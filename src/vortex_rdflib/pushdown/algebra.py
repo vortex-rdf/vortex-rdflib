@@ -184,7 +184,7 @@ class Minus(Block):
 @dataclass(frozen=True, slots=True, eq=False)
 class Union(Block):
     """A UNION of ``left`` and ``right``: a block under an aggregate alone
-    (:func:`block`'s ``unions``), where every row is read. Its rows are each
+    (:func:`block`'s ``every_row``), where every row is read. Its rows are each
     branch's, solved on its own, after those of the branch before, as
     rdflib's ``evalUnion`` gives them (``blocks._solve_union``). A variable
     some branch does not bind may be unbound."""
@@ -270,25 +270,26 @@ def _merged(first: tuple, second) -> tuple:
     return first + tuple(dict.fromkeys([term for term in second if term not in first]))
 
 
-def block(node, unions: bool = False) -> Block:
+def block(node, every_row: bool = False) -> Block:
     """``node`` as the block the solver takes; ``NotImplementedError`` for
     anything it does not — the capability check, made eagerly, before
-    anything is matched. A UNION is a block where ``unions`` says so: under
-    an aggregate, which reads every row (:class:`Union`)."""
+    anything is matched. Where ``every_row`` says every row is read — under
+    an aggregate — a UNION is a block (:class:`Union`), and so is a
+    sub-SELECT alone, as the table of its solutions (:class:`SubSelect`)."""
     name = getattr(node, "name", None)
     if name == "BGP":
         triples = tuple(field(node, "triples"))
         found = tuple(dict.fromkeys([t for triple in triples for t in triple if var_like(t)]))
         return Bgp(found, found, frozenset(), triples)
     if name == "Filter":
-        inner = block(field(node, "p"), unions)
+        inner = block(field(node, "p"), every_row)
         isolated = not field(node, "no_isolated_scope")
         kept = (_kept(node) or frozenset()) if isolated else None
         return Filter(
             inner.vars, inner.bound_vars, inner.nullable, field(node, "expr"), kept, inner
         )
     if name == "Graph":
-        inner = block(field(node, "p"), unions)
+        inner = block(field(node, "p"), every_row)
         if _holds_subselect(inner):
             # rdflib's evalGraph makes the graph active, and the hook takes
             # the group below it, its sub-SELECT solved in that graph.
@@ -302,10 +303,12 @@ def block(node, unions: bool = False) -> Block:
             term,
             inner,
         )
-    if name == "Union" and not unions:
+    if name == "Union" and not every_row:
         raise NotImplementedError
+    if every_row and is_subselect(node):
+        return _side(node, every_row)
     if name in ("Join", "LeftJoin", "Minus", "Union"):
-        left, right = _side(field(node, "p1"), unions), _side(field(node, "p2"), unions)
+        left, right = _side(field(node, "p1"), every_row), _side(field(node, "p2"), every_row)
         mentioned = _merged(left.vars, right.vars)
         if name == "Minus":
             return Minus(mentioned, left.bound_vars, left.nullable, left, right)
@@ -326,14 +329,14 @@ def block(node, unions: bool = False) -> Block:
     raise NotImplementedError
 
 
-def _side(node, unions: bool = False) -> Block:
+def _side(node, every_row: bool = False) -> Block:
     """A side of a group join, an OPTIONAL or a MINUS, or a branch of a
-    UNION: a block (:func:`block`, with ``unions``), or a sub-SELECT as the
-    table of its solutions (:class:`SubSelect`). A sub-SELECT alone is no
-    block: read as rdflib solves it, it is streamed
-    (``subselect._Solved.streamed``)."""
+    UNION: a block (:func:`block`, with ``every_row``), or a sub-SELECT as
+    the table of its solutions (:class:`SubSelect`). A sub-SELECT alone is a
+    block only where every row is read: read as rdflib solves it, it is
+    streamed (``subselect._Solved.streamed``)."""
     if not is_subselect(node):
-        return block(node, unions)
+        return block(node, every_row)
     projected = _projected(field(node, "p"))
     if projected is None:
         raise NotImplementedError
