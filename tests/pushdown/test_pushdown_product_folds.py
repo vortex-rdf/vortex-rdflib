@@ -102,6 +102,11 @@ FOLDED = {
     # and f2's skips it (o3's product has f2).
     "errors": f"""SELECT ?f (SUM(?r) AS ?s) (COUNT(?r) AS ?n) WHERE {{ {_FEATURES}
         ?o <http://ex/product> ?q ; <http://ex/rating> ?r . {_LACKS} }} GROUP BY ?f""",
+    # The same for MIN and MAX of an expression (vortex-rdflib#100): f1's and
+    # f3's groups hold o3's rating, an error, so they are unbound; f2's is o4's.
+    "extremum-errors": f"""SELECT ?f (MIN(<{_XSD}integer>(?r)) AS ?lo) (MAX(?r + 0) AS ?hi)
+        WHERE {{ {_FEATURES} ?o <http://ex/product> ?q ; <http://ex/rating> ?r . {_LACKS} }}
+        GROUP BY ?f""",
     # One BGP of two parts that share no variable. The key side keeps its
     # duplicates: f2 is the feature of two products.
     "one-bgp": """SELECT ?f (COUNT(*) AS ?n) (MAX(?v) AS ?hi) (COUNT(?p) AS ?k) WHERE {

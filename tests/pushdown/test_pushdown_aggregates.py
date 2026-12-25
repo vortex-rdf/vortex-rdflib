@@ -208,6 +208,20 @@ DEPARTURES = [
         typed("0", "integer"),
         id="avg-of-strings-alone-is-an-error",
     ),
+    pytest.param(
+        ['"7"', '"x"'],
+        "MIN(xsd:integer(?v))",
+        None,
+        "raises",
+        id="min-of-an-error-is-an-error",
+    ),
+    pytest.param(
+        ['"x"', typed("1", "integer")],
+        "MAX(?v + 0)",
+        None,
+        "raises",
+        id="max-of-an-error-is-an-error",
+    ),
 ]
 
 
@@ -306,12 +320,18 @@ def test_groups_without_values(tmp_path, capsys, monkeypatch):
 
 @pytest.mark.parametrize(
     ("aggregate", "rdflib"),
-    [("SUM(?v)", typed("1", "integer")), ("AVG(?v)", typed("1", "decimal"))],
+    [
+        ("SUM(?v)", typed("1", "integer")),
+        ("AVG(?v)", typed("1", "decimal")),
+        ("MIN(xsd:integer(?v))", "raises"),
+        ("MAX(?v + 0)", "raises"),
+    ],
 )
 def test_an_unbound_value_is_an_error(tmp_path, capsys, monkeypatch, aggregate, rdflib):
     """A row that leaves the argument unbound gives it an error (§18.5), so
-    SUM and AVG of a group holding one are errors, as Oxigraph has them;
-    rdflib skips the row."""
+    SUM and AVG of a group holding one are errors, as Oxigraph has them, and
+    so are MIN and MAX of an expression of it (vortex-rdflib#100). rdflib
+    skips the row in a sum, and its MIN and MAX of the expression raise."""
     lines = [*_lines([typed("1", "integer")]), f"<{EX}t> <{EX}g> <{EX}g0> .\n"]
     graph = _graph(tmp_path, lines)
     body = "?s ex:g ?g OPTIONAL { ?s ex:p ?v }"
@@ -320,42 +340,128 @@ def test_an_unbound_value_is_an_error(tmp_path, capsys, monkeypatch, aggregate, 
     assert taken
     assert rows == [(URIRef(f"{EX}g0"), None)]
     assert _oxigraph(lines, sparql)[1] is None
-    assert _rdflib_over_the_same_rows(graph, sparql, monkeypatch)[0][1].n3() == rdflib
+    theirs = _outcome(lambda: _rdflib_over_the_same_rows(graph, sparql, monkeypatch))
+    assert ("raises" if isinstance(theirs, str) else theirs[0][1].n3()) == rdflib
 
+
+_EXTREMA = ("MIN(?v)", "MAX(?v)")
 
 #: MIN and MAX over values other than numbers, which SPARQL orders only in
-#: part: rdflib's fold of the group's rows.
+#: part: rdflib's fold of the group's rows. Each value set with the
+#: aggregates that are no error on any of its values (an error is
+#: ``ERRORS``').
 BEYOND_NUMBERS = [
-    pytest.param(['"b"', '"a"', '"c"'], id="strings"),
-    pytest.param([typed("1", "integer"), f"<{EX}z>", "_:b"], id="terms-of-every-kind"),
-    pytest.param([typed("2", "integer"), typed("NaN", "double"), typed("1", "integer")], id="nan"),
-    pytest.param([typed("1", "integer"), typed("abc", "integer")], id="ill-typed"),
+    pytest.param(['"b"', '"a"', '"c"'], [*_EXTREMA, "MIN(xsd:string(?v))"], id="strings"),
+    pytest.param([typed("1", "integer"), f"<{EX}z>", "_:b"], _EXTREMA, id="terms-of-every-kind"),
+    pytest.param(
+        [typed("2", "integer"), typed("NaN", "double"), typed("1", "integer")],
+        [*_EXTREMA, "MIN(xsd:string(?v))", "MAX(?v + 0)"],
+        id="nan",
+    ),
+    pytest.param(
+        [typed("1", "integer"), typed("abc", "integer")],
+        [*_EXTREMA, "MIN(xsd:string(?v))"],
+        id="ill-typed",
+    ),
     pytest.param(
         [typed("2020-01-02", "date"), typed("2020-01-01", "date"), typed("1", "integer")],
+        [*_EXTREMA, "MIN(xsd:string(?v))"],
         id="dates",
     ),
 ]
 
 
-@pytest.mark.parametrize("values", BEYOND_NUMBERS)
-def test_min_and_max_beyond_numbers_are_rdflibs(tmp_path, capsys, monkeypatch, values):
-    """The pushdown takes the aggregate, and its answer — or the exception
-    rdflib raises — is rdflib's over the same rows."""
+@pytest.mark.parametrize(("values", "aggregates"), BEYOND_NUMBERS)
+def test_min_and_max_beyond_numbers_are_rdflibs(tmp_path, capsys, monkeypatch, values, aggregates):
+    """The pushdown takes the aggregate, and its answer is rdflib's over the
+    same rows."""
     graph = _graph(tmp_path, _lines(values, groups=2))
-    for aggregate in ("MIN(?v)", "MAX(?v)", "MIN(xsd:string(?v))", "MAX(?v + 0)"):
+    for aggregate in aggregates:
         for sparql in (
             f"SELECT ({aggregate} AS ?r) WHERE {{ ?s ex:p ?v }}",
             f"SELECT ?g ({aggregate} AS ?r) WHERE {{ ?s ex:p ?v ; ex:g ?g }} GROUP BY ?g",
         ):
-            ours = _outcome(lambda sparql=sparql: _taken(graph, sparql, capsys, monkeypatch))
-            theirs = _outcome(
-                lambda sparql=sparql: _rdflib_over_the_same_rows(graph, sparql, monkeypatch)
-            )
-            if isinstance(ours, tuple):
-                rows, taken = ours
-                assert taken, sparql
-                ours = rows
-            assert ours == theirs, sparql
+            rows, taken = _taken(graph, sparql, capsys, monkeypatch)
+            assert taken, sparql
+            assert rows == _rdflib_over_the_same_rows(graph, sparql, monkeypatch), sparql
+
+
+#: MIN and MAX of an expression that is an error on a row of a group
+#: (vortex-rdflib#100): the values, the aggregate, and how many groups the
+#: values fall in, round robin. The value sets beyond numbers come back with
+#: the aggregates that are an error on some of their values.
+ERRORS = [
+    pytest.param(['"7"', '"x"', '"3"'], "MIN(xsd:integer(?v))", 1, id="a-cast-that-errs"),
+    pytest.param(['"x"', '"7"'], "MAX(xsd:integer(?v))", 1, id="an-error-first"),
+    pytest.param(['"x"'], "MIN(xsd:integer(?v))", 1, id="an-error-alone"),
+    pytest.param(['"x"', '"y"'], "MAX(xsd:double(STR(?v)))", 1, id="every-value-an-error"),
+    pytest.param(['"7"', '"x"', '"3"', '"4"'], "MAX(xsd:integer(?v))", 2, id="one-group-of-two"),
+    pytest.param(['"b"', '"a"', '"c"'], "MAX(?v + 0)", 2, id="strings-added"),
+    pytest.param(
+        [typed("1", "integer"), f"<{EX}z>", "_:b"], "MIN(xsd:string(?v))", 2, id="a-blank-string"
+    ),
+    pytest.param([typed("1", "integer"), f"<{EX}z>", "_:b"], "MAX(?v + 0)", 2, id="terms-added"),
+    pytest.param(
+        [typed("1", "integer"), typed("abc", "integer")], "MAX(?v + 0)", 2, id="ill-typed-added"
+    ),
+    pytest.param(
+        [typed("2020-01-02", "date"), typed("2020-01-01", "date"), typed("1", "integer")],
+        "MAX(?v + 0)",
+        2,
+        id="dates-added",
+    ),
+]
+
+
+@pytest.mark.parametrize(("values", "aggregate", "groups"), ERRORS)
+def test_min_and_max_of_an_error_are_unbound(
+    tmp_path, capsys, monkeypatch, values, aggregate, groups
+):
+    """The pushdown takes the aggregate, and each group's answer is
+    Oxigraph's: unbound where the expression is an error on one of its rows,
+    the least or the greatest value elsewhere. rdflib's fold answers
+    otherwise: it raises, or binds the error's message where the error is
+    the group's only value. (The COUNT keeps the row of an unbound answer,
+    which rdflib's results drop when nothing else is bound.)"""
+    lines = _lines(values, groups)
+    graph = _graph(tmp_path, lines)
+    for sparql in (
+        f"SELECT (COUNT(*) AS ?n) ({aggregate} AS ?r) WHERE {{ ?s ex:p ?v }}",
+        f"SELECT ?g ({aggregate} AS ?r) WHERE {{ ?s ex:p ?v ; ex:g ?g }} GROUP BY ?g ORDER BY ?g",
+    ):
+        rows, taken = _taken(graph, sparql, capsys, monkeypatch)
+        assert taken, sparql
+        assert [tuple(_spelled(t) for t in row) for row in rows] == _oxigraph_rows(lines, sparql), (
+            sparql
+        )
+        theirs = _outcome(
+            lambda sparql=sparql: _rdflib_over_the_same_rows(graph, sparql, monkeypatch)
+        )
+        assert theirs != rows, sparql
+
+
+def _spelled(term):
+    """A term's N-Triples spelling, ``None`` unbound: an xsd:string literal
+    spelled as the simple literal it is in RDF 1.1, as Oxigraph writes it."""
+    if term is None:
+        return None
+    if isinstance(term, Literal) and term.datatype == XSD.string:
+        term = Literal(str(term))
+    return term.n3()
+
+
+def _oxigraph_rows(lines, sparql) -> list:
+    """Oxigraph's solutions, each a tuple of its projected terms' N-Triples
+    spellings, ``None`` unbound."""
+    store = pyoxigraph.Store()
+    store.load("".join(lines).encode(), pyoxigraph.RdfFormat.N_TRIPLES)
+    solutions = store.query(PREFIXES + sparql)
+    assert isinstance(solutions, pyoxigraph.QuerySolutions)
+    names = [v.value for v in solutions.variables]
+    return [
+        tuple(None if solution[name] is None else str(solution[name]) for name in names)
+        for solution in solutions
+    ]
 
 
 #: The aggregates the route leaves to rdflib.
