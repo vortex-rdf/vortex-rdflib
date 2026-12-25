@@ -534,6 +534,59 @@ def compile_value(expr, variables: tuple, consts: dict) -> Callable | None:
     return lambda env: _as_term(node(env))
 
 
+class Operand(NamedTuple):
+    """An operand of a :class:`Compared`: ``index`` is the place of the one
+    variable it reads among the conjunct's, and ``derived`` the operand
+    compiled apart (:class:`Derived`) where it computes a value from that
+    variable, ``None`` where it is the variable itself."""
+
+    index: int
+    derived: Derived | None = None
+
+
+class Compared(NamedTuple):
+    """A conjunct that is one comparison, ``op`` (``= != < > <= >=``), of two
+    operands, ``left`` and ``right``, each reading one of the conjunct's two
+    variables (:class:`Operand`)."""
+
+    op: str
+    left: Operand
+    right: Operand
+
+
+def compared(expr, variables: tuple, derived: list) -> Compared | None:
+    """``expr``, a conjunct of ``variables`` whose operands of one variable
+    :func:`compile_fast` compiled apart into ``derived``, as a
+    :class:`Compared`, or ``None``: anything but one comparison, or one
+    whose operands do not read one of two variables each, the variable
+    itself or an operand of it compiled apart."""
+    if len(variables) != 2 or getattr(expr, "name", None) != "RelationalExpression":
+        return None
+    op, other = field(expr, "op"), field(expr, "other")
+    if op not in ("=", "!=", "<", ">", "<=", ">=") or other is None:
+        return None
+    left = _operand(field(expr, "expr"), variables, derived)
+    right = _operand(other, variables, derived)
+    if left is None or right is None or left.index == right.index:
+        return None
+    return Compared(op, left, right)
+
+
+def _operand(node, variables: tuple, derived: list) -> Operand | None:
+    """``node`` as an :class:`Operand` of ``variables``: a variable of
+    theirs, or an expression of one of them alone that is among the
+    ``derived``; ``None`` for anything else."""
+    if var_like(node):
+        return Operand(variables.index(node)) if node in variables else None
+    if not isinstance(node, CompValue):
+        return None
+    names = exprs.expr_vars(node)
+    if len(names) != 1 or names[0] not in variables:
+        return None
+    index, key = variables.index(names[0]), exprs.value_key(node, names[0])
+    return next((Operand(index, d) for d in derived if d.index == index and d.key == key), None)
+
+
 def is_kind_only(expr) -> bool:
     """Whether the fast predicate only needs each variable's term kind."""
     if var_like(expr):
