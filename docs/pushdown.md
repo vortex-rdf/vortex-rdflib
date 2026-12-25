@@ -1174,8 +1174,11 @@ SELECT ?p (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p
   `COUNT(DISTINCT ?v)`, each group's rows are gathered natively
   (`join_indices`, `take`, `distinct`) when there are few groups
   ([`SETTINGS.native_groups_max`](../src/vortex_rdflib/settings.py#L253)), and read
-  from the distinct (key, value) pairs otherwise. Other bodies, and every
-  body with an aggregate to fold, are counted in a Python loop.
+  from the distinct (key, value) pairs otherwise. The codes a fold reads
+  come grouped the same way: the key column's native `groups().gather`
+  gives each folded column group by group, each group's codes in row order,
+  as a loop over the rows would collect them (vortex-rdflib#102). Other
+  bodies are counted in a Python loop.
 
 Only the group keys are decoded. Groups whose keys are the same term are
 merged, and distinct counts compare terms, through the same aliasing as
@@ -1190,7 +1193,7 @@ compiles ([`compile_value`](../src/vortex_rdflib/filters/compiler.py#L559)).
 The block is solved and grouped as for `COUNT`, each group keeping its codes
 of that variable in row order. The argument is then evaluated once per
 distinct code, the codes decoded in one batch
-([`_arguments`](../src/vortex_rdflib/pushdown/aggregate.py#L1181)): a
+([`_arguments`](../src/vortex_rdflib/pushdown/aggregate.py#L1195)): a
 variable's value is its term, and an expression's is what the fast route
 gives, or rdflib's evaluator where the fast route leaves the value open. The
 fast route's values of an expression go in the query's table of that
@@ -2253,7 +2256,7 @@ vortex-rdf opens a file-backed store memory-mapped.
 | `U64Column.distinct`, `value_counts` | `DISTINCT` over one variable and a variable's candidate codes ([`_distinct_codes`](../src/vortex_rdflib/pushdown/relation.py#L370)), `GROUP BY` counts ([`_columnar_groups`](../src/vortex_rdflib/pushdown/aggregate.py#L1072)). |
 | `U64Column.join_indices`, `take` | The columnar join ([`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L461)), which passes the pair budget as `max_pairs=` past the product bound, so the kernel counts the pairs before it builds any; compacting a match to the rows a FILTER keeps ([`_compact_pattern`](../src/vortex_rdflib/pushdown/matching.py#L502)), a group's rows for `COUNT(DISTINCT)`, intersecting keeps ([`intersect_keeps`](../src/vortex_rdflib/filters/native.py#L611)). |
 | `U64Column.join_count` | The pairs of a join of Python rows, counted before it is built ([`_hash_join`](../src/vortex_rdflib/pushdown/relation.py#L431)), and whether a pattern fits when a step is reordered ([`_fits`](../src/vortex_rdflib/pushdown/planner.py#L519)). |
-| `U64Column.groups`, `CodeGroups.count` and `gather`, `U64Column.slice` | A streamed join step: the grouped side, the pairs and the columns of each slice or chunk, and the slices of the fed side ([`_streamed_step`](../src/vortex_rdflib/pushdown/streaming.py#L90), [`_gather_pieces`](../src/vortex_rdflib/pushdown/streaming.py#L20), [`_slices`](../src/vortex_rdflib/pushdown/relation.py#L551)). |
+| `U64Column.groups`, `CodeGroups.count` and `gather`, `U64Column.slice` | A streamed join step: the grouped side, the pairs and the columns of each slice or chunk, and the slices of the fed side ([`_streamed_step`](../src/vortex_rdflib/pushdown/streaming.py#L90), [`_gather_pieces`](../src/vortex_rdflib/pushdown/streaming.py#L20), [`_slices`](../src/vortex_rdflib/pushdown/relation.py#L551)); each group's codes of the columns an aggregate folds ([`_columnar_groups`](../src/vortex_rdflib/pushdown/aggregate.py#L1072)). |
 
 ## Switches
 
@@ -2328,7 +2331,11 @@ shapes under
   `AVG` computed, decoding no price, that no price is parsed into a view, and
   that each price and each average is parsed once. The folds of a cast of a
   variable's string read each value from its term's spelling, parsing no
-  view but an escaped spelling's, and answer as from the views.
+  view but an escaped spelling's, and answer as from the views. Over a
+  columnar body grouped by at most one variable, it checks that the folds
+  read no row one by one, each group as Oxigraph has it, and that a group
+  folds in row order: its `SAMPLE` is its first value, its single-precision
+  `SUM` that order's.
 - [`tests/pushdown/test_pushdown_product_folds.py`](../tests/pushdown/test_pushdown_product_folds.py)
   checks aggregates over a cross product against Oxigraph, file-backed and
   in memory: a `NOT EXISTS` or an `EXISTS` that spans both sides, one over

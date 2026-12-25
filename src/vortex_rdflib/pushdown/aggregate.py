@@ -10,7 +10,7 @@ folds the rows it keeps into its groups, and the pairs are never made
 """
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from itertools import compress
 from typing import Any, ClassVar
@@ -347,8 +347,8 @@ def _aggregate_rows(ctx, store, rel: Relation, group_vars, counts, samples, fold
     if rel.weights is not None:
         assert not folds, "a fold reads the rows"
         groups = _weighted_groups(rel, key_cols, cases, new_group)
-    elif rel.cols is not None and not rel.preds and len(key_cols) <= 1 and not folds:
-        groups = _columnar_groups(rel, key_cols, cases, new_group)
+    elif rel.cols is not None and not rel.preds and len(key_cols) <= 1:
+        groups = _columnar_groups(rel, key_cols, fold_cols, cases, new_group)
     else:
         row_sets, column_tallies = cases.row_sets, cases.column_tallies
         for row in relation._code_rows(rel):
@@ -1069,21 +1069,26 @@ def _weighted_groups(rel: Relation, key_cols, cases: _Counts, new_group) -> dict
     return groups
 
 
-def _columnar_groups(rel: Relation, key_cols, cases: _Counts, new_group) -> dict:
+def _columnar_groups(rel: Relation, key_cols, fold_cols, cases: _Counts, new_group) -> dict:
     """The groups of a columnar body by at most one key column, counted a
-    column at a time.
+    column at a time, and each group's codes of the ``fold_cols`` (the
+    columns its folds read) gathered the same way.
 
     A columnar body holds no unbound value, so a group's ``COUNT(?v)`` is
     its row count, which the key column's native ``value_counts`` gives. A
     ``COUNT(DISTINCT ?v)`` takes each group's distinct codes of ``?v`` — for
     a handful of groups natively, gathering a group's rows by its key
     (``join_indices``, ``take``, ``distinct``), otherwise from the distinct
-    (key, value) pairs.
+    (key, value) pairs. The folded columns' codes come grouped by the key's
+    native ``groups().gather``: group by group, in the order ``value_counts``
+    gives the keys (the order they are first seen in), each group's in row
+    order, as a loop over the rows would collect them (vortex-rdflib#102).
     """
     cols = rel.cols
     assert cols is not None  # the caller's columnar case
     groups: dict = {}
     key_col = None
+    folded: Sequence[U64Column] = [relation._native_column(cols[i]) for i in fold_cols]
     if key_cols:
         key_col = relation._native_column(cols[key_cols[0]])
         values, tallies = key_col.value_counts()
@@ -1093,6 +1098,8 @@ def _columnar_groups(rel: Relation, key_cols, cases: _Counts, new_group) -> dict
             strict=True,
         ):
             groups[(code,)] = new_group(n)
+        if folded:
+            folded = key_col.groups().gather(values, [], folded)
     elif rel.nrows:
         groups[()] = new_group(rel.nrows)
     if not groups:
@@ -1120,6 +1127,13 @@ def _columnar_groups(rel: Relation, key_cols, cases: _Counts, new_group) -> dict
                 keys = memoryview(key_col).cast("Q").tolist()
             for key, code in set(zip(keys, memoryview(column).cast("Q").tolist(), strict=True)):
                 groups[(key,)].tallies[k].add(code)
+    if folded:
+        codes = [memoryview(column).cast("Q").tolist() for column in folded]
+        start = 0
+        for group in groups.values():
+            end = start + group.rows
+            group.folded = [column[start:end] for column in codes]
+            start = end
     return groups
 
 

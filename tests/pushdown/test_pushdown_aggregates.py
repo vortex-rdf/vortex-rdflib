@@ -5,6 +5,7 @@ the specification the answer is the specification's; a MIN or MAX of
 values other than numbers is rdflib's own fold of the group's rows, and the
 aggregates the route does not take stay with rdflib."""
 
+from array import array
 from decimal import Decimal
 
 import pyoxigraph
@@ -15,6 +16,7 @@ from tests.support import run, store_file, trace_events, typed
 
 from vortex_rdflib import VortexRdflibStore, filters, register_sparql_pushdown
 from vortex_rdflib.filters import values
+from vortex_rdflib.pushdown import relation
 from vortex_rdflib.settings import SETTINGS
 
 EX = "http://ex.org/"
@@ -404,6 +406,87 @@ def test_average_of_casts_per_group(tmp_path, capsys, monkeypatch):
     theirs = {s["product"].value: _theirs(s["avg"]) for s in solutions}
     assert {str(product): _ours(avg) for product, avg in rows} == theirs
     assert all(avg.datatype == XSD.float for _, avg in rows)
+
+
+def _term(term):
+    """A term of either engine's answer as the two compare: a literal's
+    datatype and value (:func:`_ours`, :func:`_theirs`), an IRI's string."""
+    if term is None or isinstance(term, Literal):
+        return _ours(term)
+    if isinstance(term, URIRef | pyoxigraph.NamedNode):
+        return str(term) if isinstance(term, URIRef) else term.value
+    return _theirs(term)
+
+
+def _oxigraph_solutions(lines, sparql) -> list:
+    """Oxigraph's solutions, each projected term as :func:`_term` has it,
+    sorted."""
+    store = pyoxigraph.Store()
+    store.load("".join(lines).encode(), pyoxigraph.RdfFormat.N_TRIPLES)
+    solutions = store.query(PREFIXES + sparql)
+    assert isinstance(solutions, pyoxigraph.QuerySolutions)
+    names = [v.value for v in solutions.variables]
+    return sorted(tuple(_term(s[name]) for name in names) for s in solutions)
+
+
+#: Folds beside COUNTs over a columnar body grouped by one variable or by
+#: none (vortex-rdflib#102). Groups of eight rows, so that Oxigraph's
+#: averages are exact.
+COLUMNAR = [
+    "SELECT ?g (SUM(?v) AS ?a) (AVG(?v) AS ?b) WHERE { ?s ex:p ?v ; ex:g ?g } GROUP BY ?g",
+    "SELECT (SUM(?v) AS ?a) (MAX(?v) AS ?b) WHERE { ?s ex:p ?v ; ex:g ?g }",
+    "SELECT ?g (MIN(?v) AS ?a) (COUNT(?v) AS ?n) WHERE { ?s ex:p ?v ; ex:g ?g } GROUP BY ?g",
+    "SELECT ?g (SUM(DISTINCT ?v) AS ?a) (COUNT(DISTINCT ?v) AS ?n) "
+    "WHERE { ?s ex:p ?v ; ex:g ?g } GROUP BY ?g",
+    "SELECT ?g (AVG(xsd:float(?v)) AS ?a) (COUNT(DISTINCT *) AS ?n) "
+    "WHERE { ?s ex:p ?v ; ex:g ?g } GROUP BY ?g",
+]
+
+
+@pytest.mark.parametrize("sparql", COLUMNAR)
+def test_folds_group_a_columnar_body_a_column_at_a_time(tmp_path, capsys, monkeypatch, sparql):
+    """A columnar body grouped by at most one variable is grouped a column
+    at a time with SUM, AVG, MIN, MAX and SAMPLE beside the COUNTs, as with
+    COUNTs alone (vortex-rdflib#102): no row of it is read one by one. Each
+    group is Oxigraph's."""
+    lines = _lines([typed(str(i % 7), "integer") for i in range(32)], groups=4)
+    graph = _graph(tmp_path, lines)
+    read: list = []
+    original = relation._code_rows
+    monkeypatch.setattr(
+        relation, "_code_rows", lambda rel: read.append(rel.schema) or original(rel)
+    )
+    rows, taken = _taken(graph, sparql, capsys, monkeypatch)
+    assert taken
+    assert read == []
+    assert sorted(tuple(map(_term, row)) for row in rows) == _oxigraph_solutions(lines, sparql)
+
+
+def test_a_columnar_group_folds_its_rows_in_order(tmp_path, capsys, monkeypatch):
+    """Grouped a column at a time, a group's values fold in the order its
+    rows come in, the order of the same pattern's solutions
+    (vortex-rdflib#102): SAMPLE is a group's first value, and a sum at
+    single precision that the order changes is that order's (2^24 + 1 is
+    2^24 there)."""
+    spellings = ["16777216", "1", "1", "-16777216", "1", "0.25", "1", "3"]
+    floats = [typed(spellings[i % 8], "float") for i in range(32)]
+    graph = _graph(tmp_path, _lines(floats, groups=4))
+    register_sparql_pushdown()
+    sums: dict = {}
+    firsts: dict = {}
+    for group, value in graph.query(PREFIXES + "SELECT ?g ?v WHERE { ?s ex:p ?v ; ex:g ?g }"):
+        held = sums.setdefault(group, array("f", [0.0]))
+        held[0] += float(value)
+        firsts.setdefault(group, value)
+    sparql = (
+        "SELECT ?g (SUM(?v) AS ?a) (SAMPLE(?v) AS ?b) WHERE { ?s ex:p ?v ; ex:g ?g } GROUP BY ?g"
+    )
+    rows, taken = _taken(graph, sparql, capsys, monkeypatch)
+    assert taken
+    expected = {group: (held[0], firsts[group]) for group, held in sums.items()}
+    # A float's shortest spelling reads back as that float at single precision.
+    found = {group: (values._single(float(total)), first) for group, total, first in rows}
+    assert found == expected
 
 
 def test_a_filter_reads_the_values_its_average_read(tmp_path, monkeypatch):
