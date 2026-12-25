@@ -189,6 +189,96 @@ def test_two_variable_fast_route_follows_the_spec(sparql_expr):
     assert checked > 0, sparql_expr
 
 
+@pytest.mark.parametrize("sparql_expr", TWO_VAR_EXPRESSIONS)
+def test_a_derived_value_answers_as_its_subexpression(sparql_expr):
+    """A subexpression of one of a conjunct's variables is compiled apart
+    (``derived``): the predicate answers alike whether the caller puts that
+    subexpression's value in the env, past the variables' views, or leaves
+    the predicate to compute it; and where the caller puts the values, it
+    needs no view of a variable only such subexpressions read."""
+    expr = filter_expr(sparql_expr)
+    derived: list = []
+    predicate = filters.compiler.compile_fast(expr, (V, W), {}, derived)
+    assert predicate is not None
+    unviewed = {d.index for d in derived if not d.viewed}
+    views = {s: None if s is None else parse_spelling(s) for s in SPELLINGS}
+    for left in SPELLINGS:
+        for right in SPELLINGS:
+            env = (views[left], views[right])
+            supplied = tuple(None if i in unviewed else view for i, view in enumerate(env))
+            supplied += tuple(d.value((env[d.index],)) for d in derived)
+            assert predicate(supplied) == predicate(env), (sparql_expr, left, right)
+
+
+@pytest.mark.parametrize(
+    ("sparql_expr", "operands"),
+    [
+        ("xsd:float(xsd:string(?v)) < ?w", [(0, False)]),
+        ("?v - 1 > ?w", [(0, False)]),
+        ("?v < ?w + 120 && ?v > ?w - 120", [(1, False), (1, False)]),
+        ("datatype(?v) = datatype(?w)", [(0, False), (1, False)]),
+        ("?v - 1 > ?w || ?v = ?w", [(0, True)]),  # ?v is read itself too
+        ("?v < ?w", []),  # a variable is its view already
+        ("?v + ?w > 10", []),  # an operand of both
+    ],
+)
+def test_the_operands_of_one_variable_are_derived(sparql_expr, operands):
+    """The subexpressions a conjunct compiles apart: each largest one that
+    reads one of its variables and nothing else the row binds, with whether
+    the predicate reads that variable's view elsewhere too."""
+    derived: list = []
+    assert filters.compiler.compile_fast(filter_expr(sparql_expr), (V, W), {}, derived)
+    assert [(d.index, d.viewed) for d in derived] == operands
+
+
+def test_a_derived_value_is_keyed_by_its_expression_alone():
+    """A derived subexpression's key names the expression, not the variable
+    it reads: BSBM BI Q8's FILTER, over ``?v``, and an AVG of the same cast of
+    another variable read one table of values."""
+    derived: list = []
+    filters.compiler.compile_fast(
+        filter_expr("xsd:float(xsd:string(?v)) < ?w"), (V, W), {}, derived
+    )
+    argument = filter_expr("xsd:float(xsd:string(?w)) < 1").expr
+    assert derived[0].key == filters.exprs.value_key(argument, W)
+    other = filter_expr("xsd:double(xsd:string(?w)) < 1").expr
+    assert derived[0].key != filters.exprs.value_key(other, W)
+
+
+def test_an_operand_without_a_hashable_key_is_computed_in_place():
+    """A subexpression whose key holds a leaf that does not hash, which
+    the query's tables cannot be keyed by, is not compiled apart: the
+    predicate computes it from the view, as it does every other operand."""
+    expr = filter_expr("STR(?v) = ?w")
+    dict.__getitem__(expr, "expr")["note"] = {"not": "hashable"}
+    derived: list = []
+    predicate = filters.compiler.compile_fast(expr, (V, W), {}, derived)
+    assert predicate is not None
+    assert derived == []
+    env = (parse_spelling('"a"'), parse_spelling('"a"'))
+    assert predicate(env) is True
+
+
+def test_a_literal_is_parsed_once_however_often_it_is_compared(monkeypatch):
+    """A term view keeps the number its lexical form reads as, or that it
+    reads as none: a stored literal a FILTER compares on many rows, and the
+    FILTER's own constant, are each parsed once."""
+    parsed: list = []
+    original = filters.values._parsed_number
+    monkeypatch.setattr(
+        filters.values,
+        "_parsed_number",
+        lambda dt, lex: parsed.append(lex) or original(dt, lex),
+    )
+    predicate = filters.compiler.compile_fast(filter_expr("?v < 5.5"), (V,), {})
+    assert predicate is not None
+    number = parse_spelling(typed("2.5", "decimal"))
+    ill_typed = parse_spelling(typed("x", "integer"))
+    assert [predicate((number,)) for _ in range(3)] == [True] * 3
+    assert [predicate((ill_typed,)) for _ in range(3)] == [False] * 3
+    assert parsed == ["2.5", "5.5", "x"]
+
+
 @pytest.mark.parametrize(
     ("sparql_expr", "spelling", "expected"),
     [

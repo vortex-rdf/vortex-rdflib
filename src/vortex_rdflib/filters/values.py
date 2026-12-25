@@ -24,7 +24,7 @@ from rdflib.plugins.sparql.sparql import SPARQLError
 from rdflib.term import Literal, URIRef
 
 from ..nodes import field, term_class, var_like
-from ..terms import IRI, LITERAL, TermView, view_of
+from ..terms import IRI, LITERAL, UNREAD, TermView, view_of
 from .exprs import expr_vars
 
 
@@ -216,17 +216,20 @@ def numeric_operand(view: TermView):
     ``int``, a ``Decimal``, or a ``float`` (an xsd:float held at single
     precision) — or ``None`` for anything else: not a literal, another
     datatype, a lexical form outside its type's lexical space, or a value
-    outside its type's range."""
-    if type(view) is _NumberView:
-        return view.operand
+    outside its type's range. The view keeps the answer
+    (``TermView.operand``), so a view read again is not parsed again."""
+    operand = view.operand
+    if operand is not UNREAD:
+        return operand
+    operand = None
     dt, lex = view.dt, view.lex
-    if view.kind != LITERAL or dt is None or lex is None:
-        return None
-    rank = _RANK.get(dt)
-    if rank is None:
-        return None
-    value = _parsed_number(dt, lex)
-    return None if value is None else (rank, value)
+    if view.kind == LITERAL and dt is not None and lex is not None:
+        rank = _RANK.get(dt)
+        value = None if rank is None else _parsed_number(dt, lex)
+        if value is not None:
+            operand = (rank, value)
+    view.operand = operand
+    return operand
 
 
 def numeric_value(view: TermView):
@@ -503,7 +506,7 @@ class _NumberView(TermView):
     value (:func:`_number_spelling`), is written the first time it is read,
     since a comparison or a sum reads the value alone."""
 
-    __slots__ = ("operand",)
+    __slots__ = ()
 
     def __init__(self, operand: tuple):
         self.kind, self.dt, self.lang = LITERAL, _RANK_TYPE[operand[0]], None
@@ -511,9 +514,10 @@ class _NumberView(TermView):
 
     def __getattr__(self, name: str):
         # Only reached for an empty slot: `lex`, until it is first read.
-        if name != "lex":
+        operand = self.operand
+        if name != "lex" or not isinstance(operand, tuple):
             raise AttributeError(name)
-        self.lex = lex = _number_spelling(self.operand)
+        self.lex = lex = _number_spelling(operand)
         return lex
 
 
