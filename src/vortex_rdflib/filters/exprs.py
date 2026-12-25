@@ -1,14 +1,15 @@
 """Walking FILTER expression trees: the variables an expression names, whether
-it holds a MINUS or an EXISTS, an impure builtin, and the top-level
-conjuncts of a ``&&`` chain. An EXISTS body is walked in its translated
-form.
+it holds a MINUS or an EXISTS, an impure builtin, the top-level conjuncts
+of a ``&&`` chain, and the two variables an equality equates. An EXISTS
+body is walked in its translated form.
 """
 
 from collections.abc import Iterator
 
 from rdflib.plugins.sparql.parserutils import CompValue
+from rdflib.term import Variable
 
-from ..nodes import field, var_like
+from ..nodes import field, term_class, var_like
 from ..terms import BLANK, IRI, LITERAL
 
 _IMPURE = frozenset({"Builtin_RAND", "Builtin_UUID", "Builtin_STRUUID", "Builtin_BNODE"})
@@ -95,6 +96,23 @@ def flatten_and(expr, out: list) -> list:
     else:
         out.append(expr)
     return out
+
+
+def equated_pair(expr) -> tuple | None:
+    """``(a, b, same_term)`` for ``?a = ?b`` (``same_term`` false) or
+    ``sameTerm(?a, ?b)`` (true), two distinct variables as written; ``None``
+    for any other expression."""
+    if not isinstance(expr, CompValue):
+        return None
+    if expr.name == "RelationalExpression" and field(expr, "op") == "=":
+        pair, same_term = (field(expr, "expr"), field(expr, "other")), False
+    elif expr.name == "Builtin_sameTerm":
+        pair, same_term = (field(expr, "arg1"), field(expr, "arg2")), True
+    else:
+        return None
+    if any(term_class(side) is not Variable for side in pair) or pair[0] == pair[1]:
+        return None
+    return (*pair, same_term)
 
 
 def exists_shape(expr):

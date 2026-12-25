@@ -17,8 +17,10 @@ its variables are bound:
 
 - one that names variables of both sides, into the pairs of keys its
   body's solutions bind — the codes of the variables it shares with each
-  side (:class:`Solved`). A key row skips (keeps) the value rows whose keys
-  its keys are paired with. At most one such conjunct;
+  side (:class:`Solved`), a body FILTER equating a variable of the body
+  with a side's read as that variable shared where it answers alike
+  (``blocks._shared_equalities``). A key row skips (keeps) the value rows
+  whose keys its keys are paired with. At most one such conjunct;
 - a (NOT) EXISTS that names one side's variables alone, as that side's
   semi- or anti-join (``blocks._apply_exists``), before the fold.
 
@@ -240,6 +242,8 @@ def solve(ctx, store, product: Product, scope) -> Solved | None:
     if spanning is None:
         return Solved(key, value, key_rows, value_rows)
     body = algebra.block(algebra._unwrap_empty_joins(spanning.body))
+    sides = [(key, key_rows), (value, value_rows)]
+    body, _ = blocks._shared_equalities(ctx, store, body, sides, scope)
     names = algebra._block_vars(ctx, body, scope)
     on_key = [v for v in names if v in key.schema]
     on_value = [v for v in names if v in value.schema]
