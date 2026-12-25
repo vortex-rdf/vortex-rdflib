@@ -86,6 +86,38 @@ def test_an_operand_of_one_variable_is_computed_once_per_code(tmp_path, monkeypa
         register_sparql_pushdown()
 
 
+def test_a_comparison_over_joined_rows_is_decided_by_value(tmp_path, monkeypatch):
+    """BSBM BI Q8's FILTER shape, a cast of one variable against an average,
+    over the rows a pattern joined with a grouped sub-SELECT gives: each of
+    the 400 rows is decided by one comparison of two decimals, none by the
+    conjunct's predicate. The answer is rdflib's."""
+    graph = three_predicate_graph(tmp_path, "t", lambda i: i + 5, n=20)
+    sparql = """PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+        SELECT ?s ?t WHERE {
+            ?s <http://ex.org/p> ?a .
+            { SELECT ?t (AVG(?b) AS ?avg) WHERE { ?t <http://ex.org/q> ?b } GROUP BY ?t }
+            FILTER(xsd:decimal(STR(?a)) < ?avg) }"""
+    decided: list = []
+    original = filters.Conjunct.decide
+    monkeypatch.setattr(
+        filters.Conjunct,
+        "decide",
+        lambda self, views, key, decode=None: (
+            decided.append(key) or original(self, views, key, decode)
+        ),
+    )
+    register_sparql_pushdown()
+    rows = run(graph, sparql)
+    assert decided == []
+    assert len(rows) == 20 * 20 - sum(range(1, 16))
+    monkeypatch.setattr(filters.Conjunct, "decide", original)
+    unregister_sparql_pushdown()
+    try:
+        assert rows == run(graph, sparql)
+    finally:
+        register_sparql_pushdown()
+
+
 def test_filter_is_pushed_into_the_pattern_scan(graph, monkeypatch):
     """A single-variable conjunct restricts the pattern before any row is
     built, on the fast route: rdflib's evaluator is never consulted."""
