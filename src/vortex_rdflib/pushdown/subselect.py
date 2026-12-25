@@ -20,10 +20,16 @@ their end (:meth:`_Solved.streamed`); a later evaluation reads them kept
 (:meth:`_Solved.compatible`), or solves the sub-SELECT whole when the first
 was left before its end.
 
-A sub-SELECT beside a group is a leaf of the block the group is
-(``algebra.SubSelect``): the block solver evaluates its ``ToMultiSet`` node
-through ``evalPart``, which reaches :func:`_eval_multiset`, and joins the
-solutions as a VALUES table (``blocks._solve_subselect``).
+A sub-SELECT whose query is an aggregate's solutions renamed is solved at
+once into the codes its aggregate answers with, and kept as codes
+(:func:`_coded`): an evaluation reads them decoded, once, when it reads its
+first solution (vortex-rdflib#83).
+
+A sub-SELECT beside a group, or alone under an aggregate, is a leaf of the
+block (``algebra.SubSelect``): the block solver evaluates its ``ToMultiSet``
+node through ``evalPart``, which reaches :func:`_eval_multiset`, and joins
+the solutions as a VALUES table, or the codes kept as they are
+(``blocks._solve_subselect``).
 """
 
 from collections.abc import Iterator
@@ -33,7 +39,9 @@ from rdflib.plugins.sparql.sparql import Bindings
 
 from .. import query_scope, trace
 from ..nodes import field
-from . import algebra, blocks, solutions
+from ..settings import SETTINGS
+from . import aggregate, algebra, blocks, renames, solutions
+from .relation import Relation
 
 
 def _eval_multiset(ctx, store, part):
@@ -59,10 +67,11 @@ def _eval_multiset(ctx, store, part):
     solved = scope.subselects.get(key)
     if not (isinstance(solved, _Solved) and solved.part is part):
         solved = scope.subselects[key] = _Solved(part, inner)
-        return solved.streamed(ctx, projected)
-    if solved.rows is None:
+        if not solved.code(ctx, store):
+            return solved.streamed(ctx, projected)
+    elif solved.rows is None and solved.coded is None:
         solved.solve(ctx)
-    return solved.compatible(ctx, projected)
+    return solved.compatible(ctx, store, projected)
 
 
 def _alone(ctx):
@@ -93,19 +102,124 @@ def _bound(row) -> dict:
     return {var: term for var, term in items if term is not None}
 
 
+def _coded(ctx, store, inner) -> Relation | None:
+    """The solutions of a sub-SELECT's query, ``inner``, as a relation of
+    codes over the variables it projects, where they are an aggregate's
+    solutions renamed: rdflib's ``Project`` over a chain of renames
+    (:func:`renames._chain`) over an ``AggregateJoin`` the hook answers
+    (``aggregate._answer_codes``). A rename's target binds its source's
+    codes; one whose source no aggregate binds, and a projected variable
+    nothing binds, is unbound. ``None`` for any other query, as for one
+    whose renames bind a variable twice or an aggregate's, or read or bind
+    a variable the query's ``initBindings`` bind, and for one whose
+    aggregate or renames the switches leave to rdflib
+    (``SETTINGS.enabled_ops``): rdflib's evaluation answers those."""
+    if getattr(inner, "name", None) != "Project":
+        return None
+    steps, below = renames._chain(ctx, field(inner, "p"))
+    if getattr(below, "name", None) != "AggregateJoin":
+        return None
+    enabled = SETTINGS.enabled_ops
+    if "AggregateJoin" not in enabled or (steps and "Extend" not in enabled):
+        return None
+    init = ctx.initBindings or {}
+    results = {field(agg, "res") for agg in field(below, "A")}
+    targets: set = set()
+    for step in steps:
+        if not isinstance(step, tuple):
+            return None  # a computed number
+        target, source = step
+        if target in init or source in init or target in results or target in targets:
+            return None
+        targets.add(target)
+    try:
+        size, columns = aggregate._answer_codes(ctx, store, below)
+    except NotImplementedError:
+        return None
+    for target, source in steps:
+        if source in columns:
+            columns[target] = columns[source]
+    projected = algebra._projected(inner)
+    assert projected is not None, "a Project projects variables"
+    unbound = [None] * size
+    picked = [columns.get(var, unbound) for var in projected]
+    rows = list(zip(*picked, strict=True)) if picked else [()] * size
+    nullable = frozenset(
+        var for var, column in zip(projected, picked, strict=True) if None in column
+    )
+    return Relation(projected, None, rows, size, nullable)
+
+
+def _terms_of(store, rel: Relation) -> list[dict]:
+    """The rows of a relation of codes as the bindings they make: each
+    variable to its decoded term, an unbound one left out."""
+    rows, schema = rel.rows, rel.schema
+    assert rows is not None, "a sub-SELECT's codes are rows"
+    cached = store._prime_decode_cache([c for row in rows for c in row if c is not None and c >= 0])
+    foreign = store._terms().foreign
+    return [
+        {
+            var: cached[c] if c >= 0 else foreign[c]
+            for var, c in zip(schema, row, strict=True)
+            if c is not None
+        }
+        for row in rows
+    ]
+
+
+class _Solutions:
+    """A sub-SELECT's solutions for one evaluation — an iterator — and
+    ``codes``: where they are kept as codes and the evaluation's context
+    binds none of the variables the sub-SELECT projects, the relation of
+    those codes, which a block joins as they are
+    (``blocks._solve_subselect``); ``None`` otherwise."""
+
+    __slots__ = ("_found", "codes")
+
+    def __init__(self, found: Iterator, codes: Relation | None) -> None:
+        self._found = found
+        self.codes = codes
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._found)
+
+    def close(self) -> None:
+        close = getattr(self._found, "close", None)
+        if close is not None:
+            close()
+
+
 class _Solved:
     """A sub-SELECT's solutions in one query and active graph, each the
     bindings it makes, in rdflib's order — ``None`` until an evaluation
-    reads them to their end; and, per set of projected variables a context
-    binds, an index of the solutions on their terms (:meth:`_index`)."""
+    reads them to their end, or until one reads those kept as codes
+    (``coded``, :func:`_coded`); and, per set of projected variables a
+    context binds, an index of the solutions on their terms
+    (:meth:`_index`)."""
 
-    __slots__ = ("part", "inner", "rows", "_indexes")
+    __slots__ = ("part", "inner", "rows", "coded", "_indexes")
 
     def __init__(self, part, inner) -> None:
         self.part = part
         self.inner = inner
         self.rows: list | None = None
+        self.coded: Relation | None = None
         self._indexes: dict[tuple, tuple] = {}
+
+    def code(self, ctx, store) -> bool:
+        """Solve the sub-SELECT into codes, in a context of its own, where
+        its query is an aggregate's solutions renamed (:func:`_coded`), and
+        keep them; whether it did."""
+        started = trace.stopwatch()
+        coded = _coded(_alone(ctx), store, self.inner)
+        if coded is None:
+            return False
+        self.coded = coded
+        trace.event("subselect_solved", rows=coded.nrows, elapsed_ns=started())
+        return True
 
     def streamed(self, ctx, projected: tuple) -> Iterator:
         """The first evaluation: the solutions read as rdflib makes them in
@@ -139,22 +253,28 @@ class _Solved:
         self.rows = rows
         trace.event("subselect_solved", rows=len(rows), elapsed_ns=started())
 
-    def compatible(self, ctx, projected: tuple) -> Iterator:
+    def compatible(self, ctx, store, projected: tuple) -> _Solutions:
         """The solutions kept that are compatible with the context's
         bindings of the ``projected`` variables (§18.5: none binds one to
         another term), in order, as solutions of the context's — each with a
         context of its own under a graph rdflib pushed
-        (``solutions._pushed_graph``)."""
-        rows = self.rows
-        assert rows is not None, "the solutions are kept"
+        (``solutions._pushed_graph``) — read once the first is: those kept
+        as codes are decoded then (:func:`_terms_of`). A context that binds
+        none of the variables is offered the codes too (``_Solutions.codes``)."""
         bound = _bindings_of(ctx, projected)
+        return _Solutions(self._compatible(ctx, store, bound), None if bound else self.coded)
+
+    def _compatible(self, ctx, store, bound: list) -> Iterator:
+        rows = self.rows
+        if rows is None:
+            assert self.coded is not None, "the solutions are kept"
+            rows = self.rows = _terms_of(store, self.coded)
         if bound:
             names, terms = zip(*bound, strict=True)
             rows = [rows[i] for i in self._matching(names, terms)]
         own_context = solutions._pushed_graph(ctx)
-        return (
-            solutions._solution(ctx.push() if own_context else ctx, bindings) for bindings in rows
-        )
+        for bindings in rows:
+            yield solutions._solution(ctx.push() if own_context else ctx, bindings)
 
     def _matching(self, names: tuple, terms: tuple) -> list:
         """The positions of the solutions that bind each of ``names`` to its

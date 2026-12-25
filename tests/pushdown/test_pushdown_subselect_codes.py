@@ -1,0 +1,348 @@
+"""A sub-SELECT whose query is an aggregate, kept as the codes its aggregate
+answers with, and an aggregate over a sub-SELECT alone (vortex-rdflib#83).
+
+The hook answers an aggregate in code space, but rdflib's ``Extend`` and
+``Project`` around a sub-SELECT's aggregate made its solutions rdflib terms
+— its keys decoded, a literal built for each count — which a block joining
+the sub-SELECT encoded again. Such a sub-SELECT's solutions are kept as
+codes instead: its keys', its counts' and its folded terms'. A block joins
+them as they are, and rdflib reads them decoded. Under an aggregate, a
+sub-SELECT alone is a leaf of the block, so the aggregate folds those codes,
+as BSBM BI Q5's greatest count per country does. The answers are checked
+against Oxigraph's, and against rdflib's own where rdflib departs from
+SPARQL in ways the hook keeps."""
+
+import pytest
+from rdflib import Dataset, URIRef, Variable
+from rdflib.plugins.sparql import evaluate
+from tests import oracle
+from tests.support import both_ways, captured_trace
+from vortex_rdf import serialize_rdf
+
+from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
+from vortex_rdflib.pushdown import blocks, subselect
+from vortex_rdflib.settings import SETTINGS
+
+_XSD = "http://www.w3.org/2001/XMLSchema#"
+_INT = f"<{_XSD}integer>"
+_DEC = f"<{_XSD}decimal>"
+
+#: Products with features and offers: the offers of _:b1 are priced, one of
+#: p3's is not a number.
+DATA = f"""
+<http://ex/p1> <http://ex/feature> <http://ex/f1> .
+<http://ex/p1> <http://ex/feature> <http://ex/f2> .
+<http://ex/p2> <http://ex/feature> <http://ex/f2> .
+<http://ex/p3> <http://ex/feature> <http://ex/f3> .
+_:b1 <http://ex/feature> <http://ex/f3> .
+<http://ex/o1> <http://ex/product> <http://ex/p1> .
+<http://ex/o2> <http://ex/product> <http://ex/p1> .
+<http://ex/o3> <http://ex/product> <http://ex/p2> .
+<http://ex/o4> <http://ex/product> <http://ex/p3> .
+<http://ex/o5> <http://ex/product> _:b1 .
+<http://ex/o6> <http://ex/product> _:b1 .
+<http://ex/o1> <http://ex/price> "10"^^{_INT} .
+<http://ex/o2> <http://ex/price> "2"^^{_INT} .
+<http://ex/o3> <http://ex/price> "5"^^{_INT} .
+<http://ex/o4> <http://ex/price> "n/a" .
+<http://ex/o5> <http://ex/price> "2"^^{_INT} .
+<http://ex/o6> <http://ex/price> "3.5"^^{_DEC} .
+<http://ex/a> <http://ex/score> "1"^^{_INT} <http://ex/g1> .
+<http://ex/a> <http://ex/score> "2"^^{_INT} <http://ex/g1> .
+<http://ex/a> <http://ex/score> "3"^^{_INT} <http://ex/g2> .
+<http://ex/b> <http://ex/score> "4"^^{_INT} <http://ex/g2> .
+"""
+
+#: The offers of each product, per feature.
+_PER_PRODUCT = """SELECT ?f ?p (COUNT(*) AS ?n) WHERE {
+    ?p <http://ex/feature> ?f . ?o <http://ex/product> ?p } GROUP BY ?f ?p"""
+#: The sum of each product's prices, per feature: p3's errs on "n/a".
+_SUMS = """SELECT ?f ?p (SUM(?x) AS ?t) WHERE { ?p <http://ex/feature> ?f .
+    ?o <http://ex/product> ?p ; <http://ex/price> ?x } GROUP BY ?f ?p"""
+
+#: Aggregates over a sub-SELECT alone, each folding its codes, by name.
+OVER = {
+    # BSBM BI Q5's shape: the greatest count per feature.
+    "max-of-counts": f"SELECT ?f (MAX(?n) AS ?m) WHERE {{ {{ {_PER_PRODUCT} }} }} GROUP BY ?f",
+    "no-group-by": f"""SELECT (COUNT(*) AS ?c) (SUM(?n) AS ?t) (MIN(?n) AS ?lo) (AVG(?n) AS ?avg)
+        WHERE {{ {{ {_PER_PRODUCT} }} }}""",
+    "distinct": f"""SELECT (COUNT(DISTINCT ?n) AS ?c) (SUM(DISTINCT ?n) AS ?t)
+        (COUNT(DISTINCT ?p) AS ?k) WHERE {{ {{ {_PER_PRODUCT} }} }}""",
+    # The sub-SELECT leaves p3's sum unbound, and an unbound value is an
+    # error that AVG does not skip (§18.5), as Oxigraph has it.
+    "avg-of-sums": f"""SELECT ?f (AVG(?t) AS ?a) (COUNT(?t) AS ?c) (COUNT(*) AS ?all)
+        WHERE {{ {{ {_SUMS} }} }} GROUP BY ?f""",
+    # A key the sub-SELECT's pattern never binds: one group, its key unbound.
+    "unbound-key": """SELECT ?c (COUNT(*) AS ?k) (COUNT(?c) AS ?bound) (SUM(?t) AS ?s) WHERE {
+        { SELECT ?c ?p (COUNT(?x) AS ?t) WHERE { ?o <http://ex/product> ?p ; <http://ex/price> ?x }
+          GROUP BY ?c ?p } } GROUP BY ?c""",
+    "inner-no-group-by": """SELECT (MAX(?n) AS ?m) (COUNT(*) AS ?c) WHERE {
+        { SELECT (COUNT(*) AS ?n) WHERE { ?o <http://ex/product> ?p } } }""",
+    "inner-no-rows": """SELECT (COUNT(*) AS ?c) (MAX(?n) AS ?m) WHERE {
+        { SELECT (COUNT(*) AS ?n) WHERE { ?p <http://ex/none> ?x } } }""",
+    "filter-over": f"""SELECT ?f (COUNT(*) AS ?c) WHERE {{ {{ {_PER_PRODUCT} }} FILTER(?n > 1) }}
+        GROUP BY ?f""",
+    "nested-twice": f"""SELECT (MAX(?m) AS ?top) WHERE {{
+        {{ SELECT ?f (MAX(?n) AS ?m) WHERE {{ {{ {_PER_PRODUCT} }} }} GROUP BY ?f }} }}""",
+}
+
+#: Sub-SELECTs beside a group, whose aggregate the block joins as codes.
+BESIDE = {
+    "join-counts": f"SELECT ?o ?n WHERE {{ ?o <http://ex/product> ?p . {{ {_PER_PRODUCT} }} }}",
+    "join-sums": """SELECT ?o ?t WHERE { ?o <http://ex/product> ?p .
+        { SELECT ?p (SUM(?x) AS ?t) WHERE { ?q <http://ex/product> ?p ; <http://ex/price> ?x }
+          GROUP BY ?p } }""",
+}
+
+#: Sub-SELECTs whose query is no aggregate's solutions renamed: the block
+#: joins their solutions encoded again.
+TERMS = {
+    "having": """SELECT (COUNT(*) AS ?c) WHERE { { SELECT ?p (COUNT(*) AS ?n)
+        WHERE { ?o <http://ex/product> ?p } GROUP BY ?p HAVING (COUNT(*) > 1) } }""",
+    "computed": """SELECT (MAX(?m) AS ?x) WHERE { { SELECT ?p ((COUNT(*) * 2) AS ?m)
+        WHERE { ?o <http://ex/product> ?p } GROUP BY ?p } }""",
+}
+
+#: Aggregates over a sub-SELECT in a named graph: rdflib's ``evalGraph``
+#: makes the graph active, and the sub-SELECT is kept as codes in it.
+IN_GRAPHS = {
+    "named-graph": """SELECT (MAX(?n) AS ?m) WHERE { GRAPH <http://ex/g2> {
+        { SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <http://ex/score> ?v } GROUP BY ?s } } }""",
+}
+
+#: Where rdflib departs from SPARQL in ways the hook keeps, by name: rdflib
+#: solves a sub-SELECT under ``GRAPH ?g`` in each named graph (Oxigraph 0.5
+#: over every one), gives a GROUP BY over no rows a solution that binds
+#: nothing, and the labels of blank nodes are its own.
+RDFLIB = {
+    "graph-variable": """SELECT ?g (MAX(?n) AS ?m) WHERE { GRAPH ?g {
+        { SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <http://ex/score> ?v } GROUP BY ?s } } }
+        GROUP BY ?g""",
+    "group-by-over-no-rows": """SELECT (COUNT(*) AS ?c) (MAX(?n) AS ?m) WHERE {
+        { SELECT ?p (COUNT(*) AS ?n) WHERE { ?p <http://ex/none> ?x } GROUP BY ?p } }""",
+    "blank-node-keys": f"""SELECT ?p (SAMPLE(?p) AS ?s) (COUNT(*) AS ?c) WHERE {{
+        {{ {_PER_PRODUCT} }} }} GROUP BY ?p""",
+}
+
+ORACLE = {**OVER, **BESIDE, **TERMS, **IN_GRAPHS}
+
+
+@pytest.fixture(scope="module")
+def quads_file(tmp_path_factory):
+    directory = tmp_path_factory.mktemp("subselect-codes")
+    source = directory / "data.nq"
+    source.write_text(DATA, encoding="utf-8")
+    path = directory / "data.vortex"
+    serialize_rdf(str(source), str(path), layout="dictionary")
+    return str(path)
+
+
+def _dataset(path: str, in_memory: bool = False) -> Dataset:
+    register_sparql_pushdown()
+    return Dataset(store=VortexRdflibStore(path, in_memory=in_memory), default_union=False)
+
+
+def _rows(dataset: Dataset, sparql: str, **options) -> list[tuple]:
+    return sorted(
+        tuple("" if term is None else term.n3() for term in row)
+        for row in dataset.query(sparql, **options)
+    )
+
+
+def _traced(monkeypatch, capsys) -> None:
+    monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
+    register_sparql_pushdown()
+    capsys.readouterr()
+
+
+def _events(trace: list[dict], name: str) -> list[dict]:
+    return [event for event in trace if event["event"] == name]
+
+
+def _handed_back(trace: list[dict]) -> list[str]:
+    """The nodes handed back to rdflib, in order."""
+    return [event["algebra_node"] for event in _events(trace, "eval_part_fallback")]
+
+
+def _leaves(trace: list[dict]) -> list[dict]:
+    """The sub-SELECTs solved as leaves of a block."""
+    solved = _events(trace, "block_operator_complete")
+    return [event for event in solved if event["operator"] == "SubSelect"]
+
+
+def _tables(monkeypatch) -> list[tuple]:
+    """The variables of each table made of a sub-SELECT's solutions encoded
+    again, in order."""
+    tables = []
+    solve_values = blocks._solve_values
+
+    def spy(ctx, store, node, frame):
+        tables.append(node.vars)
+        return solve_values(ctx, store, node, frame)
+
+    monkeypatch.setattr(blocks, "_solve_values", spy)
+    return tables
+
+
+@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
+@pytest.mark.parametrize("sparql", ORACLE.values(), ids=ORACLE.keys())
+def test_answers_as_sparql_does(quads_file, in_memory, sparql):
+    assert _rows(_dataset(quads_file, in_memory), sparql) == oracle.query_rows(DATA, sparql)
+
+
+@pytest.mark.parametrize("sparql", RDFLIB.values(), ids=RDFLIB.keys())
+def test_answers_as_rdflib_does(quads_file, sparql):
+    with_pushdown, without_pushdown = both_ways(_dataset(quads_file), sparql)
+    assert with_pushdown == without_pushdown
+
+
+@pytest.mark.parametrize("sparql", OVER.values(), ids=OVER.keys())
+def test_the_aggregate_folds_the_sub_select_s_codes(quads_file, monkeypatch, capsys, sparql):
+    """No aggregate is handed back to rdflib: each sub-SELECT is a leaf of
+    the block under the aggregate over it, its solutions the codes its own
+    aggregate answers with, and no table is made of them encoded again."""
+    dataset = _dataset(quads_file)
+    tables = _tables(monkeypatch)
+    _traced(monkeypatch, capsys)
+    _rows(dataset, sparql)
+    trace = captured_trace(capsys)
+    subselects = sparql.count("SELECT") - 1
+    assert "AggregateJoin" not in _handed_back(trace)
+    assert len(_leaves(trace)) == len(_events(trace, "subselect_solved")) == subselects
+    assert tables == []
+
+
+@pytest.mark.parametrize("sparql", BESIDE.values(), ids=BESIDE.keys())
+def test_a_block_joins_a_sub_select_s_codes(quads_file, monkeypatch, capsys, sparql):
+    dataset = _dataset(quads_file)
+    tables = _tables(monkeypatch)
+    _traced(monkeypatch, capsys)
+    _rows(dataset, sparql)
+    trace = captured_trace(capsys)
+    assert len(_leaves(trace)) == len(_events(trace, "subselect_solved")) == 1
+    assert _events(trace, "join_over_solutions") == []
+    assert tables == []
+
+
+@pytest.mark.parametrize("sparql", TERMS.values(), ids=TERMS.keys())
+def test_a_sub_select_of_another_query_is_joined_as_its_terms(quads_file, monkeypatch, sparql):
+    """A HAVING or a computed number over the aggregate is rdflib's, or a
+    step of the hook's renames over its solutions: the block joins the
+    solutions as rdflib's terms, encoded again."""
+    tables = _tables(monkeypatch)
+    assert _rows(_dataset(quads_file), sparql) == oracle.query_rows(DATA, sparql)
+    assert len(tables) == 1
+
+
+#: Two sub-SELECTs whose second leaves the join key unbound in every row:
+#: the block refuses once both are solved, and rdflib's join over solutions
+#: reads each. (Oxigraph labels blank nodes its own way.)
+UNBOUND_JOIN_KEY = """SELECT ?p ?n ?t WHERE {
+    { SELECT ?p (COUNT(*) AS ?n) WHERE { ?o <http://ex/product> ?p } GROUP BY ?p }
+    { SELECT ?p (COUNT(?x) AS ?t) WHERE { ?o <http://ex/price> ?x } GROUP BY ?p }
+    FILTER(?n > 0 && isIRI(?p)) }"""
+
+
+def test_rdflib_reads_the_codes_kept(quads_file, monkeypatch, capsys):
+    """Each sub-SELECT is solved once, into codes, and rdflib's join reads
+    them decoded."""
+    dataset = _dataset(quads_file)
+    _traced(monkeypatch, capsys)
+    assert _rows(dataset, UNBOUND_JOIN_KEY) == oracle.query_rows(DATA, UNBOUND_JOIN_KEY)
+    trace = captured_trace(capsys)
+    assert [event["rows"] for event in _events(trace, "subselect_solved")] == [4, 1]
+    assert _events(trace, "join_over_solutions") != []
+
+
+def test_init_bindings_reach_the_codes(quads_file):
+    """The query's initBindings bind in the sub-SELECT's own context: its
+    aggregate counts o1's offer alone."""
+    sparql = f"SELECT ?o ?n WHERE {{ ?o <http://ex/product> ?p . {{ {_PER_PRODUCT} }} }}"
+    o1 = URIRef("http://ex/o1")
+    rows = _rows(_dataset(quads_file), sparql, initBindings={Variable("o"): o1})
+    assert rows == [("<http://ex/o1>", f'"1"^^{_INT}'), ("<http://ex/o1>", f'"1"^^{_INT}')]
+
+
+# rdflib binds each variable a grouped query projects by an Extend of its
+# own: the sub-SELECT's ?f, ?p and ?n.
+@pytest.mark.parametrize(("ablated", "nodes"), [("AggregateJoin", 1), ("Extend", 3)])
+def test_an_operator_left_to_rdflib_stays_rdflib_s_in_a_sub_select(
+    quads_file, monkeypatch, ablated, nodes
+):
+    """An operator the switches leave to rdflib (``VORTEX_RDF_PUSHDOWN_OPS``)
+    stays rdflib's in a sub-SELECT of an aggregate: rdflib evaluates each of
+    the sub-SELECT's nodes of it once, and nothing answers them as codes."""
+    evaluated = []
+    rdflib_eval = getattr(evaluate, f"eval{ablated}")
+
+    def spy(ctx, part):
+        evaluated.append(part.name)
+        return rdflib_eval(ctx, part)
+
+    monkeypatch.setattr(evaluate, f"eval{ablated}", spy)
+    monkeypatch.setattr(SETTINGS, "enabled_ops", SETTINGS.enabled_ops - {ablated})
+    sparql = BESIDE["join-counts"]
+    assert _rows(_dataset(quads_file), sparql) == oracle.query_rows(DATA, sparql)
+    assert evaluated == [ablated] * nodes
+
+
+#: Group keys and folded terms whose codes a decode and an encode may move:
+#: literals rdflib normalizes ("01" reads as "1", the boolean "1" as
+#: "true"), a blank node, and the terms of a VALUES table the store lacks.
+MOVED_DATA = f"""
+<http://ex/o1> <http://ex/grade> "01"^^{_INT} .
+<http://ex/o2> <http://ex/grade> "1"^^{_INT} .
+<http://ex/o3> <http://ex/grade> "+2"^^{_INT} .
+<http://ex/o4> <http://ex/grade> "1"^^<{_XSD}boolean> .
+<http://ex/o5> <http://ex/grade> "true"^^<{_XSD}boolean> .
+<http://ex/o6> <http://ex/grade> "1E0"^^<{_XSD}double> .
+<http://ex/o7> <http://ex/grade> _:g .
+<http://ex/o8> <http://ex/grade> <http://ex/top> .
+<http://ex/o1> <http://ex/shelf> <http://ex/s1> .
+<http://ex/o2> <http://ex/shelf> <http://ex/s1> .
+<http://ex/o3> <http://ex/shelf> <http://ex/s2> .
+<http://ex/o4> <http://ex/shelf> <http://ex/s2> .
+<http://ex/o5> <http://ex/shelf> <http://ex/s3> .
+<http://ex/o6> <http://ex/shelf> <http://ex/s3> .
+<http://ex/o7> <http://ex/shelf> <http://ex/s4> .
+<http://ex/o8> <http://ex/shelf> <http://ex/s4> .
+"""
+
+_GRADES = "SELECT ?g (COUNT(*) AS ?n) WHERE { ?x <http://ex/grade> ?g } GROUP BY ?g"
+_LOWEST = """SELECT ?s (MIN(?g) AS ?lo) (SAMPLE(?g) AS ?any) WHERE {
+    ?x <http://ex/shelf> ?s ; <http://ex/grade> ?g } GROUP BY ?s"""
+
+#: Queries over the moved codes, by name.
+MOVED = {
+    "keys-joined": f"SELECT ?o ?g ?n WHERE {{ ?o <http://ex/grade> ?g . {{ {_GRADES} }} }}",
+    "keys-grouped": f"""SELECT ?n (COUNT(*) AS ?c) (SAMPLE(?g) AS ?k) WHERE {{ {{ {_GRADES} }} }}
+        GROUP BY ?n""",
+    "folds-joined": f"""SELECT ?o ?s ?lo ?any WHERE {{ ?o <http://ex/grade> ?lo .
+        {{ {_LOWEST} }} }}""",
+    "folds-grouped": f"""SELECT ?lo (COUNT(*) AS ?c) WHERE {{ {{ {_LOWEST} }} }} GROUP BY ?lo""",
+    "foreign-keys": """SELECT ?k ?n ?o WHERE { ?o <http://ex/grade> ?k .
+        { SELECT ?k (COUNT(*) AS ?n) WHERE { VALUES ?k { "zz" "01" "1" <http://ex/top> }
+          ?x <http://ex/shelf> <http://ex/s1> } GROUP BY ?k } }""",
+}
+
+
+@pytest.fixture(scope="module")
+def moved_file(tmp_path_factory):
+    directory = tmp_path_factory.mktemp("subselect-moved-codes")
+    source = directory / "data.nq"
+    source.write_text(MOVED_DATA, encoding="utf-8")
+    path = directory / "data.vortex"
+    serialize_rdf(str(source), str(path), layout="dictionary")
+    return str(path)
+
+
+@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
+@pytest.mark.parametrize("sparql", MOVED.values(), ids=MOVED.keys())
+def test_codes_answer_as_the_terms_encoded_again(moved_file, monkeypatch, in_memory, sparql):
+    """Each code the block joins is the one the sub-SELECT's solution, as
+    rdflib's term, encoded again would give it: the answers are those of
+    the solutions read as rdflib's terms."""
+    dataset = _dataset(moved_file, in_memory)
+    coded = _rows(dataset, sparql)
+    monkeypatch.setattr(subselect, "_coded", lambda ctx, store, inner: None)
+    assert _rows(dataset, sparql) == coded

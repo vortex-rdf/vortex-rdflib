@@ -123,8 +123,8 @@ def test_a_sub_select_is_no_leaf_alone_or_under_a_graph(sparql):
 
 def _unions(sparql: str):
     """The block under a SELECT's projection, converted as an aggregate's
-    group is, with UNIONs."""
-    return pd.algebra.block(prepareQuery(sparql).algebra.p.p, unions=True)
+    group is, every row read: with UNIONs, and a sub-SELECT alone."""
+    return pd.algebra.block(prepareQuery(sparql).algebra.p.p, every_row=True)
 
 
 def test_a_union_is_a_block_under_an_aggregate():
@@ -167,6 +167,31 @@ def test_a_union_below_a_block_is_one_of_its_blocks(sparql, kind):
     assert isinstance(node, kind)
     with pytest.raises(NotImplementedError):
         _where(sparql)
+
+
+@pytest.mark.parametrize(
+    ("sparql", "kind"),
+    [
+        ("SELECT * { { SELECT ?b { ?b <q> ?c } } }", pd.algebra.SubSelect),
+        ("SELECT * { { SELECT ?b { ?b <q> ?c } } FILTER(?b != <x>) }", pd.algebra.Filter),
+    ],
+    ids=["alone", "filtered"],
+)
+def test_a_sub_select_alone_is_a_leaf_under_an_aggregate(sparql, kind):
+    """An aggregate reads every row, so a sub-SELECT alone is the table of
+    its solutions, as one beside a group is."""
+    node = _unions(sparql)
+    assert isinstance(node, kind)
+    leaf = node if isinstance(node, pd.algebra.SubSelect) else node.inner
+    assert isinstance(leaf, pd.algebra.SubSelect)
+    assert leaf.vars == leaf.bound_vars == (B,)
+    assert leaf.nullable == {B}
+
+
+def test_a_sub_select_alone_under_a_graph_is_no_leaf_under_an_aggregate():
+    """rdflib's ``evalGraph`` makes the graph active for the sub-SELECT."""
+    with pytest.raises(NotImplementedError):
+        _unions("SELECT * { GRAPH <g> { { SELECT ?b { ?b <q> ?c } } } }")
 
 
 def test_a_branch_may_be_a_sub_select():

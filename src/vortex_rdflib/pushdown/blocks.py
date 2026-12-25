@@ -165,24 +165,26 @@ def _solve_values(ctx, store, node: algebra.Values, frame: _Frame) -> Relation:
 
 
 def _solve_subselect(ctx, store, node: algebra.SubSelect, frame: _Frame) -> Relation:
-    """A sub-SELECT beside a group, as the VALUES table of its solutions
-    (:func:`_solve_values`), duplicates kept: rdflib's ``evalPart`` of its
-    ``ToMultiSet`` node, which the hook answers with the solutions solved
-    once per query and active graph, on their own, that are compatible with
-    the context's bindings of the variables it projects
-    (``subselect._eval_multiset``). They are the active graph's, so a block
-    that scopes the sub-SELECT to another graph is left to rdflib: an EXISTS
-    body under a ``GRAPH`` (``algebra.block`` takes no ``GRAPH`` over a
-    sub-SELECT). Nothing a FILTER pushes down reaches the table: every
-    variable it projects may be unbound (``algebra.SubSelect``).
+    """A sub-SELECT beside a group, or alone under an aggregate, as the
+    VALUES table of its solutions (:func:`_solve_values`), duplicates kept:
+    rdflib's ``evalPart`` of its ``ToMultiSet`` node, which the hook answers
+    with the solutions solved once per query and active graph, on their
+    own, that are compatible with the context's bindings of the variables
+    it projects (``subselect._eval_multiset``). They are the active graph's,
+    so a block that scopes the sub-SELECT to another graph is left to
+    rdflib: an EXISTS body under a ``GRAPH`` (``algebra.block`` takes no
+    ``GRAPH`` over a sub-SELECT). Nothing a FILTER pushes down reaches the
+    table: every variable it projects may be unbound (``algebra.SubSelect``).
 
     Where the context binds none of those variables, the table is made once
     per query and active graph (``QueryScope.tables``): a join key the
     solutions leave unbound refuses the block only once they are solved,
     and the hook then tries again at each node rdflib offers it — the head,
-    a FILTER, each join. Under a context that binds one, as rdflib's
-    OPTIONAL makes for each left row, the table is that binding's, made
-    each time."""
+    a FILTER, each join. The solutions of an aggregate's query are kept as
+    the codes it answers with, which are the table as they are
+    (``subselect._Solutions.codes``). Under a context that binds one, as
+    rdflib's OPTIONAL makes for each left row, the table is that binding's,
+    made each time."""
     if frame.scope != algebra._active_scope(ctx, store):
         raise NotImplementedError
     variables = node.vars
@@ -197,11 +199,15 @@ def _solve_subselect(ctx, store, node: algebra.SubSelect, frame: _Frame) -> Rela
         if isinstance(made, tuple) and made[0] is node.part:
             _, schema, rows, nullable = made
             return Relation(schema, None, list(rows), len(rows), nullable)
-    solved = tuple(
-        [tuple([solution.get(var) for var in variables]) for solution in evalPart(ctx, node.part)]
-    )
-    table = algebra.Values(variables, variables, node.nullable, solved)
-    rel = _solve_values(ctx, store, table, frame)
+    found = evalPart(ctx, node.part)
+    coded = None if tables is None else getattr(found, "codes", None)
+    if coded is not None:
+        assert coded.schema == variables, "a sub-SELECT's codes are of the variables it projects"
+        rel = Relation(coded.schema, None, list(coded.rows), coded.nrows, coded.nullable)
+    else:
+        solved = tuple([tuple([solution.get(var) for var in variables]) for solution in found])
+        table = algebra.Values(variables, variables, node.nullable, solved)
+        rel = _solve_values(ctx, store, table, frame)
     if tables is not None:
         tables[key] = (node.part, rel.schema, tuple(relation._rows_of(rel)), rel.nullable)
     return rel
