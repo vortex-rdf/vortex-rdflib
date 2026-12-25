@@ -140,6 +140,12 @@ _RANK = dict.fromkeys(_INT_LIKE, _INTEGER_RANK) | {
 
 #: The numeric datatypes: the ones XPath's promotion ranks.
 NUMERIC_TYPES = frozenset(_RANK)
+#: The ranks of the binary floating-point types, xsd:float and xsd:double.
+#: Promotion within each of the two kinds of number is exact — an integer is
+#: the decimal it equals, and a float the double it equals — so two numbers
+#: of one kind compare as their values do; from an integer or a decimal to a
+#: float or a double it rounds.
+BINARY_RANKS = frozenset({_FLOAT_RANK, _DOUBLE_RANK})
 
 
 #: Exact decimal arithmetic: xsd:decimal has no precision limit.

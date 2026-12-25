@@ -13,9 +13,9 @@ from rdflib import Graph
 from rdflib.term import Literal, URIRef, Variable
 from tests.corpus import SPELLINGS
 from tests.oracle import bound_value, departs, spec_answer
-from tests.support import V, W, file_codes, filter_expr, typed
+from tests.support import V, W, file_codes, filter_expr, store_file, typed
 
-from vortex_rdflib import filters
+from vortex_rdflib import VortexRdflibStore, filters
 from vortex_rdflib.terms import BLANK, IRI, LITERAL, KindRanges, TermView, parse_spelling
 
 XSD = "http://www.w3.org/2001/XMLSchema#"
@@ -277,6 +277,175 @@ def test_a_literal_is_parsed_once_however_often_it_is_compared(monkeypatch):
     assert [predicate((number,)) for _ in range(3)] == [True] * 3
     assert [predicate((ill_typed,)) for _ in range(3)] == [False] * 3
     assert parsed == ["2.5", "5.5", "x"]
+
+
+#: Comparisons of two operands of one variable each, which a FILTER over
+#: rows decides by value (:func:`filters.filter_rows`): every operator, an
+#: operand computed from one variable on either side, and BSBM BI Q8's
+#: FILTER.
+COMPARED_EXPRESSIONS = [
+    "?v < ?w",
+    "?v <= ?w",
+    "?v > ?w",
+    "?v >= ?w",
+    "?v = ?w",
+    "?v != ?w",
+    "?v - 1 > ?w",
+    "?v < ?w + 120",
+    "xsd:float(xsd:string(?v)) < ?w",
+]
+
+#: Numbers whose comparisons promote with rounding: integers past a float's
+#: and a double's precision, and a decimal neither holds, next to the float
+#: and the double they round to; zeros of both signs; a float NaN and
+#: infinity.
+PROMOTED = [
+    typed("16777217", "integer"),
+    typed("16777216", "float"),
+    typed("9007199254740993", "integer"),
+    typed("9007199254740992", "double"),
+    typed("0.1", "decimal"),
+    typed("0.1", "float"),
+    typed("0.1", "double"),
+    typed("-0", "double"),
+    typed("-0", "float"),
+    typed("0", "integer"),
+    typed("NaN", "float"),
+    typed("-INF", "float"),
+]
+
+
+def spelling_codes(tmp_path, spellings) -> tuple:
+    """A store holding each spelling as an object, and the spellings' codes
+    in order, ``None`` for an unbound one."""
+    lines = [
+        f"<http://ex.org/s{i}> <http://ex.org/p> {spelling} .\n"
+        for i, spelling in enumerate(spellings)
+        if spelling is not None
+    ]
+    store = VortexRdflibStore(store_file(tmp_path, lines))
+    dictionary = file_codes(store).term_dict
+    return store, [None if s is None else dictionary.encode(s) for s in spellings]
+
+
+@pytest.mark.parametrize("sparql_expr", COMPARED_EXPRESSIONS)
+def test_a_comparison_over_rows_keeps_the_rows_its_predicate_keeps(tmp_path, sparql_expr):
+    """A conjunct comparing two operands of one variable each is decided by
+    value where both are numbers of one kind — integers and decimals, or
+    floats and doubles, which promote to each other without rounding — and
+    by its predicate elsewhere: over every ordered pair of the spellings and
+    of numbers whose promotion rounds, it keeps the rows the predicate
+    keeps, in order."""
+    store, codes = spelling_codes(tmp_path, SPELLINGS + PROMOTED)
+    conjunct = filters._compile_conjunct(filter_expr(sparql_expr), (V, W), {}, None)
+    assert conjunct.compared is not None
+    rows = [(a, b) for a in codes for b in codes]
+    predicate = filters.tuple_predicate(store, conjunct, [0, 1])
+    expected = [row for row in rows if predicate(row)]
+    assert filters.filter_rows(store, rows, [conjunct], [[0, 1]], {}) == expected
+
+
+#: Numbers of each kind alone: exact ones, integers of several types and
+#: decimals, and binary ones, floats and doubles with zeros of both signs,
+#: NaN and infinities.
+ONE_KIND = {
+    "exact": [
+        typed("5", "integer"),
+        typed("-3", "byte"),
+        typed("9007199254740993", "integer"),
+        typed("1.5", "decimal"),
+        typed("0.1", "decimal"),
+        typed("-0.0", "decimal"),
+        typed("0", "integer"),
+    ],
+    "binary": [
+        typed("5", "float"),
+        typed("1e2", "double"),
+        typed("0.1", "float"),
+        typed("0.1", "double"),
+        typed("-0", "double"),
+        typed("0", "float"),
+        typed("NaN", "float"),
+        typed("NaN", "double"),
+        typed("INF", "double"),
+        typed("-INF", "float"),
+    ],
+}
+
+
+@pytest.mark.parametrize("kind", sorted(ONE_KIND))
+@pytest.mark.parametrize("sparql_expr", COMPARED_EXPRESSIONS)
+def test_rows_of_numbers_of_one_kind_keep_the_rows_their_predicate_keeps(
+    tmp_path, sparql_expr, kind
+):
+    """Rows whose operands are all numbers, of one kind, are decided alike:
+    over every ordered pair of integers and decimals, or of floats and
+    doubles, a comparison keeps the rows its predicate keeps, in order."""
+    store, codes = spelling_codes(tmp_path, ONE_KIND[kind])
+    conjunct = filters._compile_conjunct(filter_expr(sparql_expr), (V, W), {}, None)
+    rows = [(a, b) for a in codes for b in codes]
+    predicate = filters.tuple_predicate(store, conjunct, [0, 1])
+    expected = [row for row in rows if predicate(row)]
+    assert filters.filter_rows(store, rows, [conjunct], [[0, 1]], {}) == expected
+
+
+def test_numbers_of_one_kind_are_compared_without_the_predicate(tmp_path, monkeypatch):
+    """A row whose two operands are numbers of one kind is decided by one
+    comparison: the conjunct's predicate decides only the pairs of an
+    integer or a decimal with a float or a double, whose promotion rounds,
+    and those holding anything but a number."""
+    exact = [typed("5", "integer"), typed("1.5", "decimal"), typed("7", "byte")]
+    binary = [typed("5", "float"), typed("1e2", "double"), typed("NaN", "double")]
+    store, codes = spelling_codes(tmp_path, [*exact, *binary, '"5"'])
+    exact_codes, binary_codes, string = codes[:3], codes[3:6], codes[6]
+    conjunct = filters._compile_conjunct(filter_expr("?v < ?w"), (V, W), {}, None)
+    decided: list = []
+    original = filters.Conjunct.decide
+    monkeypatch.setattr(
+        filters.Conjunct,
+        "decide",
+        lambda self, views, key, decode=None: (
+            decided.append(key) or original(self, views, key, decode)
+        ),
+    )
+    one_kind = [(a, b) for kind in (exact_codes, binary_codes) for a in kind for b in kind]
+    filters.filter_rows(store, one_kind, [conjunct], [[0, 1]], {})
+    assert decided == []
+    mixed = [(a, b) for a in exact_codes for b in binary_codes] + [(string, exact_codes[0])]
+    filters.filter_rows(store, one_kind + mixed, [conjunct], [[0, 1]], {})
+    assert decided == mixed
+
+
+@pytest.mark.parametrize(
+    ("sparql_expr", "compared"),
+    [
+        ("?v < ?w", ("<", (0, False), (1, False))),
+        ("?w >= ?v", (">=", (1, False), (0, False))),
+        ("xsd:float(xsd:string(?v)) < ?w", ("<", (0, True), (1, False))),
+        ("?v != ?w * 2", ("!=", (0, False), (1, True))),
+        ("?v < ?w && ?v > 0", None),  # a conjunction
+        ("?v + ?w > 10", None),  # an operand of both variables
+        ("?v IN (?w)", None),
+        ("STR(?v) < STR(?w)", ("<", (0, True), (1, True))),
+    ],
+)
+def test_a_comparison_of_two_operands_of_one_variable_each_is_recognized(sparql_expr, compared):
+    """The conjuncts a FILTER over rows may decide by value: one comparison
+    whose two operands each read one of the conjunct's two variables — the
+    variable itself, or an operand of it compiled apart — with the place of
+    each operand's variable and whether the operand is computed."""
+    conjunct = filters._compile_conjunct(filter_expr(sparql_expr), (V, W), {}, None)
+    found = conjunct.compared
+    if compared is None:
+        assert found is None
+        return
+    assert found is not None
+    op, left, right = found
+    assert (
+        op,
+        (left.index, left.derived is not None),
+        (right.index, right.derived is not None),
+    ) == compared
 
 
 @pytest.mark.parametrize(

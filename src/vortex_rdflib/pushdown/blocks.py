@@ -307,14 +307,15 @@ def _solve_filter(ctx, store, node: algebra.Filter, frame: _Frame) -> Relation:
             [rel.schema.index(variable) for variable in conjunct.vars] for conjunct in residual
         ]
         if rel.rows is not None:
-            # Only the fast route reads parsed terms; a generic-only conjunct
-            # decodes through the query's term cache.
-            filters.prime_tuple_views(store, rel.rows, residual, positions, views)
-        preds = tuple(
-            filters.tuple_predicate(store, conjunct, indexes, views)
-            for conjunct, indexes in zip(residual, positions, strict=True)
-        )
-        rel = relation._filter_relation(rel, preds)
+            # Rows held in full are decided a conjunct at a time, a comparison
+            # by value where it can be (`filters.filter_rows`).
+            rel = rel.with_rows(filters.filter_rows(store, rel.rows, residual, positions, views))
+        else:
+            preds = tuple(
+                filters.tuple_predicate(store, conjunct, indexes, views)
+                for conjunct, indexes in zip(residual, positions, strict=True)
+            )
+            rel = relation._filter_relation(rel, preds)
     for exists in plan.exists:
         rel = _apply_exists(ctx, store, rel, exists, scope)
     return rel
