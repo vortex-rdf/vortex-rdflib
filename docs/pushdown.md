@@ -1219,7 +1219,12 @@ that is an error leaves the aggregate unbound:
   than NaN. Any other group goes through rdflib's own fold (its `Minimum` and
   `Maximum` accumulators) over the group's rows, in row order, so strings,
   dates, IRIs and values of several kinds are ordered as rdflib orders them,
-  and the block is not solved again.
+  and the block is not solved again. But where an expression is an error on
+  a row of the group (`xsd:integer("x")`, or its variable unbound), the
+  aggregate is an error, so unbound, as Oxigraph has it
+  ([`_extremum`](../src/vortex_rdflib/pushdown/aggregate.py#L1303)): rdflib's
+  fold cannot order the error, and raises, or binds the error's message. A
+  variable's unbound rows are still rdflib's fold's, which skips them.
 - `SAMPLE` of a variable is its first bound value.
 - `DISTINCT` drops the values whose term an earlier value repeats: a
   variable's through the same aliasing as `DISTINCT`, an expression's by the
@@ -1245,6 +1250,7 @@ Where rdflib and the specification part ways:
 | `AVG` over a value that is not a number | the value is skipped | an error, so unbound |
 | `AVG` over values none of which is a number (`"a"`, `"b"`) | `0` | an error, so unbound |
 | `SUM`, `AVG` over a row that leaves the variable unbound | the row is skipped | an error, so unbound (as Oxigraph has it); an `AVG` with no other value is `0` |
+| `MIN`, `MAX` of an expression that is an error on a row of the group (`xsd:integer("x")`, its variable unbound) | the query raises `TypeError`; over the error alone, its message as a string | an error, so unbound (as Oxigraph has it) |
 | `AVG` of floats | an `xsd:double` | an `xsd:float` |
 | `SUM`, `AVG` of `xsd:float` values | added at double precision: three `"0.1"^^xsd:float` sum to `"0.30000000000000004"` | at single precision: `"0.3"` |
 | `SUM` of a single value of a type derived from `xsd:integer` (`"7"^^xsd:byte`) | that type | `xsd:integer` (`op:numeric-add(7, 0)`) |
@@ -2326,16 +2332,17 @@ shapes under
   Oxigraph's, each departure from rdflib against both answers, the folds
   rdflib gets right against rdflib's over the same rows (grouped, ungrouped
   and under `OPTIONAL`, file-backed and in memory), a `MIN` or `MAX` beyond
-  numbers against rdflib's, and that the aggregates left to rdflib go back
-  to it. On BSBM BI Q8's shape it checks that the FILTER reads the casts the
-  `AVG` computed, decoding no price, that no price is parsed into a view, and
-  that each price and each average is parsed once. The folds of a cast of a
-  variable's string read each value from its term's spelling, parsing no
-  view but an escaped spelling's, and answer as from the views. Over a
-  columnar body grouped by at most one variable, it checks that the folds
-  read no row one by one, each group as Oxigraph has it, and that a group
-  folds in row order: its `SAMPLE` is its first value, its single-precision
-  `SUM` that order's.
+  numbers against rdflib's, a `MIN` or `MAX` of an expression that is an
+  error on a row against Oxigraph's, and that the aggregates left to rdflib
+  go back to it. On BSBM BI Q8's shape it checks that the FILTER reads the
+  casts the `AVG` computed, decoding no price, that no price is parsed into
+  a view, and that each price and each average is parsed once. The folds of
+  a cast of a variable's string read each value from its term's spelling,
+  parsing no view but an escaped spelling's, and answer as from the views.
+  Over a columnar body grouped by at most one variable, it checks that the
+  folds read no row one by one, each group as Oxigraph has it, and that a
+  group folds in row order: its `SAMPLE` is its first value, its
+  single-precision `SUM` that order's.
 - [`tests/pushdown/test_pushdown_product_folds.py`](../tests/pushdown/test_pushdown_product_folds.py)
   checks aggregates over a cross product against Oxigraph, file-backed and
   in memory: a `NOT EXISTS` or an `EXISTS` that spans both sides, one over
