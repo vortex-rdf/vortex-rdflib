@@ -1,8 +1,9 @@
 """A cross product under an aggregate, read as its two sides
-(vortex-rdflib#65): the side that binds every group key and the side that
-binds every variable the aggregate folds, which share no variable. The
-aggregate folds the value side into the group of each key row
-(``aggregate._fold_product``), and the pairs are never made.
+(vortex-rdflib#65, #74): the value side, which binds every variable the
+aggregate folds, and the key side, which share no variable. Each side may
+bind group keys, or neither. The aggregate folds the value rows each key
+row keeps into its groups (``aggregate._fold_product``), and the pairs are
+never made.
 
 A ``FILTER`` over the product is answered as the block solver answers it
 on the made product (``blocks._solve_filter``), each conjunct solved once.
@@ -41,10 +42,11 @@ from .algebra import Block
 
 @dataclass(frozen=True, slots=True)
 class Product:
-    """A cross product under an aggregate: its ``key`` side, which binds every
-    group key, its ``value`` side, which binds every variable the aggregate
-    folds — each under a FILTER of the FILTER's other conjuncts over it —
-    the frames the block solver would solve them under, and the
+    """A cross product under an aggregate: its ``key`` side, its ``value``
+    side, which binds every variable the aggregate folds, each binding some
+    of the group keys or none and each under a FILTER of the FILTER's other
+    conjuncts over it, the frames the block solver would solve them under,
+    and the
     (NOT) EXISTS conjuncts over it: at most one ``spanning`` both sides, the
     others over one side alone (``key_exists``, ``value_exists``)."""
 
@@ -81,12 +83,12 @@ class Solved:
 
 
 def plan(ctx, store, node: Block, scope, group_vars, fold_vars, count_vars) -> Product | None:
-    """``node`` as a :class:`Product` whose key side binds every one of
-    ``group_vars`` (at least one), its value side every one of
-    ``fold_vars``, and one side each of ``count_vars``; ``None`` for any
-    other block. Nothing is matched: the shape alone decides."""
+    """``node`` as a :class:`Product` whose value side binds every one of
+    ``fold_vars``, and one side each of ``group_vars`` and ``count_vars``;
+    ``None`` for any other block. Nothing is matched: the shape alone
+    decides."""
     inner = node.inner if isinstance(node, algebra.Filter) else node
-    sides = _sides(inner, scope, frozenset(group_vars))
+    sides = _sides(inner, scope, group_vars, fold_vars)
     if sides is None:
         return None
     exists: list = []
@@ -101,11 +103,9 @@ def plan(ctx, store, node: Block, scope, group_vars, fold_vars, count_vars) -> P
         return None
     key_vars = frozenset(algebra._block_vars(ctx, key, scope))
     value_vars = frozenset(algebra._block_vars(ctx, value, scope))
-    if not all(var in key_vars for var in group_vars):
-        return None
     if not all(var in value_vars for var in fold_vars):
         return None
-    if not all(var in key_vars or var in value_vars for var in count_vars):
+    if not all(var in key_vars or var in value_vars for var in (*group_vars, *count_vars)):
         return None
     on_key: list = []
     on_value: list = []
@@ -164,12 +164,14 @@ def _filtered(side: Block, exprs: list, kept: frozenset | None) -> Block:
     return side
 
 
-def _sides(node: Block, scope, group_vars: frozenset) -> tuple | None:
+def _sides(node: Block, scope, group_vars, fold_vars) -> tuple | None:
     """The key and the value side of a product, and the frames the block
     solver would solve them under: a group join's two sides, or the parts of
     a BGP whose patterns fall in two sets that share no variable — the
-    patterns that reach a group key through shared variables, and the
-    others; ``None`` where the block is no product."""
+    patterns that reach a folded variable through shared variables, and the
+    others; ``None`` where the block is no product. The value side binds the
+    first folded variable; where nothing is folded, the key side binds the
+    first group key, else it is the left side (the first pattern's part)."""
     if isinstance(node, algebra.Join):
         left, right = node.left, node.right
         left_vars = frozenset(algebra._scoped_vars(left, scope))
@@ -180,12 +182,23 @@ def _sides(node: Block, scope, group_vars: frozenset) -> tuple | None:
         frame = blocks._Frame(scope)
         left_frame = frame.side()
         right_frame = frame.side(env=left_vars) if node.lazy else frame.side()
-        if group_vars & left_vars:
+        if fold_vars:
+            left_keyed = fold_vars[0] not in left_vars
+        else:
+            left_keyed = not group_vars or group_vars[0] in left_vars
+        if left_keyed:
             return left, right, left_frame, right_frame
         return right, left, right_frame, left_frame
-    if isinstance(node, algebra.Bgp):
-        keyed = _reached(node.triples, group_vars)
-        if not keyed or len(keyed) == len(node.triples):
+    if isinstance(node, algebra.Bgp) and node.triples:
+        triples = node.triples
+        if fold_vars:
+            valued = _reached(triples, frozenset(fold_vars))
+            keyed = {triple for triple in triples if triple not in valued}
+        elif group_vars:
+            keyed = _reached(triples, frozenset(group_vars[:1]))
+        else:
+            keyed = _reached(triples, frozenset(t for t in triples[0] if var_like(t)))
+        if not keyed or len(keyed) == len(triples):
             return None
         key = _bgp([t for t in node.triples if t in keyed])
         value = _bgp([t for t in node.triples if t not in keyed])
