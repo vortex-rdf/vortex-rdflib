@@ -999,7 +999,7 @@ def _fold_kept(ctx, store, folds, columns, value_rows, slices: list, aliases) ->
                         code = next((code for code in seq if code is not None), _NONE)
                         picked.append((answer, code, None))
                     else:
-                        code = _extremum(seq, table, name == "Aggregate_Max")
+                        code = _extremum(seq, table, fold)
                         picked.append((answer, code, seq))
         if picked:
             _answer_picked(ctx, store, fold, picked, results)
@@ -1167,7 +1167,7 @@ def _fold_groups(ctx, store, folds, fold_vars, groups, aliases) -> list[dict]:
                 code = next((code for code in seq if code is not None), _NONE)
                 picked.append((answer, code, None))
             else:
-                code = _extremum(seq, table, name == "Aggregate_Max")
+                code = _extremum(seq, table, fold)
                 picked.append((answer, code, seq))
         _answer_picked(ctx, store, fold, picked, results)
     return answers
@@ -1281,19 +1281,30 @@ def _sum(entries: list, average: bool) -> Literal | None:
     return _number_literal(values.number_term(total))
 
 
-def _extremum(seq: list, table: dict, maximum: bool):
-    """The code of a group's least (greatest) value, the first in row order
-    of equal ones, where every value is a number other than NaN: ``_NONE``
-    for no value, ``_NOT_NUMBER`` for values only rdflib's fold orders."""
-    best, best_value = _NONE, None
+def _extremum(seq: list, table: dict, fold: _Fold):
+    """The code of a group's least value for the MIN ``fold``, its greatest
+    for MAX, the first in row order of equal ones, where every value is a
+    number other than NaN: ``_NONE`` for no value, ``_NOT_NUMBER`` for
+    values only rdflib's fold orders. Where an expression is an error on a
+    row of the group, which rdflib's fold cannot order, the aggregate is an
+    error, so unbound (``_NONE``), as Oxigraph has it (vortex-rdflib#100). A
+    variable's unbound rows are left to rdflib's fold, which skips them."""
+    maximum = fold.agg.name == "Aggregate_Max"
+    expression = fold.value is not None
+    best, best_value, numbers = _NONE, None, True
     for code in dict.fromkeys(seq):
         entry = table[code]
-        if type(entry) is not tuple or entry[1] != entry[1]:
+        if type(entry) is tuple and entry[1] == entry[1]:
+            value = entry[1]
+            if best is _NONE or (value > best_value if maximum else value < best_value):
+                best, best_value = code, value
+        elif not expression:
             return _NOT_NUMBER
-        value = entry[1]
-        if best is _NONE or (value > best_value if maximum else value < best_value):
-            best, best_value = code, value
-    return best
+        elif entry is values.ERROR:
+            return _NONE
+        else:
+            numbers = False
+    return best if numbers else _NOT_NUMBER
 
 
 def _answer_picked(ctx, store, fold: _Fold, picked: list, results: dict) -> None:
