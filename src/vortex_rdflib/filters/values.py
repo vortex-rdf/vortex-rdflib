@@ -153,11 +153,15 @@ BINARY_RANKS = frozenset({_FLOAT_RANK, _DOUBLE_RANK})
 _EXACT = Context(prec=MAX_PREC, Emax=MAX_EMAX, Emin=MIN_EMIN)
 
 
+#: A float's bytes: a double packed into them rounds to single precision.
+_SINGLE = struct.Struct("<f")
+
+
 def _single(value: float) -> float:
     """A double rounded to IEEE single precision, as xsd:float holds it: to
     the nearest float, ties to even, and to infinity past the largest."""
     try:
-        return struct.unpack("f", struct.pack("f", value))[0]
+        return _SINGLE.unpack(_SINGLE.pack(value))[0]
     except OverflowError:
         return math.copysign(math.inf, value)
 
@@ -171,15 +175,34 @@ def _adjacent_single(single: float, toward: float) -> float:
     return struct.unpack("f", struct.pack("I", bits))[0]
 
 
+#: A double's bits, read through its bytes.
+_DOUBLE_BYTES = struct.Struct("<d")
+_DOUBLE_BITS = struct.Struct("<Q")
+#: The bits of a double's significand below a float's (52 - 23 of them): in
+#: the normal float range, a double exactly halfway between two floats has
+#: the first of them set and the others clear.
+_BELOW_SINGLE = (1 << 29) - 1
+_HALFWAY = 1 << 28
+_SMALLEST_NORMAL_SINGLE = 2.0**-126
+
+
 def _nearest_single(double: float, exact) -> float:
     """The float nearest a number given as its nearest double and as a
     callable for its exact value (an ``int``, a ``Decimal`` or a
     ``Fraction``).
 
     Rounding the double again misleads only when the double is exactly
-    halfway between two floats; there the exact value decides."""
+    halfway between two floats; there the exact value decides. In the normal
+    float range, the double's low bits tell a halfway point (vortex-rdflib#103);
+    elsewhere the floats around it do."""
     single = _single(double)
     if single == double or math.isinf(double) or math.isnan(double):
+        return single
+    if (
+        abs(double) >= _SMALLEST_NORMAL_SINGLE
+        and not math.isinf(single)
+        and _DOUBLE_BITS.unpack(_DOUBLE_BYTES.pack(double))[0] & _BELOW_SINGLE != _HALFWAY
+    ):
         return single
     if math.isinf(single):
         largest = struct.unpack("f", struct.pack("I", 0x7F7FFFFF))[0]
@@ -212,9 +235,14 @@ def _parsed_number(dt: str, lex: str):
             return Decimal(lex)
         except InvalidOperation:
             return None
-    if not _FLOAT_LEX.fullmatch(lex):
+    digits = lex.replace(".", "", 1)
+    if digits.isascii() and digits.isdigit():
+        # A plain numeral, in every float lexical space (vortex-rdflib#103).
+        value = float(lex)
+    elif _FLOAT_LEX.fullmatch(lex):
+        value = float(lex.replace("INF", "inf"))
+    else:
         return None
-    value = float(lex.replace("INF", "inf"))
     return _nearest_single(value, lambda: Decimal(lex)) if dt == FLOAT else value
 
 

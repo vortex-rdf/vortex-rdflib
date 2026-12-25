@@ -824,7 +824,7 @@ and `STR` and `sameTerm` of a sum agree with rdflib's.
 
 The seven XSD casts rdflib's evaluator registers, `xsd:string`, `xsd:float`,
 `xsd:double`, `xsd:decimal`, `xsd:integer`, `xsd:boolean` and `xsd:dateTime`
-(§17.5), are XPath's casts ([`cast`](../src/vortex_rdflib/filters/values.py#L882)).
+(§17.5), are XPath's casts ([`cast`](../src/vortex_rdflib/filters/values.py#L910)).
 That holds while rdflib's own cast (`default_cast`) is the function registered
 under the IRI: a function an application registers there instead keeps the
 generic route, which calls it.
@@ -854,9 +854,17 @@ except for an `xsd:dateTime`, which keeps its operand's (rdflib writes Python's
 
 A term view keeps the number its lexical form reads as, once something has
 read it (`TermView.operand`,
-[`numeric_operand`](../src/vortex_rdflib/filters/values.py#L221)). A stored
+[`numeric_operand`](../src/vortex_rdflib/filters/values.py#L249)). A stored
 literal a conjunct compares on many rows, whose view is parsed once per code,
-and the conjunct's own constant, are parsed once.
+and the conjunct's own constant, are parsed once. A plain numeral, digits with
+at most one point, is in every float lexical space, so it is read without
+the lexical pattern
+([`_parsed_number`](../src/vortex_rdflib/filters/values.py#L221)). Its double
+rounds to the nearest float unless it lies exactly halfway between two
+floats, which in the normal float range its low bits tell; there, and
+outside that range, the exact value decides
+([`_nearest_single`](../src/vortex_rdflib/filters/values.py#L189),
+vortex-rdflib#103).
 
 ### Operands of one variable
 
@@ -880,7 +888,7 @@ a price, is computed from the code's spelling instead, without its view
 depends only on a literal's lexical form, whatever the literal's datatype or
 tag, or on an IRI's string: the cast reads that text in the target's lexical
 space, as it reads the simple literal `STR` makes
-([`spelled_cast`](../src/vortex_rdflib/filters/values.py#L929)), and a blank
+([`spelled_cast`](../src/vortex_rdflib/filters/values.py#L957)), and a blank
 node has none, an error. A spelling that escapes a character is read from its
 view, which unescapes it. The codes a table lacks are decoded in one batch,
 as spellings ([`operand_values`](../src/vortex_rdflib/filters/__init__.py#L467)).
@@ -1201,13 +1209,13 @@ group is folded as SPARQL 1.1 defines its set function (§18.5.1), so a value
 that is an error leaves the aggregate unbound:
 
 - `SUM` adds the values with `op:numeric-add`, from `0`
-  ([`numeric_sum`](../src/vortex_rdflib/filters/values.py#L324)). The sum
+  ([`numeric_sum`](../src/vortex_rdflib/filters/values.py#L352)). The sum
   has the widest type among them (integer, decimal, float, double); integers
   and decimals are added exactly, floats at single precision. A value that
   is not a number, or an error, makes the sum an error. An unbound variable
   is an error (§18.5).
 - `AVG` divides that sum by the count of values
-  ([`numeric_average`](../src/vortex_rdflib/filters/values.py#L465)). An
+  ([`numeric_average`](../src/vortex_rdflib/filters/values.py#L493)). An
   integer or decimal sum gives a decimal, to 28 digits as rdflib divides; a
   float sum gives a float. Over no value that is not an error, the average is
   `0`.
@@ -1330,7 +1338,7 @@ feature over the offers
 - A sum of integers or decimals of one type is exact, so it is the value
   group's total less the values of the rows a `NOT EXISTS` skips, or the
   values of the rows an `EXISTS` keeps
-  ([`ExactSums`](../src/vortex_rdflib/filters/values.py#L387)): the work is
+  ([`ExactSums`](../src/vortex_rdflib/filters/values.py#L415)): the work is
   the value rows and the matched pairs, not every pair. A decimal is written
   as a sum in order writes it: `1.10` plus `2.5` is `3.60`, where the total
   `3.601` less `0.001` is `3.600`. Values of several types, errors and
@@ -1338,7 +1346,7 @@ feature over the offers
 
 Float and double sums keep their order: they are added at single (double)
 precision, one addition after another, each key row's kept values in turn
-([`uniform_sum`](../src/vortex_rdflib/filters/values.py#L338)), so the value
+([`uniform_sum`](../src/vortex_rdflib/filters/values.py#L366)), so the value
 group is read once per key row. vortex-rdf/vortex-rdf#373 would fold them
 natively. The query trace records each fold as a `product_fold_complete`
 event, with the rows of both sides, the pairs the spanning conjunct
@@ -2480,7 +2488,11 @@ shapes under
   numbers whose promotion rounds added, and over numbers of each kind alone;
   a literal compared again is not parsed again; and a cast of a variable's
   string read from a term's spelling is, at every spelling, the value the
-  compiled cast computes from the term's view.
+  compiled cast computes from the term's view. Every plain numeral reads as
+  the float nearest its exact value, against a reference over fractions:
+  halfway points between floats and numerals a hair from them, the edges of
+  the float range, and prices; and away from a halfway point it reads without
+  the lexical pattern or the floats around it.
 - [`tests/test_native_filters.py`](../tests/test_native_filters.py) does the
   same for each native predicate, with every spelling of the matrix sent as
   one set of candidate codes, and end to end.
