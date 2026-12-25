@@ -86,7 +86,7 @@ current around each of its steps
 | `SelectQuery`, `AskQuery`, `ConstructQuery`, `DescribeQuery`, offered first, with no scope current | [`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L105): opens the query's scope, then hands the node back to rdflib's `evalPart`, which offers it again |
 | `BGP`, `Filter`, `LeftJoin`, `Minus`, `Graph` | [`_eval_block_node`](../src/vortex_rdflib/pushdown/blocks.py#L26) |
 | `Join` | [`_eval_join`](../src/vortex_rdflib/pushdown/solution_joins.py#L52): a block, else the join of its sides' solutions |
-| `ToMultiSet` | [`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L47): a `VALUES` table as a block, a sub-SELECT from its solutions |
+| `ToMultiSet` | [`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L49): a `VALUES` table as a block, a sub-SELECT from its solutions |
 | `Project`, `Slice`, `Distinct`, `OrderBy` | [`_eval_head`](../src/vortex_rdflib/pushdown/head.py#L126) |
 | `AggregateJoin` | [`_eval_aggregate`](../src/vortex_rdflib/pushdown/aggregate.py#L33) |
 | `Extend` | [`_eval_renames`](../src/vortex_rdflib/pushdown/renames.py#L69): a chain of renames and computed numbers in one step |
@@ -1112,7 +1112,9 @@ variable, and `SUM`, `AVG`, `MIN`, `MAX` and `SAMPLE` of a variable or of an
 expression of one variable ([below](#sum-avg-min-max-and-sample)). The
 `Extend` nodes above it that name the results are the hook's too
 ([Renames](#renames)); a `HAVING` stays with rdflib and runs on the rows the
-hook returns.
+hook returns, but in a sub-SELECT, which keeps the aggregate's codes, the
+hook decides it over them
+([Sub-SELECT of an aggregate](#sub-selects-and-joins-over-solutions)).
 
 ```sparql
 SELECT ?p (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p
@@ -1617,14 +1619,14 @@ a sub-SELECT there sees all of them, its private variables included: above,
 each offer's average would cover that offer's own price alone.
 
 - **Sub-SELECT**
-  ([`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L47)): solved
+  ([`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L49)): solved
   once per query and active graph, in a context that keeps only the query's
-  `initBindings` ([`_alone`](../src/vortex_rdflib/pushdown/subselect.py#L77)).
+  `initBindings` ([`_alone`](../src/vortex_rdflib/pushdown/subselect.py#L79)).
   Each evaluation rdflib asks for is answered with the solutions compatible
   with the context's bindings of the variables the sub-SELECT projects: the
   rows a join with the context's row keeps. The first evaluation reads the
   solutions as rdflib makes them
-  ([`_Solved.streamed`](../src/vortex_rdflib/pushdown/subselect.py#L224)), so
+  ([`_Solved.streamed`](../src/vortex_rdflib/pushdown/subselect.py#L304)), so
   a sub-SELECT evaluated once is streamed, and keeps them in the query's
   scope once it has read them to their end. The later evaluations read the
   kept solutions, through an index on the projected variables the context
@@ -1633,11 +1635,12 @@ each offer's average would cover that offer's own price alone.
   solves the sub-SELECT whole. Under `GRAPH ?g`, rdflib makes each named
   graph active in turn, and the sub-SELECT is solved once in each.
 - **Sub-SELECT of an aggregate**
-  ([`_coded`](../src/vortex_rdflib/pushdown/subselect.py#L105)): a sub-SELECT
-  whose query is an aggregate's solutions renamed — rdflib's `Project` over
-  the [renames](#renames) over an `AggregateJoin` the hook answers — is
-  solved at once into the codes its aggregate answers with, and kept as
-  codes: its group keys', its counts' and its folded terms'. An evaluation
+  ([`_coded`](../src/vortex_rdflib/pushdown/subselect.py#L107)): a sub-SELECT
+  whose query is an aggregate's solutions renamed and filtered by its
+  `HAVING` — rdflib's `Project` over the [renames](#renames) and the
+  `HAVING`'s `Filter` over an `AggregateJoin` the hook answers — is solved at
+  once into the codes its aggregate answers with, and kept as codes: its
+  group keys', its counts' and its folded terms'. An evaluation
   rdflib asks for reads them decoded, and a block joins them as they are
   (below). Each is the code the term has once encoded again, as a block
   reading the solutions encodes them: a key that is a literal in another
@@ -1647,6 +1650,20 @@ each offer's average would cover that offer's own price alone.
   the query's own. Renames that bind a variable twice or an aggregate's, or
   that read or bind a variable the query's `initBindings` bind, and a
   computed number among them, leave the sub-SELECT streamed as above.
+  - rdflib puts the `HAVING` between the renames of the `GROUP BY` keys and
+    those of the projected aggregates, and reads each variable it names,
+    a group key's too, through an aggregate of its own: in `HAVING
+    (COUNT(?review) > 0)`, a second `COUNT`. The `HAVING` keeps the
+    solutions it holds for, decided as a [FILTER](#filter) over rows of
+    codes is
+    ([`_having`](../src/vortex_rdflib/pushdown/subselect.py#L212)): an
+    aggregate's result the store lacks is a code of the query's own, read
+    as its term, and one that errs is unbound, so its test errs and the
+    solution goes. The expression sees the solution's variables and the
+    query's `initBindings`, as rdflib's `evalFilter` has them.
+  - A `HAVING` the FILTER route leaves to rdflib (an `EXISTS`, an impure
+    expression such as `RAND()`), or under a switch that leaves `FILTER`
+    to rdflib, leaves the sub-SELECT streamed as above.
 - **Sub-SELECT in a block**
   ([`_solve_subselect`](../src/vortex_rdflib/pushdown/blocks.py#L167)): a
   sub-SELECT beside a group (a side of a group join, an `OPTIONAL` or a
@@ -1865,7 +1882,7 @@ The body is read from rdflib's translated algebra, because rdflib removes the
 body's own `FILTER`s from the parse tree
 ([`expr_vars`](../src/vortex_rdflib/filters/exprs.py#L65)). rdflib also wraps the
 body in a `Join` with an empty `BGP`, which the hook skips
-([`_unwrap_empty_joins`](../src/vortex_rdflib/pushdown/algebra.py#L432)).
+([`_unwrap_empty_joins`](../src/vortex_rdflib/pushdown/algebra.py#L445)).
 
 **An equality with the block.** A body `FILTER` that equates a variable of
 the body with one of the block's sees the block's bindings, so rdflib's
@@ -2332,13 +2349,20 @@ shapes under
   and an aggregate over a sub-SELECT alone against Oxigraph, file-backed and
   in memory: `COUNT`, `DISTINCT`, the folds, a key the sub-SELECT never binds,
   a sum it leaves unbound, an aggregate without `GROUP BY` and over no rows, a
-  `FILTER` above, two levels, a named graph, joins beside a group, and a
-  `HAVING` or a computed number that leave the solutions rdflib's terms; and
+  `FILTER` above, two levels, a named graph, joins beside a group, a
+  `HAVING` (BSBM BI Q3's, a sum that errs, an average, two conditions, a
+  group key, `COUNT(DISTINCT)`, a term the store holds, `false`, none of
+  the groups, no `GROUP BY`, an alias it sees unbound, under a head that
+  sorts or a `DISTINCT`, in a named graph),
+  and a computed number or an impure `HAVING` that leave the solutions
+  rdflib's terms; and
   against rdflib where rdflib departs from SPARQL in ways the hook keeps
   (`GRAPH ?g`, a `GROUP BY` over no rows, blank-node keys). It checks that
   no aggregate goes back to rdflib and no table is made of the solutions
-  encoded again, that rdflib's join over solutions reads the kept codes,
-  that `initBindings` reach them, and that literal keys in other spellings,
+  encoded again, that a `HAVING` is decided over the codes and not over
+  rdflib's solutions, and stays rdflib's with `FILTER` switched off, that
+  rdflib's join over solutions reads the kept codes, that `initBindings`
+  reach them and the `HAVING`, and that literal keys in other spellings,
   a blank node and terms the store lacks answer as the solutions read as
   rdflib's terms do.
 - [`tests/pushdown/test_pushdown_sorted_subselects.py`](../tests/pushdown/test_pushdown_sorted_subselects.py)
