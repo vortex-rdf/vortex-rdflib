@@ -14,8 +14,9 @@ SPARQL in ways the hook keeps."""
 
 import pytest
 from rdflib import Dataset, Literal, URIRef, Variable
-from rdflib.plugins.sparql import evaluate
+from rdflib.plugins.sparql import algebra, evaluate
 from rdflib.plugins.sparql.operators import register_custom_function, unregister_custom_function
+from rdflib.plugins.sparql.parser import parseQuery
 from tests import oracle
 from tests.support import both_ways, captured_trace
 from vortex_rdf import serialize_rdf
@@ -641,3 +642,30 @@ def test_codes_answer_as_the_terms_encoded_again(moved_file, monkeypatch, in_mem
     coded = _rows(dataset, sparql)
     monkeypatch.setattr(subselect, "_coded", lambda ctx, store, inner: None)
     assert _rows(dataset, sparql) == coded
+
+
+def test_twins_are_listed_for_the_blank_node_map_of_one_evaluation():
+    """The sub-SELECTs that one evaluation solved are taken only by that
+    evaluation's own. Their list is keyed by the id of the evaluation's
+    blank-node map and keeps the map, so another evaluation that gets the
+    id once the first map is freed (simulated here with the same key) starts
+    a list of its own."""
+    query = algebra.translateQuery(
+        parseQuery("SELECT ?n WHERE { { SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o } } }")
+    )
+    parts: list = []
+    algebra.traverse(
+        query.algebra,
+        visitPre=lambda node: (
+            parts.append(node) if getattr(node, "name", None) == "ToMultiSet" else None
+        ),
+    )
+    [part] = parts
+    first, second, third = (subselect._Solved(part, part.p) for _ in range(3))
+    twins: dict = {}
+    key, mine, another = (12345, "<urn:graph>"), {}, {}
+    assert not first.share(twins, key, mine)
+    first.rows = []
+    assert not second.share(twins, key, another)
+    second.rows = []
+    assert third.share(twins, key, another)

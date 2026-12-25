@@ -96,7 +96,7 @@ class QueryScope:
         self.cancel: CancelToken | None = None
         self.trace: QueryTrace | None = None
         self.subselects: dict[tuple, object] = {}
-        self.twins: dict[tuple, list] = {}
+        self.twins: dict[tuple, tuple] = {}
         self.tables: dict[tuple, object] = {}
         self.plans: dict[int, tuple] = {}
 

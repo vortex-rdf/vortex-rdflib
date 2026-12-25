@@ -1671,7 +1671,7 @@ each offer's average would cover that offer's own price alone.
   with the context's bindings of the variables the sub-SELECT projects: the
   rows a join with the context's row keeps. The first evaluation reads the
   solutions as rdflib makes them
-  ([`_Solved.streamed`](../src/vortex_rdflib/pushdown/subselect.py#L385)), so
+  ([`_Solved.streamed`](../src/vortex_rdflib/pushdown/subselect.py#L390)), so
   a sub-SELECT evaluated once is streamed, and keeps them in the query's
   scope once it has read them to their end. The later evaluations read the
   kept solutions, through an index on the projected variables the context
@@ -1694,9 +1694,10 @@ each offer's average would cover that offer's own price alone.
   function other than an XML Schema cast, which an application may have
   registered as anything — is solved again. So is one of a query that such
   a function runs while another is evaluated: it shares that one's scope,
-  but is an evaluation of its own, over its own store and `initBindings`,
-  which rdflib's contexts tell apart by the blank nodes each evaluation's
-  contexts share.
+  but is an evaluation of its own, over its own store and `initBindings`.
+  rdflib's contexts of one evaluation share a blank-node map, and the
+  solved sub-SELECTs are listed by its id. Each list keeps its map, so no
+  later evaluation's map gets that id while the list lives.
 - **Sub-SELECT of an aggregate**
   ([`_coded`](../src/vortex_rdflib/pushdown/subselect.py#L163)): a sub-SELECT
   whose query is an aggregate's solutions renamed and filtered by its

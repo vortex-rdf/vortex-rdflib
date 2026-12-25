@@ -75,7 +75,7 @@ def _eval_multiset(ctx, store, part):
         solved = scope.subselects[key] = _Solved(part, inner)
         # rdflib's contexts of one query evaluation share its blank nodes.
         query = (id(ctx.bnodes), key[1])
-        if not solved.share(scope.twins, query) and not solved.code(ctx, store):
+        if not solved.share(scope.twins, query, ctx.bnodes) and not solved.code(ctx, store):
             return solved.streamed(ctx, projected)
     elif solved.rows is None and solved.coded is None:
         solved.solve(ctx)
@@ -345,7 +345,7 @@ class _Solved:
         self.coded: Relation | None = None
         self._indexes: dict[tuple, tuple] = {}
 
-    def share(self, twins: dict, query: tuple) -> bool:
+    def share(self, twins: dict, query: tuple, bnodes) -> bool:
         """Take the solutions kept of a sub-SELECT alike to this one that
         was solved in the same ``query`` — one evaluation of a query, in one
         active graph — of the scope's ``twins`` (``QueryScope.twins``), and
@@ -353,10 +353,15 @@ class _Solved:
         (:func:`_alone`), so both have the same solutions. A query that an
         application's function runs while another is evaluated shares that
         one's scope but is an evaluation of its own, over its own store and
-        ``initBindings``. rdflib's own comparison of their algebra, quick to
-        tell most apart, picks those :func:`_shape` compares to the
+        ``initBindings``. The list keeps the evaluation's blank-node map
+        (``bnodes``), whose id the key holds, so no other map gets the id
+        while the list lives. rdflib's own comparison of their algebra,
+        quick to tell most apart, picks those :func:`_shape` compares to the
         letter."""
-        solved = twins.setdefault(query, [])
+        entry = twins.get(query)
+        if entry is None or entry[0] is not bnodes:
+            entry = twins[query] = (bnodes, [])
+        solved = entry[1]
         for twin in solved:
             if (
                 (twin.coded is not None or twin.rows is not None)
