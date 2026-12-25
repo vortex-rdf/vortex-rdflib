@@ -21,7 +21,8 @@ its variables are bound:
   side (:class:`Solved`), a body FILTER equating a variable of the body
   with a side's read as that variable shared where it answers alike
   (``blocks._shared_equalities``). A key row skips (keeps) the value rows
-  whose keys its keys are paired with. At most one such conjunct;
+  whose keys its keys are paired with. A body of one pattern is read for
+  one side's codes alone (:func:`_solve_body`). At most one such conjunct;
 - a (NOT) EXISTS that names one side's variables alone, as that side's
   semi- or anti-join (``blocks._apply_exists``), before the fold.
 
@@ -263,7 +264,8 @@ def solve(ctx, store, product: Product, scope) -> Solved | None:
     if any(v in key.nullable for v in on_key) or any(v in value.nullable for v in on_value):
         return None
     env = frozenset(key.schema) | frozenset(value.schema)
-    inner = blocks._solve_block(ctx, store, body, blocks._Frame(scope, env))
+    sides = [(value, value_rows, on_value), (key, key_rows, on_key)]
+    inner = _solve_body(ctx, store, body, scope, env, sides)
     if inner.rest or any(v not in inner.schema or v in inner.nullable for v in on_key + on_value):
         return None
     key_at = tuple(inner.schema.index(v) for v in on_key)
@@ -286,6 +288,39 @@ def solve(ctx, store, product: Product, scope) -> Solved | None:
         spanning.negate,
         pairs,
     )
+
+
+def _solve_body(ctx, store, body: Block, scope, env: frozenset, sides: list) -> relation.Relation:
+    """The spanning conjunct's ``body`` solved, ``env`` the sides' variables.
+
+    The fold looks up the pairs of the sides' codes alone, so a body of one
+    pattern is planned as a lazy join's one-pattern side is for its left
+    rows (``blocks._plan_side``), and traced as one: those rows are the
+    distinct codes a side binds the variables it shares with the body — of
+    ``sides``, each a side's relation, rows and those variables, the side
+    with the fewest, the first where alike. Probed or keep-scanned for them,
+    it holds no pair of codes the side lacks (vortex-rdflib#84). Any other
+    body is solved whole."""
+    single = body.single
+    if single is None or not any(names for _, _, names in sides):
+        return blocks._solve_block(ctx, store, body, blocks._Frame(scope, env))
+    lefts = [_distinct(rel, rows, names) for rel, rows, names in sides if names]
+    left = min(lefts, key=lambda rel: rel.nrows)
+    rows = relation._rows_of(left)
+    pat, strategy = blocks._plan_side(ctx, store, single, scope, left, rows)
+    side = blocks._join_side(store, pat, strategy, left, rows)
+    blocks._trace_side_join("join_plan_complete", side, left, rows)
+    if side.rows is not None:
+        return relation.Relation.from_rows(side.schema, side.rows)
+    assert side.right is not None, "a side not probed is matched"
+    return side.right
+
+
+def _distinct(rel: relation.Relation, rows: list, names: list) -> relation.Relation:
+    """The distinct codes the rows of ``rel`` bind ``names`` to, in order."""
+    at = [rel.schema.index(v) for v in names]
+    found = dict.fromkeys([tuple([row[i] for i in at]) for row in rows])
+    return relation.Relation.from_rows(tuple(names), list(found))
 
 
 def _part(row: tuple, positions: tuple):
