@@ -1,7 +1,7 @@
 # SPARQL pushdown
 
 `vortex-rdflib` runs SPARQL queries with rdflib's engine. In addition, a
-[`VortexRdflibStore`](../src/vortex_rdflib/store.py#L33) installs a hook that
+[`VortexRdflibStore`](../src/vortex_rdflib/store.py#L47) installs a hook that
 answers the parts of a query it supports itself. The hook works on the store's
 integer term codes instead of rdflib terms. Everything it does not support is
 left to rdflib.
@@ -86,7 +86,7 @@ current around each of its steps
 | `SelectQuery`, `AskQuery`, `ConstructQuery`, `DescribeQuery`, offered first, with no scope current | [`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L105): opens the query's scope, then hands the node back to rdflib's `evalPart`, which offers it again |
 | `BGP`, `Filter`, `LeftJoin`, `Minus`, `Graph` | [`_eval_block_node`](../src/vortex_rdflib/pushdown/blocks.py#L26) |
 | `Join` | [`_eval_join`](../src/vortex_rdflib/pushdown/solution_joins.py#L52): a block, else the join of its sides' solutions |
-| `ToMultiSet` | [`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L47): a `VALUES` table as a block, a sub-SELECT from its solutions |
+| `ToMultiSet` | [`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L49): a `VALUES` table as a block, a sub-SELECT from its solutions |
 | `Project`, `Slice`, `Distinct`, `OrderBy` | [`_eval_head`](../src/vortex_rdflib/pushdown/head.py#L126) |
 | `AggregateJoin` | [`_eval_aggregate`](../src/vortex_rdflib/pushdown/aggregate.py#L33) |
 | `Extend` | [`_eval_renames`](../src/vortex_rdflib/pushdown/renames.py#L69): a chain of renames and computed numbers in one step |
@@ -134,7 +134,7 @@ dictionary.
 - Joins, filters, `DISTINCT`, grouping and sorting all work on these integers.
 - A code becomes an rdflib term only when a solution is returned. Each code is
   decoded once per query and kept until the query ends
-  ([`_prime_decode_cache`](../src/vortex_rdflib/store.py#L538)). IRIs, blank
+  ([`_prime_decode_cache`](../src/vortex_rdflib/store.py#L566)). IRIs, blank
   nodes, and plain, language-tagged and `xsd:integer` literals without
   escapes (an integer `int()` reads, a non-canonical one only while
   `rdflib.NORMALIZE_LITERALS` holds), are made without rdflib's constructors,
@@ -226,7 +226,7 @@ match, never decodes the rows it did not read. Columns are turned into Python
 tuples one slice at a time, for the same reason, each slice followed by a check
 of the cancel token
 ([`_column_rows`](../src/vortex_rdflib/pushdown/relation.py#L662)).
-[`Store.triples`](../src/vortex_rdflib/store.py#L251), which rdflib's own
+[`Store.triples`](../src/vortex_rdflib/store.py#L265), which rdflib's own
 evaluator calls for the nodes the hook leaves to it, reads and decodes its
 match in the same chunks.
 
@@ -412,13 +412,13 @@ for any term vortex-rdf's parser refuses, in any position and the graph's name
 included (`<http://x/%zz>`, a relative IRI, a lone surrogate, a language tag
 BCP 47 refuses): it is no term of the file. A pattern's lookup answers that
 as it answers a term the dictionary lacks
-([`code_of`](../src/vortex_rdflib/boundary.py#L108)). Where there is no
+([`code_of`](../src/vortex_rdflib/boundary.py#L109)). Where there is no
 lookup — a store that reads no codes, and `Store.triples()` — a common
 spelling is decided locally
 ([`spelling_verdict`](../src/vortex_rdflib/terms.py#L277)), an ASCII one
 against forms of ASCII alone, which scan faster; any other by vortex-rdf's
 own parser, once per pattern
-([`any_refused`](../src/vortex_rdflib/boundary.py#L140)); `Store.triples()`
+([`any_refused`](../src/vortex_rdflib/boundary.py#L141)); `Store.triples()`
 asks only once vortex-rdf has refused the pattern, which it does before
 reading a row.
 
@@ -702,7 +702,7 @@ are grouped by how many of the block's variables they use
     conjunct is applied after the join.
 - **Several variables:** applied to the joined rows, with each answer
   remembered per distinct tuple of codes
-  ([`tuple_predicate`](../src/vortex_rdflib/filters/__init__.py#L443)). Over columns,
+  ([`tuple_predicate`](../src/vortex_rdflib/filters/__init__.py#L489)). Over columns,
   the test runs while the rows stream out
   ([`_filter_relation`](../src/vortex_rdflib/pushdown/relation.py#L319)), so a `LIMIT`
   above stops it early. Each operand of one variable is computed once per
@@ -792,7 +792,7 @@ comparison per row ([Comparisons decided by value](#comparisons-decided-by-value
 It has two routes
 ([`evaluate_column`](../src/vortex_rdflib/filters/__init__.py#L280)):
 
-- **Fast route.** [`compile_fast`](../src/vortex_rdflib/filters/compiler.py#L488)
+- **Fast route.** [`compile_fast`](../src/vortex_rdflib/filters/compiler.py#L525)
   compiles a known set of expression shapes into a Python function that reads
   the term's spelling ([`parse_spelling`](../src/vortex_rdflib/terms.py#L102))
   instead of building an rdflib term. It covers comparisons, `IN`/`NOT IN`,
@@ -824,7 +824,7 @@ and `STR` and `sameTerm` of a sum agree with rdflib's.
 
 The seven XSD casts rdflib's evaluator registers, `xsd:string`, `xsd:float`,
 `xsd:double`, `xsd:decimal`, `xsd:integer`, `xsd:boolean` and `xsd:dateTime`
-(§17.5), are XPath's casts ([`cast`](../src/vortex_rdflib/filters/values.py#L881)).
+(§17.5), are XPath's casts ([`cast`](../src/vortex_rdflib/filters/values.py#L882)).
 That holds while rdflib's own cast (`default_cast`) is the function registered
 under the IRI: a function an application registers there instead keeps the
 generic route, which calls it.
@@ -854,7 +854,7 @@ except for an `xsd:dateTime`, which keeps its operand's (rdflib writes Python's
 
 A term view keeps the number its lexical form reads as, once something has
 read it (`TermView.operand`,
-[`numeric_operand`](../src/vortex_rdflib/filters/values.py#L220)). A stored
+[`numeric_operand`](../src/vortex_rdflib/filters/values.py#L221)). A stored
 literal a conjunct compares on many rows, whose view is parsed once per code,
 and the conjunct's own constant, are parsed once.
 
@@ -873,9 +873,21 @@ keyed by the expression with its variable abstracted
 whose argument is the same expression of another variable fills it too:
 Q8's FILTER reads the casts its sub-SELECT's `AVG` computed, one per price.
 
+An operand that casts its variable's string to a type other than
+`xsd:string`, `T(xsd:string(?v))` or `T(STR(?v))`, as BSBM BI Q5 and Q8 cast
+a price, is computed from the code's spelling instead, without its view
+([`spelled_value`](../src/vortex_rdflib/filters/compiler.py#L504)). Its value
+depends only on a literal's lexical form, whatever the literal's datatype or
+tag, or on an IRI's string: the cast reads that text in the target's lexical
+space, as it reads the simple literal `STR` makes
+([`spelled_cast`](../src/vortex_rdflib/filters/values.py#L929)), and a blank
+node has none, an error. A spelling that escapes a character is read from its
+view, which unescapes it. The codes a table lacks are decoded in one batch,
+as spellings ([`operand_values`](../src/vortex_rdflib/filters/__init__.py#L467)).
+
 Where a variable is read only through such operands, the predicate needs no
 view of it once their values are in the tables: those codes are not decoded
-([`prime_tuple_views`](../src/vortex_rdflib/filters/__init__.py#L714)). A
+([`prime_tuple_views`](../src/vortex_rdflib/filters/__init__.py#L757)). A
 predicate over rdflib's terms rather than codes, or one called without the
 values, computes each operand in place.
 
@@ -884,17 +896,17 @@ values, computes each operand in place.
 A conjunct that is one comparison (`=`, `!=`, `<`, `>`, `<=`, `>=`) of two
 operands, each a variable of its own or an operand of one compiled apart, is
 recognized when it is compiled
-([`compared`](../src/vortex_rdflib/filters/compiler.py#L557)). BSBM BI Q8's
+([`compared`](../src/vortex_rdflib/filters/compiler.py#L594)). BSBM BI Q8's
 FILTER, `xsd:float(xsd:string(?price)) < ?avgPrice`, is one, over the rows
 of a join with the sub-SELECT of averages. Over rows held in full, it
 decides the rows before the block's other conjuncts
-([`filter_rows`](../src/vortex_rdflib/filters/__init__.py#L478)), where a
+([`filter_rows`](../src/vortex_rdflib/filters/__init__.py#L524)), where a
 memoized predicate would cost a call chain per row, every pair of a price
 and an average being new:
 
 - Each operand's numbers are read once per distinct code, into one
   dictionary per kind of number
-  ([`_operand_numbers`](../src/vortex_rdflib/filters/__init__.py#L539)): a
+  ([`_operand_numbers`](../src/vortex_rdflib/filters/__init__.py#L585)): a
   variable's from its term's view, an operand of it from the query's table
   of its values, the one an aggregate of the same expression fills. Nothing
   else is kept per code: a tuple per code, kept alive, set Python's
@@ -902,11 +914,11 @@ and an average being new:
   time on BSBM BI Q8.
 - A row whose two numbers are of one kind, integers and decimals or floats
   and doubles, is decided by comparing them
-  ([`_compared_rows`](../src/vortex_rdflib/filters/__init__.py#L499)); where
+  ([`_compared_rows`](../src/vortex_rdflib/filters/__init__.py#L545)); where
   every row's are, as BSBM BI Q8's are, the rows are decided by that
   comparison alone, with no test of kinds per row. Promotion within a kind
   is exact: an integer is the decimal it equals, a float the double it
-  equals ([`BINARY_RANKS`](../src/vortex_rdflib/filters/values.py#L148)).
+  equals ([`BINARY_RANKS`](../src/vortex_rdflib/filters/values.py#L149)).
   Python then compares the values SPARQL compares after promotion; in both,
   a NaN is less than, equal to and greater than nothing.
 - The conjunct's predicate decides every other row: one whose operand is no
@@ -1112,7 +1124,9 @@ variable, and `SUM`, `AVG`, `MIN`, `MAX` and `SAMPLE` of a variable or of an
 expression of one variable ([below](#sum-avg-min-max-and-sample)). The
 `Extend` nodes above it that name the results are the hook's too
 ([Renames](#renames)); a `HAVING` stays with rdflib and runs on the rows the
-hook returns.
+hook returns, but in a sub-SELECT, which keeps the aggregate's codes, the
+hook decides it over them
+([Sub-SELECT of an aggregate](#sub-selects-and-joins-over-solutions)).
 
 ```sparql
 SELECT ?p (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p
@@ -1153,9 +1167,9 @@ SELECT ?p (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p
   aggregate folds, each row of the first side folds the other side into its
   group, and the pairs are never made ([below](#cross-products)).
 - **Otherwise** the block is solved and counted on codes
-  ([`_aggregate_rows`](../src/vortex_rdflib/pushdown/aggregate.py#L324)). A columnar body
+  ([`_aggregate_rows`](../src/vortex_rdflib/pushdown/aggregate.py#L329)). A columnar body
   grouped by at most one variable is counted one column at a time
-  ([`_columnar_groups`](../src/vortex_rdflib/pushdown/aggregate.py#L1067)): the native
+  ([`_columnar_groups`](../src/vortex_rdflib/pushdown/aggregate.py#L1072)): the native
   `value_counts` of the key column gives every group and its size. For
   `COUNT(DISTINCT ?v)`, each group's rows are gathered natively
   (`join_indices`, `take`, `distinct`) when there are few groups
@@ -1172,27 +1186,28 @@ merged, and distinct counts compare terms, through the same aliasing as
 The other aggregates are folded over each group's codes
 ([`_Fold`](../src/vortex_rdflib/pushdown/aggregate.py#L117)). The argument is
 a variable, or an expression of one variable that the FILTER fast route
-compiles ([`compile_value`](../src/vortex_rdflib/filters/compiler.py#L522)).
+compiles ([`compile_value`](../src/vortex_rdflib/filters/compiler.py#L559)).
 The block is solved and grouped as for `COUNT`, each group keeping its codes
 of that variable in row order. The argument is then evaluated once per
 distinct code, the codes decoded in one batch
-([`_arguments`](../src/vortex_rdflib/pushdown/aggregate.py#L1176)): a
+([`_arguments`](../src/vortex_rdflib/pushdown/aggregate.py#L1181)): a
 variable's value is its term, and an expression's is what the fast route
 gives, or rdflib's evaluator where the fast route leaves the value open. The
 fast route's values of an expression go in the query's table of that
-expression, which a FILTER operand of the same expression reads
-([Operands of one variable](#operands-of-one-variable)). Each
+expression, which a FILTER operand of the same expression reads, and a cast
+of the variable's string is read from the codes' spellings, without their
+views, as there ([Operands of one variable](#operands-of-one-variable)). Each
 group is folded as SPARQL 1.1 defines its set function (§18.5.1), so a value
 that is an error leaves the aggregate unbound:
 
 - `SUM` adds the values with `op:numeric-add`, from `0`
-  ([`numeric_sum`](../src/vortex_rdflib/filters/values.py#L323)). The sum
+  ([`numeric_sum`](../src/vortex_rdflib/filters/values.py#L324)). The sum
   has the widest type among them (integer, decimal, float, double); integers
   and decimals are added exactly, floats at single precision. A value that
   is not a number, or an error, makes the sum an error. An unbound variable
   is an error (§18.5).
 - `AVG` divides that sum by the count of values
-  ([`numeric_average`](../src/vortex_rdflib/filters/values.py#L464)). An
+  ([`numeric_average`](../src/vortex_rdflib/filters/values.py#L465)). An
   integer or decimal sum gives a decimal, to 28 digits as rdflib divides; a
   float sum gives a float. Over no value that is not an error, the average is
   `0`.
@@ -1204,7 +1219,7 @@ that is an error leaves the aggregate unbound:
   and the block is not solved again. But where an expression is an error on
   a row of the group (`xsd:integer("x")`, or its variable unbound), the
   aggregate is an error, so unbound, as Oxigraph has it
-  ([`_extremum`](../src/vortex_rdflib/pushdown/aggregate.py#L1284)): rdflib's
+  ([`_extremum`](../src/vortex_rdflib/pushdown/aggregate.py#L1289)): rdflib's
   fold cannot order the error, and raises, or binds the error's message. A
   variable's unbound rows are still rdflib's fold's, which skips them.
 - `SAMPLE` of a variable is its first bound value.
@@ -1266,7 +1281,7 @@ GROUP BY ?feature
 The features and the offers share no variable, so the body is their cross
 product: for the largest type, 1,309 features by 22,511 offers, 29.5 million
 pairs to make and filter. Instead,
-[`_product_fold`](../src/vortex_rdflib/pushdown/aggregate.py#L579) folds each
+[`_product_fold`](../src/vortex_rdflib/pushdown/aggregate.py#L584) folds each
 feature over the offers
 ([`products`](../src/vortex_rdflib/pushdown/products.py)):
 
@@ -1321,7 +1336,7 @@ feature over the offers
 - A sum of integers or decimals of one type is exact, so it is the value
   group's total less the values of the rows a `NOT EXISTS` skips, or the
   values of the rows an `EXISTS` keeps
-  ([`ExactSums`](../src/vortex_rdflib/filters/values.py#L386)): the work is
+  ([`ExactSums`](../src/vortex_rdflib/filters/values.py#L387)): the work is
   the value rows and the matched pairs, not every pair. A decimal is written
   as a sum in order writes it: `1.10` plus `2.5` is `3.60`, where the total
   `3.601` less `0.001` is `3.600`. Values of several types, errors and
@@ -1329,7 +1344,7 @@ feature over the offers
 
 Float and double sums keep their order: they are added at single (double)
 precision, one addition after another, each key row's kept values in turn
-([`uniform_sum`](../src/vortex_rdflib/filters/values.py#L337)), so the value
+([`uniform_sum`](../src/vortex_rdflib/filters/values.py#L338)), so the value
 group is read once per key row. vortex-rdf/vortex-rdf#373 would fold them
 natively. The query trace records each fold as a `product_fold_complete`
 event, with the rows of both sides, the pairs the spanning conjunct
@@ -1649,14 +1664,14 @@ a sub-SELECT there sees all of them, its private variables included: above,
 each offer's average would cover that offer's own price alone.
 
 - **Sub-SELECT**
-  ([`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L47)): solved
+  ([`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L49)): solved
   once per query and active graph, in a context that keeps only the query's
-  `initBindings` ([`_alone`](../src/vortex_rdflib/pushdown/subselect.py#L77)).
+  `initBindings` ([`_alone`](../src/vortex_rdflib/pushdown/subselect.py#L79)).
   Each evaluation rdflib asks for is answered with the solutions compatible
   with the context's bindings of the variables the sub-SELECT projects: the
   rows a join with the context's row keeps. The first evaluation reads the
   solutions as rdflib makes them
-  ([`_Solved.streamed`](../src/vortex_rdflib/pushdown/subselect.py#L224)), so
+  ([`_Solved.streamed`](../src/vortex_rdflib/pushdown/subselect.py#L304)), so
   a sub-SELECT evaluated once is streamed, and keeps them in the query's
   scope once it has read them to their end. The later evaluations read the
   kept solutions, through an index on the projected variables the context
@@ -1665,11 +1680,12 @@ each offer's average would cover that offer's own price alone.
   solves the sub-SELECT whole. Under `GRAPH ?g`, rdflib makes each named
   graph active in turn, and the sub-SELECT is solved once in each.
 - **Sub-SELECT of an aggregate**
-  ([`_coded`](../src/vortex_rdflib/pushdown/subselect.py#L105)): a sub-SELECT
-  whose query is an aggregate's solutions renamed — rdflib's `Project` over
-  the [renames](#renames) over an `AggregateJoin` the hook answers — is
-  solved at once into the codes its aggregate answers with, and kept as
-  codes: its group keys', its counts' and its folded terms'. An evaluation
+  ([`_coded`](../src/vortex_rdflib/pushdown/subselect.py#L107)): a sub-SELECT
+  whose query is an aggregate's solutions renamed and filtered by its
+  `HAVING` — rdflib's `Project` over the [renames](#renames) and the
+  `HAVING`'s `Filter` over an `AggregateJoin` the hook answers — is solved at
+  once into the codes its aggregate answers with, and kept as codes: its
+  group keys', its counts' and its folded terms'. An evaluation
   rdflib asks for reads them decoded, and a block joins them as they are
   (below). Each is the code the term has once encoded again, as a block
   reading the solutions encodes them: a key that is a literal in another
@@ -1679,6 +1695,20 @@ each offer's average would cover that offer's own price alone.
   the query's own. Renames that bind a variable twice or an aggregate's, or
   that read or bind a variable the query's `initBindings` bind, and a
   computed number among them, leave the sub-SELECT streamed as above.
+  - rdflib puts the `HAVING` between the renames of the `GROUP BY` keys and
+    those of the projected aggregates, and reads each variable it names,
+    a group key's too, through an aggregate of its own: in `HAVING
+    (COUNT(?review) > 0)`, a second `COUNT`. The `HAVING` keeps the
+    solutions it holds for, decided as a [FILTER](#filter) over rows of
+    codes is
+    ([`_having`](../src/vortex_rdflib/pushdown/subselect.py#L212)): an
+    aggregate's result the store lacks is a code of the query's own, read
+    as its term, and one that errs is unbound, so its test errs and the
+    solution goes. The expression sees the solution's variables and the
+    query's `initBindings`, as rdflib's `evalFilter` has them.
+  - A `HAVING` the FILTER route leaves to rdflib (an `EXISTS`, an impure
+    expression such as `RAND()`), or under a switch that leaves `FILTER`
+    to rdflib, leaves the sub-SELECT streamed as above.
 - **Sub-SELECT in a block**
   ([`_solve_subselect`](../src/vortex_rdflib/pushdown/blocks.py#L167)): a
   sub-SELECT beside a group (a side of a group join, an `OPTIONAL` or a
@@ -1897,7 +1927,7 @@ The body is read from rdflib's translated algebra, because rdflib removes the
 body's own `FILTER`s from the parse tree
 ([`expr_vars`](../src/vortex_rdflib/filters/exprs.py#L65)). rdflib also wraps the
 body in a `Join` with an empty `BGP`, which the hook skips
-([`_unwrap_empty_joins`](../src/vortex_rdflib/pushdown/algebra.py#L432)).
+([`_unwrap_empty_joins`](../src/vortex_rdflib/pushdown/algebra.py#L445)).
 
 **An equality with the block.** A body `FILTER` that equates a variable of
 the body with one of the block's sees the block's bindings, so rdflib's
@@ -2093,12 +2123,12 @@ a relation, which then joins like any other:
   way the dictionary stores terms
   ([`canonical_spelling`](../src/vortex_rdflib/terms.py#L155)). An IRI of no
   IRI's form is not looked up, and a spelling vortex-rdf's parser refuses
-  reads as absent ([`codes_of`](../src/vortex_rdflib/boundary.py#L95)): no file
+  reads as absent ([`codes_of`](../src/vortex_rdflib/boundary.py#L96)): no file
   holds either.
 - `UNDEF` becomes an unbound value.
 - A constant the dictionary does not hold, refused or not looked up, gets a
   private negative code
-  ([`_foreign_code`](../src/vortex_rdflib/store.py#L571)). It joins nothing,
+  ([`_foreign_code`](../src/vortex_rdflib/store.py#L599)). It joins nothing,
   but is still returned as written; a probe that would name one the parser
   refuses is not sent.
 - Rows that contradict an outer binding are dropped, as in rdflib.
@@ -2106,7 +2136,7 @@ a relation, which then joins like any other:
   dropped, even where a pattern that binds the variable tests it too. Each
   distinct term is tested once, as the query writes it, which is the term
   rdflib binds
-  ([`constant_predicate`](../src/vortex_rdflib/filters/__init__.py#L575)).
+  ([`constant_predicate`](../src/vortex_rdflib/filters/__init__.py#L618)).
 
 **Left to rdflib:** a constant whose rdflib term differs from the dictionary's
 term, such as `"042"^^xsd:integer` (rdflib would return the query's own
@@ -2119,7 +2149,7 @@ current [`_GraphScope`](../src/vortex_rdflib/pushdown/algebra.py#L17):
 
 - Outside any `GRAPH`, it is the graph the query runs on
   ([`_active_scope`](../src/vortex_rdflib/pushdown/algebra.py#L31), which asks
-  [`_graph_n3`](../src/vortex_rdflib/store.py#L174)): `None` (all graphs) for
+  [`_graph_n3`](../src/vortex_rdflib/store.py#L188)): `None` (all graphs) for
   a union default graph, `""` for the default graph of a `Dataset` without
   union, or a graph's name.
 - Under `GRAPH <iri>`, it is that graph's name.
@@ -2216,7 +2246,7 @@ vortex-rdf opens a file-backed store memory-mapped.
 | --- | --- |
 | `match_codes`, `count_quads` | Every pattern match and count. |
 | `count_quads_many`, `match_codes_many` | Counting several scanning patterns at once ([`_count_patterns`](../src/vortex_rdflib/pushdown/planner.py#L30)); batched probes for joins, `OPTIONAL` and `EXISTS` ([`_run_probes`](../src/vortex_rdflib/pushdown/probes.py#L175)), whose answers are pulled one at a time as the join reaches them ([`_batch_answers`](../src/vortex_rdflib/pushdown/probes.py#L260)). `lookahead=` sets how far ahead of the pulls a batch of scanning probes runs; a batch of point lookups keeps the binding's default ([`_probe_lookahead`](../src/vortex_rdflib/pushdown/probes.py#L94)). |
-| `match_code_chunks` | The chunks a streamed join step is fed from ([`_streamed_step`](../src/vortex_rdflib/pushdown/streaming.py#L90)), and the chunks `Store.triples` reads a large pattern in ([`_code_matches`](../src/vortex_rdflib/store.py#L464)). |
+| `match_code_chunks` | The chunks a streamed join step is fed from ([`_streamed_step`](../src/vortex_rdflib/pushdown/streaming.py#L90)), and the chunks `Store.triples` reads a large pattern in ([`_code_matches`](../src/vortex_rdflib/store.py#L490)). |
 | `keep=` on a match or count | Kind tests and IRI equality ([`native_restriction`](../src/vortex_rdflib/filters/native.py#L596)), dropping the default graph under `GRAPH ?g` ([`_exclude_default_graph`](../src/vortex_rdflib/pushdown/matching.py#L356)), the codes a keep-scan joins on ([`_keep_scan`](../src/vortex_rdflib/pushdown/planner.py#L731)), exact `ASK` and `COUNT` answers. |
 | `limit=` on a match or count | `LIMIT` over a single pattern ([`_limit_reaches_match`](../src/vortex_rdflib/pushdown/matching.py#L246)), `ASK`, `EXISTS` probes, the existence probes of a join in a fixed graph, the counts that only decide probe or match ([`_count_pattern`](../src/vortex_rdflib/pushdown/matching.py#L121)), a keep-scan's match (one row past the budget) and `Store.triples`' first match of a pattern (one row past a chunk). `offset=` is not used: an `OFFSET` is applied to the code rows. |
 | `cancel=` on a match, count, batch or chunk call (`CancelToken`) | The token the query runs under: every batch and chunk call is given it, and so is each one-shot call the token can stop ([`boundary.py`](../src/vortex_rdflib/boundary.py)). |
@@ -2224,9 +2254,9 @@ vortex-rdf opens a file-backed store memory-mapped.
 | `TermDict.filter_codes_all`, `TermPredicate` | A variable's FILTER predicates that read the same codes, in one call, where vortex-rdf has it (0.17; [`_steps`](../src/vortex_rdflib/filters/__init__.py#L305)). |
 | `TermDict.encode` | The terms of every pattern, each once per query ([`_coded`](../src/vortex_rdflib/pushdown/matching.py#L318)). |
 | `TermDict.encode_many` | `VALUES` constants ([`_constant_codes`](../src/vortex_rdflib/pushdown/blocks.py#L217)), the IRIs of an IRI equality or inequality ([`_iri_codes`](../src/vortex_rdflib/filters/native.py#L260)) and the canonical spellings of the typed literals `DISTINCT` and `COUNT` alias ([`_canonical_twins`](../src/vortex_rdflib/pushdown/aliasing.py#L122)). |
-| `TermDict.decode_many` | Decoding results ([`_prime_decode_cache`](../src/vortex_rdflib/store.py#L538)) and the IRIs `ORDER BY` ranks ([`_rank_codes`](../src/vortex_rdflib/pushdown/head.py#L322)). |
+| `TermDict.decode_many` | Decoding results ([`_prime_decode_cache`](../src/vortex_rdflib/store.py#L566)) and the IRIs `ORDER BY` ranks ([`_rank_codes`](../src/vortex_rdflib/pushdown/head.py#L322)). |
 | `TermDict.prefix_range` | The code range of each term kind ([`KindRanges`](../src/vortex_rdflib/terms.py#L321)). |
-| `U64Column.distinct`, `value_counts` | `DISTINCT` over one variable and a variable's candidate codes ([`_distinct_codes`](../src/vortex_rdflib/pushdown/relation.py#L370)), `GROUP BY` counts ([`_columnar_groups`](../src/vortex_rdflib/pushdown/aggregate.py#L1067)). |
+| `U64Column.distinct`, `value_counts` | `DISTINCT` over one variable and a variable's candidate codes ([`_distinct_codes`](../src/vortex_rdflib/pushdown/relation.py#L370)), `GROUP BY` counts ([`_columnar_groups`](../src/vortex_rdflib/pushdown/aggregate.py#L1072)). |
 | `U64Column.join_indices`, `take` | The columnar join ([`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L461)), which passes the pair budget as `max_pairs=` past the product bound, so the kernel counts the pairs before it builds any; compacting a match to the rows a FILTER keeps ([`_compact_pattern`](../src/vortex_rdflib/pushdown/matching.py#L502)), a group's rows for `COUNT(DISTINCT)`, intersecting keeps ([`intersect_keeps`](../src/vortex_rdflib/filters/native.py#L611)). |
 | `U64Column.join_count` | The pairs of a join of Python rows, counted before it is built ([`_hash_join`](../src/vortex_rdflib/pushdown/relation.py#L431)), and whether a pattern fits when a step is reordered ([`_fits`](../src/vortex_rdflib/pushdown/planner.py#L519)). |
 | `U64Column.groups`, `CodeGroups.count` and `gather`, `U64Column.slice` | A streamed join step: the grouped side, the pairs and the columns of each slice or chunk, and the slices of the fed side ([`_streamed_step`](../src/vortex_rdflib/pushdown/streaming.py#L90), [`_gather_pieces`](../src/vortex_rdflib/pushdown/streaming.py#L20), [`_slices`](../src/vortex_rdflib/pushdown/relation.py#L551)). |
@@ -2246,7 +2276,7 @@ Every variable is read in [`settings.py`](../src/vortex_rdflib/settings.py),
 which says when, by one parser per kind of value: an on/off switch takes `1`,
 `true`, `yes` or `on`, and `0`, `false`, `no` or `off`; a size takes an
 integer in ASCII digits. Nothing is read on import. Each time a store is constructed or the
-hook registered, [`apply_switches`](../src/vortex_rdflib/settings.py#L304)
+hook registered, [`apply_switches`](../src/vortex_rdflib/settings.py#L313)
 reads every switch but the trace — the README lists the ablation and debugging
 ones too — before it changes any setting; each moves a setting away from its
 default and never back, and a value it refuses raises `ValueError` naming the
@@ -2302,8 +2332,10 @@ shapes under
   numbers against rdflib's, a `MIN` or `MAX` of an expression that is an
   error on a row against Oxigraph's, and that the aggregates left to rdflib
   go back to it. On BSBM BI Q8's shape it checks that the FILTER reads the
-  casts the `AVG` computed, decoding no price, and that each price and each
-  average is parsed once.
+  casts the `AVG` computed, decoding no price, that no price is parsed into
+  a view, and that each price and each average is parsed once. The folds of
+  a cast of a variable's string read each value from its term's spelling,
+  parsing no view but an escaped spelling's, and answer as from the views.
 - [`tests/pushdown/test_pushdown_product_folds.py`](../tests/pushdown/test_pushdown_product_folds.py)
   checks aggregates over a cross product against Oxigraph, file-backed and
   in memory: a `NOT EXISTS` or an `EXISTS` that spans both sides, one over
@@ -2365,13 +2397,20 @@ shapes under
   and an aggregate over a sub-SELECT alone against Oxigraph, file-backed and
   in memory: `COUNT`, `DISTINCT`, the folds, a key the sub-SELECT never binds,
   a sum it leaves unbound, an aggregate without `GROUP BY` and over no rows, a
-  `FILTER` above, two levels, a named graph, joins beside a group, and a
-  `HAVING` or a computed number that leave the solutions rdflib's terms; and
+  `FILTER` above, two levels, a named graph, joins beside a group, a
+  `HAVING` (BSBM BI Q3's, a sum that errs, an average, two conditions, a
+  group key, `COUNT(DISTINCT)`, a term the store holds, `false`, none of
+  the groups, no `GROUP BY`, an alias it sees unbound, under a head that
+  sorts or a `DISTINCT`, in a named graph),
+  and a computed number or an impure `HAVING` that leave the solutions
+  rdflib's terms; and
   against rdflib where rdflib departs from SPARQL in ways the hook keeps
   (`GRAPH ?g`, a `GROUP BY` over no rows, blank-node keys). It checks that
   no aggregate goes back to rdflib and no table is made of the solutions
-  encoded again, that rdflib's join over solutions reads the kept codes,
-  that `initBindings` reach them, and that literal keys in other spellings,
+  encoded again, that a `HAVING` is decided over the codes and not over
+  rdflib's solutions, and stays rdflib's with `FILTER` switched off, that
+  rdflib's join over solutions reads the kept codes, that `initBindings`
+  reach them and the `HAVING`, and that literal keys in other spellings,
   a blank node and terms the store lacks answer as the solutions read as
   rdflib's terms do.
 - [`tests/pushdown/test_pushdown_sorted_subselects.py`](../tests/pushdown/test_pushdown_sorted_subselects.py)
@@ -2446,7 +2485,9 @@ shapes under
   apart, their values given and the views they alone read left out; a
   comparison decided by value keeps the rows its predicate keeps, with
   numbers whose promotion rounds added, and over numbers of each kind alone;
-  and a literal compared again is not parsed again.
+  a literal compared again is not parsed again; and a cast of a variable's
+  string read from a term's spelling is, at every spelling, the value the
+  compiled cast computes from the term's view.
 - [`tests/test_native_filters.py`](../tests/test_native_filters.py) does the
   same for each native predicate, with every spelling of the matrix sent as
   one set of candidate codes, and end to end.

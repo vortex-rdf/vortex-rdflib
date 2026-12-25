@@ -3,18 +3,25 @@ route, a term decoded once, the query's initBindings, and the IRI keep
 paths against rdflib's answers."""
 
 import pytest
-from rdflib import Literal, URIRef
+from rdflib import Graph, Literal, URIRef
 from tests.support import (
+    XSD,
     both_ways,
     counting_term_dict,
     row_key,
     run,
+    store_file,
     three_predicate_graph,
     trace_events,
 )
 
 import vortex_rdflib.pushdown as pd
-from vortex_rdflib import filters, register_sparql_pushdown, unregister_sparql_pushdown
+from vortex_rdflib import (
+    VortexRdflibStore,
+    filters,
+    register_sparql_pushdown,
+    unregister_sparql_pushdown,
+)
 from vortex_rdflib.settings import SETTINGS
 
 
@@ -71,14 +78,16 @@ def test_an_operand_of_one_variable_is_computed_once_per_code(tmp_path, monkeypa
             ?t <http://ex.org/q> ?b
             FILTER(xsd:integer(STR(?a)) < ?b) }"""
     casts: list = []
-    original = filters.values.cast
+    original = filters.values._cast_lexical
     monkeypatch.setattr(
-        filters.values, "cast", lambda target, a: casts.append(a) or original(target, a)
+        filters.values,
+        "_cast_lexical",
+        lambda target, text: casts.append(text) or original(target, text),
     )
     register_sparql_pushdown()
     rows = run(graph, sparql)
     assert len(casts) == 20
-    monkeypatch.setattr(filters.values, "cast", original)
+    monkeypatch.setattr(filters.values, "_cast_lexical", original)
     unregister_sparql_pushdown()
     try:
         assert rows == run(graph, sparql)
@@ -116,6 +125,51 @@ def test_a_comparison_over_joined_rows_is_decided_by_value(tmp_path, monkeypatch
         assert rows == run(graph, sparql)
     finally:
         register_sparql_pushdown()
+
+
+#: The average price of each product's offers, cast as BSBM BI Q8 casts it.
+_AVERAGE_PRICE = """{ SELECT ?product (AVG(xsd:float(xsd:string(?price))) AS ?avg)
+    WHERE { ?offer <http://ex.org/product> ?product ; <http://ex.org/price> ?price }
+    GROUP BY ?product }"""
+
+#: FILTERs of a cast of a price's string, vortex-rdflib#94: over the rows a
+#: pattern streams, and over those a join with a grouped sub-SELECT holds
+#: in full, as one comparison or within another conjunct, each a cast the
+#: average did not compute.
+CAST_FILTERS = {
+    "streamed": """SELECT ?offer WHERE { ?offer <http://ex.org/price> ?price ;
+        <http://ex.org/limit> ?limit FILTER(xsd:float(xsd:string(?price)) < ?limit) }""",
+    "compared": f"""SELECT ?offer WHERE {{ ?offer <http://ex.org/product> ?product ;
+        <http://ex.org/price> ?price {_AVERAGE_PRICE} FILTER(xsd:double(STR(?price)) < ?avg) }}""",
+    "within": f"""SELECT ?offer WHERE {{ ?offer <http://ex.org/product> ?product ;
+        <http://ex.org/price> ?price {_AVERAGE_PRICE}
+        FILTER(xsd:double(STR(?price)) < ?avg || ?avg = 0) }}""",
+}
+
+
+@pytest.mark.parametrize("sparql", CAST_FILTERS.values(), ids=CAST_FILTERS.keys())
+def test_a_filter_reads_a_cast_of_a_string_from_the_spellings(tmp_path, monkeypatch, sparql):
+    """A FILTER operand that casts a price's string reads each price's value
+    from its spelling, without a term view, as the average beside it does:
+    no price is parsed. Each answers as where every value is read from its
+    view."""
+    lines = []
+    for i in range(40):
+        offer = f"<http://ex.org/o{i}>"
+        lines.append(f"{offer} <http://ex.org/product> <http://ex.org/p{i % 4}> .\n")
+        lines.append(f'{offer} <http://ex.org/price> "{i}.5"^^<http://ex.org/USD> .\n')
+        lines.append(f'{offer} <http://ex.org/limit> "{(i * 7) % 40}"^^<{XSD}integer> .\n')
+    graph = Graph(store=VortexRdflibStore(store_file(tmp_path, lines)))
+    sparql = f"PREFIX xsd: <{XSD}> {sparql}"
+    spelled: list = []
+    read = filters.parse_spelling
+    monkeypatch.setattr(filters, "parse_spelling", lambda s: spelled.append(s) or read(s))
+    register_sparql_pushdown()
+    rows = run(graph, sparql)
+    assert rows
+    assert [s for s in spelled if s.endswith("<http://ex.org/USD>")] == []
+    monkeypatch.setattr(filters.compiler, "spelled_value", lambda node, var: None)
+    assert sorted(map(row_key, rows)) == sorted(map(row_key, run(graph, sparql)))
 
 
 def test_filter_is_pushed_into_the_pattern_scan(graph, monkeypatch):

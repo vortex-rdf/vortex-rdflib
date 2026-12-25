@@ -23,7 +23,8 @@ was left before its end.
 A sub-SELECT whose query is an aggregate's solutions renamed is solved at
 once into the codes its aggregate answers with, and kept as codes
 (:func:`_coded`): an evaluation reads them decoded, once, when it reads its
-first solution (vortex-rdflib#83).
+first solution (vortex-rdflib#83). Its ``HAVING`` is decided over those
+codes, as a FILTER over them is (vortex-rdflib#93).
 
 A sub-SELECT beside a group, or alone under an aggregate, is a leaf of the
 block (``algebra.SubSelect``): the block solver evaluates its ``ToMultiSet``
@@ -35,9 +36,10 @@ the solutions as a VALUES table, or the codes kept as they are
 from collections.abc import Iterator
 
 from rdflib.plugins.sparql.evaluate import evalPart
+from rdflib.plugins.sparql.parserutils import CompValue
 from rdflib.plugins.sparql.sparql import Bindings
 
-from .. import query_scope, trace
+from .. import filters, query_scope, trace
 from ..nodes import field
 from ..settings import SETTINGS
 from . import aggregate, algebra, blocks, renames, solutions
@@ -105,30 +107,43 @@ def _bound(row) -> dict:
 def _coded(ctx, store, inner) -> Relation | None:
     """The solutions of a sub-SELECT's query, ``inner``, as a relation of
     codes over the variables it projects, where they are an aggregate's
-    solutions renamed: rdflib's ``Project`` over a chain of renames
-    (:func:`renames._chain`) over an ``AggregateJoin`` the hook answers
-    (``aggregate._answer_codes``). A rename's target binds its source's
-    codes; one whose source no aggregate binds, and a projected variable
-    nothing binds, is unbound. ``None`` for any other query, as for one
-    whose renames bind a variable twice or an aggregate's, or read or bind
-    a variable the query's ``initBindings`` bind, and for one whose
-    aggregate or renames the switches leave to rdflib
-    (``SETTINGS.enabled_ops``): rdflib's evaluation answers those."""
+    solutions renamed and filtered by its ``HAVING``: rdflib's ``Project``
+    over chains of renames (:func:`renames._chain`) and the ``Filter`` of the
+    ``HAVING`` between them (:func:`_layers`), over an ``AggregateJoin`` the
+    hook answers (``aggregate._answer_codes``). A rename's target binds its
+    source's codes; one whose source no aggregate binds, and a projected
+    variable nothing binds, is unbound. The ``HAVING`` keeps the solutions
+    the FILTER route over codes holds for (:func:`_having`). ``None`` for any
+    other query, as for one whose renames bind a variable twice or an
+    aggregate's, or read or bind a variable the query's ``initBindings``
+    bind, whose ``HAVING`` the route leaves to rdflib (:func:`_having_plan`),
+    and for one whose aggregate, renames or ``HAVING`` the switches leave to
+    rdflib (``SETTINGS.enabled_ops``): rdflib's evaluation answers those."""
     if getattr(inner, "name", None) != "Project":
         return None
-    steps, below = renames._chain(ctx, field(inner, "p"))
+    layers, below = _layers(ctx, field(inner, "p"))
     if getattr(below, "name", None) != "AggregateJoin":
         return None
     enabled = SETTINGS.enabled_ops
-    if "AggregateJoin" not in enabled or (steps and "Extend" not in enabled):
+    if "AggregateJoin" not in enabled:
         return None
     init = ctx.initBindings or {}
     results = {field(agg, "res") for agg in field(below, "A")}
     targets: set = set()
-    for step in steps:
-        if not isinstance(step, tuple):
+    plans: list = []
+    for layer in layers:
+        if isinstance(layer, renames._Step):
             return None  # a computed number
-        target, source = step
+        if not isinstance(layer, tuple):
+            # The variables bound below the HAVING are the row's.
+            plan = _having_plan(ctx, layer, results | targets)
+            if plan is None:
+                return None
+            plans.append(plan)
+            continue
+        target, source = layer
+        if "Extend" not in enabled:
+            return None
         if target in init or source in init or target in results or target in targets:
             return None
         targets.add(target)
@@ -136,9 +151,14 @@ def _coded(ctx, store, inner) -> Relation | None:
         size, columns = aggregate._answer_codes(ctx, store, below)
     except NotImplementedError:
         return None
-    for target, source in steps:
-        if source in columns:
-            columns[target] = columns[source]
+    having = iter(plans)
+    for layer in layers:
+        if isinstance(layer, tuple):
+            target, source = layer
+            if source in columns:
+                columns[target] = columns[source]
+        else:
+            size, columns = _having(store, next(having), size, columns)
     projected = algebra._projected(inner)
     assert projected is not None, "a Project projects variables"
     unbound = [None] * size
@@ -148,6 +168,66 @@ def _coded(ctx, store, inner) -> Relation | None:
         var for var, column in zip(projected, picked, strict=True) if None in column
     )
     return Relation(projected, None, rows, size, nullable)
+
+
+def _layers(ctx, part: CompValue) -> tuple[list, CompValue]:
+    """The renames and ``HAVING`` between a sub-SELECT's ``Project`` and its
+    aggregate, from ``part`` down, innermost first, the order rdflib applies
+    them, and the node below them: the steps of a chain of renames
+    (:func:`renames._chain`), and where a ``Filter`` ends it, that node and
+    the chain below it. rdflib puts a query's ``HAVING`` between the renames
+    of its ``GROUP BY`` keys, which it reads, and those of its projected
+    aggregates, which it does not."""
+    layers: list = []
+    while True:
+        steps, part = renames._chain(ctx, part)
+        layers.extend(reversed(steps))
+        if getattr(part, "name", None) != "Filter":
+            break
+        layers.append(part)
+        part = field(part, "p")
+    layers.reverse()
+    return layers, part
+
+
+def _having_plan(ctx, node, bound: set) -> filters.FilterPlan | None:
+    """The FILTER route's plan for a ``HAVING``, the ``Filter`` ``node`` over
+    solutions binding the variables ``bound`` (the aggregate's results and
+    the renames below it), or ``None`` where it is rdflib's: under a switch
+    that leaves FILTER to rdflib, or holding what the route leaves to it —
+    an ``EXISTS``, an impure expression (``filters.analyze_filter``). The
+    expression sees the variables of its context the node keeps, as rdflib's
+    ``evalFilter`` has them (``algebra._filter_kept``): a ``HAVING`` keeps
+    every one, which in the sub-SELECT's own context are the query's
+    ``initBindings`` (:func:`_alone`)."""
+    if "Filter" not in SETTINGS.enabled_ops:
+        return None
+    try:
+        plan = filters.analyze_filter(field(node, "expr"), algebra._filter_kept(node), bound, ctx)
+    except NotImplementedError:
+        return None
+    return None if plan.exists else plan
+
+
+def _having(store, plan: filters.FilterPlan, size: int, columns: dict) -> tuple[int, dict]:
+    """The solutions a ``HAVING`` keeps, of the ``size`` in ``columns`` (per
+    variable bound, its code in each solution, ``None`` unbound): those
+    every conjunct of its ``plan`` holds for, decided as a FILTER over rows
+    of codes is (``filters.filter_rows``). An aggregate's result the
+    dictionary lacks is a code of the query's own, read as its term
+    (``QueryTerms.foreign``)."""
+    if not all(filters.evaluate_constant(conjunct) for conjunct in plan.constant):
+        return 0, {var: [] for var in columns}
+    conjuncts = plan.row_conjuncts
+    if not conjuncts or not size:
+        return size, columns
+    unbound = [None] * size
+    schema = tuple(dict.fromkeys(var for conjunct in conjuncts for var in conjunct.vars))
+    # Each row ends in its solution's position, which the kept rows give back.
+    rows = list(zip(*[columns.get(var, unbound) for var in schema], range(size), strict=True))
+    positions = [[schema.index(var) for var in conjunct.vars] for conjunct in conjuncts]
+    picks = [row[-1] for row in filters.filter_rows(store, rows, conjuncts, positions, {})]
+    return len(picks), {var: [column[i] for i in picks] for var, column in columns.items()}
 
 
 def _terms_of(store, rel: Relation) -> list[dict]:

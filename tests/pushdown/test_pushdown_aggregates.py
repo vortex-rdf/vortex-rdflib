@@ -517,8 +517,9 @@ def test_a_filter_reads_the_values_its_average_read(tmp_path, monkeypatch):
     FILTER's cast of ``?price`` is the AVG's argument, so the FILTER reads
     the value the AVG computed at each price code, without the price's
     spelling; and it keeps each average's number, reading it once, not once
-    per row. The query decodes each price once, for the AVG, and parses each
-    price and each average once. The answer is Oxigraph's."""
+    per row. The query decodes each price once, for the AVG, which reads its
+    number from the spelling without a term view (vortex-rdflib#94), and
+    parses each price and each average once. The answer is Oxigraph's."""
     usd = "http://ex.org/USD"
     lines, prices = [], []
     for i in range(60):
@@ -549,10 +550,71 @@ def test_a_filter_reads_the_values_its_average_read(tmp_path, monkeypatch):
     monkeypatch.setattr(filters, "parse_spelling", lambda s: spelled.append(s) or read(s))
     rows = run(graph, PREFIXES + sparql)
     assert sorted(parsed) == sorted([*set(prices), *averages])
-    assert sorted(spelled) == sorted(f'"{price}"^^<{usd}>' for price in set(prices))
+    assert spelled == []
     store = pyoxigraph.Store()
     store.load("".join(lines).encode(), pyoxigraph.RdfFormat.N_TRIPLES)
     solutions = store.query(PREFIXES + sparql)
     assert isinstance(solutions, pyoxigraph.QuerySolutions)
     theirs = {s["product"].value: int(s["below"].value) for s in solutions}
     assert {str(product): int(below) for product, below in rows} == theirs
+
+
+#: Terms a cast of a string reads, three groups round robin: a group of
+#: integers however written (an unknown datatype, as BSBM writes prices,
+#: XML Schema's whitespace, a tab the spelling escapes), one of other
+#: numbers, a tag and an IRI, and one of what no number reads.
+CAST_TERMS = [
+    f'"7"^^<{EX}USD>',
+    f'"2.5"^^<{EX}USD>',
+    '"x"',
+    '" 12 "',
+    '"1e1"',
+    "_:b",
+    typed("4", "integer"),
+    '"3"@en',
+    typed("1.5", "decimal"),
+    '"\\t5"',
+    f"<{EX}i>",
+    '"-0"',
+]
+
+
+@pytest.mark.parametrize(
+    "argument",
+    [
+        "xsd:integer(xsd:string(?v))",
+        "xsd:decimal(STR(?v))",
+        "xsd:float(xsd:string(?v))",
+        "xsd:double(STR(?v))",
+    ],
+)
+def test_a_fold_reads_a_cast_of_a_string_from_the_spellings(
+    tmp_path, capsys, monkeypatch, argument
+):
+    """vortex-rdflib#94: the folds of a cast of a variable's string read each
+    value from the term's spelling, decoded in one batch, and parse no term
+    view but that of the spelling that escapes a character. Each group
+    answers as it does where every value is read from its view. (MIN and
+    MAX read the group of numbers alone: over a group where the cast errs
+    they are rdflib's fold, which raises on such a group.)"""
+    queries = [
+        f"SELECT ?g (SUM({argument}) AS ?s) (AVG({argument}) AS ?a) "
+        "WHERE { ?x ex:p ?v ; ex:g ?g } GROUP BY ?g ORDER BY ?g",
+        f"SELECT (MIN({argument}) AS ?lo) (MAX({argument}) AS ?hi) "
+        "WHERE { ?x ex:p ?v ; ex:g ex:g0 }",
+    ]
+    graph = _graph(tmp_path, _lines(CAST_TERMS, groups=3))
+    read = filters.parse_spelling
+    answers = []
+    for sparql in queries:
+        spelled: list = []
+        monkeypatch.setattr(
+            filters, "parse_spelling", lambda s, seen=spelled: seen.append(s) or read(s)
+        )
+        rows, taken = _taken(graph, sparql, capsys, monkeypatch)
+        assert taken
+        assert spelled == ['"\\t5"']
+        answers.append(rows)
+    assert answers[0][0][1] is not None  # the sum of the integers
+    monkeypatch.setattr(filters.compiler, "spelled_value", lambda node, var: None)
+    assert answers == [run(graph, PREFIXES + sparql) for sparql in queries]

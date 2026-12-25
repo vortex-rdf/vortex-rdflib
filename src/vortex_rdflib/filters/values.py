@@ -14,6 +14,7 @@ import math
 import re
 import struct
 from array import array
+from collections.abc import Callable
 from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Context, Decimal, InvalidOperation, localcontext
 from fractions import Fraction
 from typing import NamedTuple
@@ -923,6 +924,41 @@ def _cast_lexical(target: str, text: str):
         return view if _datetime_value(view) is not None else ERROR
     value = _parsed_number(target, text)
     return ERROR if value is None else number_term((_CAST_RANK[target], value))
+
+
+def spelled_cast(target: str) -> Callable[[str], object]:
+    """The cast to ``target``, one of :data:`CAST_TYPES` but xsd:string, of a
+    term's string (``STR``, or the cast to xsd:string), read from the term's
+    spelling, as the dictionary holds it, without the term's view: a
+    literal's lexical form, whatever its datatype or tag, or an IRI's string
+    read in ``target``'s lexical space (:func:`_cast_lexical`), as
+    :func:`cast` reads the simple literal ``STR`` makes; ``ERROR`` for a
+    blank node, which has no string. ``None`` for a spelling that escapes a
+    character, whose lexical form its view unescapes, and for one
+    ``terms.parse_spelling`` rejects: the caller reads those from their
+    views."""
+
+    def read(spelling: str):
+        if "\\" in spelling:
+            return None
+        if spelling.startswith('"'):
+            # The split parse_spelling makes: the last quote closes the form.
+            end = spelling.rfind('"')
+            suffix = spelling[end + 1 :]
+            if end <= 0 or (
+                suffix
+                and not (suffix.startswith("^^<") and suffix.endswith(">"))
+                and not (suffix.startswith("@") and len(suffix) > 1)
+            ):
+                return None
+            text = spelling[1:end]
+        elif spelling.startswith("<") and spelling.endswith(">"):
+            text = spelling[1:-1]
+        else:
+            return ERROR if spelling.startswith("_:") else None
+        return _cast_lexical(target, text.strip(_XML_SPACE))
+
+    return read
 
 
 def _cast_number(target: str, rank: int, value):
