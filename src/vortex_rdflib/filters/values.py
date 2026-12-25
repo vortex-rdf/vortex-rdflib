@@ -370,6 +370,85 @@ def _single_sum(segments: list) -> float:
     return total
 
 
+def sums_exactly(rank: int) -> bool:
+    """Whether numbers of the rank ``rank`` add up exactly — integers and
+    decimals — so that their sum is the same in any order, and a total less
+    some of its operands is the sum of the others."""
+    return rank <= _DECIMAL_RANK
+
+
+class ExactSums:
+    """Sums of some of ``numbers`` — integers or decimals of the rank
+    ``rank`` (:func:`sums_exactly`), ``None`` where there is none — each as
+    :func:`uniform_sum` sums those operands. The sum of all but a few is the
+    total less those few (:meth:`without`).
+
+    A part is the sum of some operands and their least exponent (a decimal's;
+    ``0`` for integers): a decimal sum is written with the least of ``0``
+    and its operands' exponents ("1.10" plus "2.5" is "3.60"), which a total
+    less an operand may not have ("3.601" less "0.001" is "3.600"), so
+    :meth:`join` writes its parts' sum with that exponent."""
+
+    def __init__(self, rank: int, numbers: list):
+        self.rank = rank
+        self.numbers = numbers
+        present = [number for number in numbers if number is not None]
+        self._decimal = rank == _DECIMAL_RANK
+        self._exponents: dict = {}
+        if self._decimal:
+            for number in present:
+                exponent = number.as_tuple().exponent
+                self._exponents[exponent] = self._exponents.get(exponent, 0) + 1
+            with localcontext(_EXACT):
+                total = sum(present, Decimal(0))
+        else:
+            total = sum(present)
+        self._every = (total, min(self._exponents, default=0))
+
+    def every(self) -> tuple:
+        """The part of all the numbers."""
+        return self._every
+
+    def only(self, positions) -> tuple:
+        """The part of the numbers at ``positions``."""
+        numbers = self.numbers
+        found = [numbers[p] for p in positions if numbers[p] is not None]
+        if not self._decimal:
+            return sum(found), 0
+        with localcontext(_EXACT):
+            total = sum(found, Decimal(0))
+        return total, min([number.as_tuple().exponent for number in found], default=0)
+
+    def without(self, positions) -> tuple:
+        """The part of the numbers but those at ``positions``: the total
+        less theirs."""
+        numbers = self.numbers
+        found = [numbers[p] for p in positions if numbers[p] is not None]
+        if not found:
+            return self._every
+        total = self._every[0]
+        if not self._decimal:
+            return total - sum(found), 0
+        left = dict(self._exponents)
+        for number in found:
+            left[number.as_tuple().exponent] -= 1
+        with localcontext(_EXACT):
+            total -= sum(found, Decimal(0))
+        return total, min([exponent for exponent, n in left.items() if n], default=0)
+
+    def join(self, parts: list) -> tuple:
+        """:func:`uniform_sum` of the operands of ``parts``: their sums
+        added, a decimal one written with the least of ``0`` and their
+        exponents. Only trailing zeros go: every operand has as many
+        digits after the point or fewer."""
+        if not self._decimal:
+            return self.rank, sum([total for total, _ in parts])
+        exponent = min([0, *(exponent for _, exponent in parts)])
+        with localcontext(_EXACT):
+            total = sum([total for total, _ in parts], Decimal(0))
+            return self.rank, total.quantize(Decimal((0, (1,), exponent)))
+
+
 #: The precision of an average's decimal quotient: XPath leaves it to the
 #: implementation (at least 18 digits); rdflib divides in Python's default
 #: context, 28 digits, rounding half to even.
