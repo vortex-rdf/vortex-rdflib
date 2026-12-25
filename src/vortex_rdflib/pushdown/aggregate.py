@@ -49,7 +49,8 @@ def _eval_aggregate(ctx, store, part):
     group = nodes.field(part, "p")
     if getattr(group, "name", None) != "Group":
         raise NotImplementedError
-    block = algebra.block(nodes.field(group, "p"))
+    # Every row is read, so a UNION is a block too (``algebra.Union``).
+    block = algebra.block(nodes.field(group, "p"), unions=True)
     block, scope = algebra._peel_graph(ctx, block, algebra._active_scope(ctx, store))
     keys = nodes.field(group, "expr")
     group_vars = None if keys is None else list(keys)

@@ -1,8 +1,9 @@
 """Blocks: a subtree of the algebra solved into one code-space relation
 (:func:`_solve_block`) — a BGP, a FILTER over a block, a group join, an
 OPTIONAL, a MINUS, a VALUES table, a sub-SELECT beside a group, a GRAPH,
-each a typed block (:mod:`.algebra`) with its solver (:data:`_SOLVERS`) —
-and the handlers of the nodes that are blocks.
+and under an aggregate a UNION, each a typed block (:mod:`.algebra`) with
+its solver (:data:`_SOLVERS`) — and the handlers of the nodes that are
+blocks.
 """
 
 from collections.abc import Callable
@@ -594,7 +595,11 @@ def _solve_join(ctx, store, node: algebra.Join, frame: _Frame) -> Relation:
     variables — or, for a lazy join whose right side is one pattern, the
     join :func:`_plan_side` plans, which under an aggregate that reads none
     of the pattern's new variables (``frame.counted``) may weigh the left
-    rows rather than extend them (:func:`_join_side`). Both sides keep their
+    rows rather than extend them (:func:`_join_side`). A right side that is
+    a UNION (``algebra.Union``) joins the left rows a branch at a time, as
+    SPARQL's join distributes over a union: a branch of one pattern is
+    planned as a lazy join's side is, whatever the join, and the joined rows
+    follow the branches' order (:func:`_concatenated`). Both sides keep their
     duplicates, as SPARQL's join does (§18.5); rdflib drops the right side's
     in a join it does not evaluate lazily."""
     lazy, scope, p2 = node.lazy, frame.scope, node.right
@@ -605,8 +610,30 @@ def _solve_join(ctx, store, node: algebra.Join, frame: _Frame) -> Relation:
             v for v in algebra._block_vars(ctx, p2, scope) if v not in left.schema
         )
         return Relation(schema, None, [], 0, left.nullable | p2.nullable)
+    if isinstance(p2, algebra.Union):
+        # Join(Ω, Ω1 ∪ Ω2) is Join(Ω, Ω1) ∪ Join(Ω, Ω2): each branch meets
+        # the left rows as a lazy join's side does, as the joins over
+        # rdflib's rows narrow a UNION (``solution_joins._narrowed_join``).
+        branch_frame = frame.side()
+        return _concatenated(
+            [
+                _joined(ctx, store, node, branch, branch_frame, left, left_rows, planned=True)
+                for branch in p2.branches
+            ]
+        )
+    return _joined(ctx, store, node, p2, frame, left, left_rows, planned=lazy)
+
+
+def _joined(
+    ctx, store, node: algebra.Join, p2: Block, frame: _Frame, left: Relation, left_rows, *, planned
+) -> Relation:
+    """The left rows of ``node`` joined with ``p2``, its right side or a
+    branch of it: where ``planned``, a side of one pattern as
+    :func:`_plan_side` plans it; any other solved — under the left side's
+    variables where rdflib solves it lazily — and hash-joined."""
+    scope = frame.scope
     single = p2.single
-    if lazy and single is not None:
+    if planned and single is not None:
         pat, strategy = _plan_side(ctx, store, single, scope, left, left_rows, frame.pushed.per_var)
         counted = frame.counted
         counts = counted is not None and not any(
@@ -630,14 +657,48 @@ def _solve_join(ctx, store, node: algebra.Join, frame: _Frame) -> Relation:
     else:
         # What the left side applied, every joined row passes.
         pushed = frame.pushed.without(left.applied)
-        env = frame.env | frozenset(algebra._scoped_vars(node.left, scope)) if lazy else frame.env
-        right = _solve_block(ctx, store, p2, frame.side(env=env, pushed=pushed))
+        lazy_vars = frozenset(algebra._scoped_vars(node.left, scope)) if node.lazy else frozenset()
+        right = _solve_block(ctx, store, p2, frame.side(env=frame.env | lazy_vars, pushed=pushed))
     right_rows = relation._rows_of(right)
     shared = [v for v in right.schema if v in left.schema]
     relation._shared_key_ok(left, right, shared)
     schema, rows = relation._join(left.schema, left_rows, right.schema, right_rows)
     nullable = left.nullable | right.nullable
     return Relation(schema, None, rows, len(rows), nullable, applied=left.applied | right.applied)
+
+
+def _solve_union(ctx, store, node: algebra.Union, frame: _Frame) -> Relation:
+    """A UNION, a block under an aggregate alone (``algebra.Union``): each
+    branch solved on its own, and its rows put after those of the branch
+    before (:func:`_concatenated`). A FILTER above hands each branch its
+    conjuncts on the variables every branch binds in every row; it tests
+    those on the others on the rows (:func:`_solve_filter`)."""
+    branch_frame = frame.side()
+    return _concatenated(
+        [_solve_block(ctx, store, branch, branch_frame) for branch in node.branches]
+    )
+
+
+def _concatenated(rels: list) -> Relation:
+    """The rows of ``rels``, one relation's after the other's, as rdflib's
+    ``evalUnion`` gives a UNION's: in the variables of all of them, first
+    seen first, each that a relation lacks unbound in its rows. A conjunct
+    is applied where every relation applied it."""
+    schema = tuple(dict.fromkeys([var for rel in rels for var in rel.schema]))
+    rows: list = []
+    nullable: set = set()
+    for rel in rels:
+        body = relation._rows_of(rel)
+        nullable.update(rel.nullable)
+        if rel.schema == schema:
+            rows.extend(body)
+            continue
+        nullable.update([var for var in schema if var not in rel.schema])
+        index = {var: i for i, var in enumerate(rel.schema)}
+        positions = [index.get(var) for var in schema]
+        rows.extend([tuple([None if i is None else row[i] for i in positions]) for row in body])
+    applied = frozenset.intersection(*[rel.applied for rel in rels])
+    return Relation(schema, None, rows, len(rows), frozenset(nullable), applied=applied)
 
 
 def _solve_left_join(ctx, store, node: algebra.LeftJoin, frame: _Frame) -> Relation:
@@ -1012,4 +1073,5 @@ _SOLVERS: dict[type[Block], Callable[..., Relation]] = {
     algebra.Values: _solve_values,
     algebra.SubSelect: _solve_subselect,
     algebra.Graph: _solve_graph,
+    algebra.Union: _solve_union,
 }
