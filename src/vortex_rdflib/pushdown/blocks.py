@@ -674,13 +674,13 @@ def _joined(
         pushed = frame.pushed.without(left.applied)
         lazy_vars = frozenset(algebra._scoped_vars(node.left, scope)) if node.lazy else frozenset()
         right = _solve_block(ctx, store, p2, frame.side(env=frame.env | lazy_vars, pushed=pushed))
-    right_rows = relation._rows_of(right)
     shared = [v for v in right.schema if v in left.schema]
-    if any(v in left.nullable or v in right.nullable for v in shared):
-        join = relation._compatible_join
-    else:
-        join = relation._join
-    schema, rows = join(left.schema, left_rows, right.schema, right_rows)
+    compatible = any(v in left.nullable or v in right.nullable for v in shared)
+    joined = None if compatible else _joined_on_key_column(left, left_rows, right)
+    if joined is None:
+        join = relation._compatible_join if compatible else relation._join
+        joined = join(left.schema, left_rows, right.schema, relation._rows_of(right))
+    schema, rows = joined
     # A shared variable is unbound in a joined row only where both rows leave it so.
     nullable = frozenset(
         v
@@ -688,6 +688,26 @@ def _joined(
         if v not in shared or (v in left.nullable and v in right.nullable)
     )
     return Relation(schema, None, rows, len(rows), nullable, applied=left.applied | right.applied)
+
+
+def _joined_on_key_column(left: Relation, left_rows, right: Relation):
+    """The left rows joined with a columnar side, such as a pattern matched
+    whole, on the one variable they share, which every row of both binds
+    (:func:`relation._join_key_column`): the joined schema and rows, the
+    pairs found natively. A columnar left side lends its key column. No
+    tuple is made of the side's rows: a side matched whole may hold far
+    more of them than the join makes. ``None`` where the side is no
+    columnar body, its rows still have predicates to pass, or the join is
+    not the kernel's: the row join builds the rows then."""
+    if right.cols is None or right.preds or right.rest or right.weights is not None:
+        return None
+    shared = [v for v in right.schema if v in left.schema]
+    if len(shared) != 1:
+        return None
+    key = None
+    if left.cols is not None and not left.preds:
+        key = relation._native_column(left.cols[left.schema.index(shared[0])])
+    return relation._join_key_column(left.schema, left_rows, right.schema, right.cols, key)
 
 
 def _solve_union(ctx, store, node: algebra.Union, frame: _Frame) -> Relation:
