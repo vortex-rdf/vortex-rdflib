@@ -432,7 +432,9 @@ class _Groups:
     """An aggregate's groups, answered: each of ``merged`` — ``(key, group)``,
     the key's codes of ``key_vars`` in order — with its folded aggregates
     (``folded``, one dict per group, ``res`` to its term, an unbound one left
-    out), the counts its ``cases`` take of it, and the ``samples`` — ``(res,
+    out; a SUM's or an AVG's term the number's term view, whose literal
+    :func:`_solutions` makes, vortex-rdflib#111), the counts its ``cases``
+    take of it, and the ``samples`` — ``(res,
     var)`` — of its keys; ``aliases`` the codes of equal terms. A product's
     groups (:class:`_Pairs`) come with every count but the constant ones
     among their folded aggregates. :func:`_solutions` makes rdflib's
@@ -484,7 +486,9 @@ class _TermCodes:
     """The codes of an aggregate's terms, each term's looked up once
     (``blocks._constant_codes``): a term the dictionary does not hold gets a
     negative code, and one rdflib would not carry as the dictionary's term
-    refuses (``NotImplementedError``)."""
+    refuses (``NotImplementedError``). A computed number, a SUM's or an
+    AVG's term view, is looked up by its literal's spelling without the
+    literal being made (``blocks._number_codes``, vortex-rdflib#111)."""
 
     __slots__ = ("_store", "_codes", "_numbers")
 
@@ -498,7 +502,11 @@ class _TermCodes:
         codes = self._codes
         missing = [t for t in dict.fromkeys(terms) if t is not None and t not in codes]
         if missing:
-            codes.update(zip(missing, blocks._constant_codes(self._store, missing), strict=True))
+            numbers = [t for t in missing if isinstance(t, TermView)]
+            others = [t for t in missing if not isinstance(t, TermView)]
+            store = self._store
+            codes.update(zip(numbers, blocks._number_codes(store, numbers), strict=True))
+            codes.update(zip(others, blocks._constant_codes(store, others), strict=True))
         return [None if t is None else codes[t] for t in terms]
 
     def numbers(self, counts: list[int]) -> list:
@@ -545,8 +553,15 @@ def _answer_codes(ctx, store, part) -> tuple[int, dict]:
 
 def _solutions(ctx, store, groups: _Groups):
     """A solution per group of ``groups``, binding its counts, its folded
-    aggregates and the SAMPLEs of its keys."""
+    aggregates and the SAMPLEs of its keys. Each computed number among the
+    folded terms becomes the literal rdflib makes of it, in place and before
+    rdflib reads a solution: in one pass over the groups, the literals cost
+    less than made one per solution, between rdflib's steps over it."""
     merged, folded, cases = groups.merged, groups.folded, groups.cases
+    for fold_row in folded:
+        for res, term in fold_row.items():
+            if isinstance(term, TermView):
+                fold_row[res] = _number_literal(term)
     samples, key_vars, aliases = groups.samples, groups.key_vars, groups.aliases
     foreign = store._terms().foreign
     key_index = {v: i for i, v in enumerate(key_vars)}
@@ -1039,7 +1054,7 @@ def _sum_kept(fold: _Fold, entries: list, kept: _Kept, groups: list, answers: li
                 total = values.uniform_sum(rank, [kept.select(numbers, m) for m in members])
             if average:
                 total = values.numeric_average(total, group.rows)
-            term = _number_literal(values.number_term(total))
+            term = values.number_term(total)
         else:
             term = _sum(kept.gather(entries, members), average)
         if term is not None:
@@ -1257,11 +1272,14 @@ def _number(view) -> Any:
 
 
 def _views(store, codes: list) -> dict:
-    """The term view of each code of ``codes``, decoded in one batch."""
+    """The term view of each code of ``codes``, decoded in one batch; a
+    computed number's negative code has its view already
+    (``ForeignTerms.views``)."""
     views: dict = {}
     filters.decode_views(store, [c for c in codes if c >= 0], views)
     foreign = store._terms().foreign
-    views.update((c, view_of(foreign[c])) for c in codes if c < 0)
+    kept = foreign.views
+    views.update((c, kept.get(c) or view_of(foreign[c])) for c in codes if c < 0)
     return views
 
 
@@ -1299,9 +1317,10 @@ def _distinct_keys(seq: list, fold: _Fold, aliases: dict, results: dict) -> list
     return keys
 
 
-def _sum(entries: list, average: bool) -> Literal | None:
-    """SUM, or AVG, of a group's values (:class:`_Fold`): ``None`` for an
-    error."""
+def _sum(entries: list, average: bool) -> TermView | Literal | None:
+    """SUM, or AVG, of a group's values (:class:`_Fold`): the number's term
+    view (``values.number_term``), whose literal is made only for a
+    solution (vortex-rdflib#111), or ``None`` for an error."""
     terms = [entry for entry in entries if entry is not values.ERROR]
     if average and not terms:
         return _ZERO
@@ -1310,7 +1329,7 @@ def _sum(entries: list, average: bool) -> Literal | None:
     total = values.numeric_sum(terms)
     if average:
         total = values.numeric_average(total, len(terms))
-    return _number_literal(values.number_term(total))
+    return values.number_term(total)
 
 
 def _extremum(seq: list, table: dict, fold: _Fold):
