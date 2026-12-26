@@ -11,9 +11,10 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from rdflib.plugins.sparql.evaluate import evalPart
-from rdflib.term import BNode, URIRef
+from rdflib.term import BNode, Literal, URIRef
 
 from .. import boundary, filters, query_scope, trace
+from ..filters import values
 from ..nodes import var_like
 from ..terms import BLANK, IRI, canonical_spelling, unparseable_iri
 from . import algebra, bgp, matching, planner, probes, relation, solutions
@@ -243,6 +244,32 @@ def _constant_codes(store, terms: list) -> list:
         # rdflib's parser left unnormalized, "042"^^xsd:integer), the two are
         # observably different rows, so the query is left to rdflib.
         if store._decode_term(code) != term:
+            raise NotImplementedError
+        codes.append(code)
+    return codes
+
+
+def _number_codes(store, numbers: list) -> list:
+    """The codes of computed numbers (``filters.values.number_term``), as
+    :func:`_constant_codes` gives the literals rdflib makes of them, without
+    making the literals the dictionary lacks (vortex-rdflib#111). One
+    ``encode_many`` looks up every number's spelling, its literal's
+    (``values.written_spelling``); a number it misses gets the negative code
+    its literal would get, with the literal's term view
+    (``store._number_code``). A number the dictionary holds gets its stored
+    term's code, and where that term is not the literal, as
+    :func:`_constant_codes` has it, the query is left to rdflib."""
+    if not numbers:
+        return []
+    written = [values.written_number(number) for number in numbers]
+    found = boundary.codes_of(store, [values.written_spelling(view) for view in written])
+    store._prime_decode_cache([code for code in found if code is not None])
+    codes = []
+    for view, code in zip(written, found, strict=True):
+        if code is None:
+            codes.append(store._number_code(view))
+            continue
+        if store._decode_term(code) != Literal(view.lex, datatype=view.dt):
             raise NotImplementedError
         codes.append(code)
     return codes

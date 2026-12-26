@@ -19,6 +19,7 @@ from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Context, Decimal, InvalidOpera
 from fractions import Fraction
 from typing import NamedTuple
 
+import rdflib
 from rdflib.plugins.sparql.datatypes import XSD_DTs
 from rdflib.plugins.sparql.parserutils import CompValue
 from rdflib.plugins.sparql.sparql import SPARQLError
@@ -523,6 +524,8 @@ def _float_spelling(value: float, single: bool) -> str:
 
 #: The datatype of an arithmetic result of each rank.
 _RANK_TYPE = (_XSD_INTEGER, _DECIMAL, FLOAT, _DOUBLE)
+#: The datatypes of an arithmetic result's literal.
+RESULT_TYPES = frozenset(_RANK_TYPE)
 
 
 def _number_spelling(operand: tuple) -> str:
@@ -561,6 +564,45 @@ def number_term(operand: tuple) -> TermView:
     wider one, its lexical form the one rdflib writes for that value, where
     the specification leaves the form open."""
     return _NumberView(operand)
+
+
+def written_number(number: TermView) -> TermView:
+    """The term view of the literal rdflib makes of a computed number
+    (:func:`number_term`), ``Literal(lex, datatype=dt)``, built without the
+    literal, which a query that only compares the number never needs
+    (vortex-rdflib#111). rdflib normalizes the lexical form of a float or a
+    double it makes to Python's spelling of the double the form reads as:
+    "9.25e+03" to "9250.0", and "INF" to "inf", which no XML Schema float
+    spells, so the literal is no number. The view keeps the number its
+    lexical form reads as (``TermView.operand``), the one a parse of it
+    gives: a float's from the double its spelling reads as, rounded to the
+    nearest float (:func:`_nearest_single`), an integer's as it is."""
+    lex, dt, operand = number.lex, number.dt, number.operand
+    assert isinstance(operand, tuple) and dt is not None, "a computed number is typed and known"
+    rank = operand[0]
+    if rank >= _FLOAT_RANK and rdflib.NORMALIZE_LITERALS:
+        double = float(lex)
+        lex = repr(double)
+        if math.isinf(double) or math.isnan(double):
+            operand = None
+        elif rank == _FLOAT_RANK:
+            operand = rank, _nearest_single(double, lambda: Decimal(lex))
+        else:
+            operand = rank, double
+    elif rank != _INTEGER_RANK:
+        # A decimal, and a float or a double rdflib leaves as it is spelled.
+        value = _parsed_number(dt, lex)
+        operand = None if value is None else (rank, value)
+    view = TermView(LITERAL, lex, dt)
+    view.operand = operand
+    return view
+
+
+def written_spelling(written: TermView) -> str:
+    """The spelling the dictionary would hold a written number's literal
+    by (:func:`written_number`), as ``terms.canonical_spelling`` spells the
+    literal: a number's lexical form holds nothing the store escapes."""
+    return f'"{written.lex}"^^<{written.dt}>'
 
 
 # --- dateTime and date: XML Schema's partial order -------------------------

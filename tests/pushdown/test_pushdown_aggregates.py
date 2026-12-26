@@ -6,6 +6,8 @@ values other than numbers is rdflib's own fold of the group's rows, and the
 aggregates the route does not take stay with rdflib."""
 
 from array import array
+from collections.abc import Generator
+from contextlib import contextmanager
 from decimal import Decimal
 
 import pyoxigraph
@@ -602,27 +604,14 @@ def test_a_filter_reads_the_values_its_average_read(tmp_path, monkeypatch):
     spelling; and it keeps each average's number, reading it once, not once
     per row. The query decodes each price once, for the AVG, which reads its
     number from the spelling without a term view (vortex-rdflib#94), and
-    parses each price and each average once. The answer is Oxigraph's."""
-    usd = "http://ex.org/USD"
-    lines, prices = [], []
-    for i in range(60):
-        offer, product = f"<{EX}o{i}>", f"<{EX}p{i % 7}>"
-        price = f"{(i * 7919) % 4000 / 4:.2f}"
-        prices.append(price)
-        lines.append(f"{offer} <{EX}product> {product} .\n")
-        lines.append(f'{offer} <{EX}price> "{price}"^^<{usd}> .\n')
-    average = (
-        "SELECT ?product (AVG(xsd:float(xsd:string(?price))) AS ?avg) "
-        "WHERE { ?offer ex:product ?product ; ex:price ?price } GROUP BY ?product"
-    )
-    sparql = (
-        "SELECT ?product (COUNT(?offer) AS ?below) WHERE { "
-        f"?offer ex:product ?product ; ex:price ?price {{ {average} }} "
-        "FILTER(xsd:float(xsd:string(?price)) < ?avg) } GROUP BY ?product"
-    )
+    parses each price once. An average keeps its number with its code, so
+    the FILTER parses none (vortex-rdflib#111). The answer is Oxigraph's."""
+    lines, prices = _bsbm_offers()
     graph = _graph(tmp_path, lines)
     register_sparql_pushdown()
-    averages = {str(avg) for _, avg in run(graph, PREFIXES + average)}
+    averages = {str(avg) for _, avg in run(graph, PREFIXES + _BSBM_AVERAGE)}
+    assert averages
+    sparql = _BSBM_Q8
     parsed: list = []
     original = values._parsed_number
     monkeypatch.setattr(
@@ -632,14 +621,205 @@ def test_a_filter_reads_the_values_its_average_read(tmp_path, monkeypatch):
     read = filters.parse_spelling
     monkeypatch.setattr(filters, "parse_spelling", lambda s: spelled.append(s) or read(s))
     rows = run(graph, PREFIXES + sparql)
-    assert sorted(parsed) == sorted([*set(prices), *averages])
+    assert sorted(parsed) == sorted(set(prices))
     assert spelled == []
+    assert {str(product): int(below) for product, below in rows} == _oxigraph_counts(lines, sparql)
+
+
+#: BSBM's prices, as BSBM writes them: a number typed with a currency.
+_USD = f"{EX}USD"
+
+#: BSBM BI Q8's sub-SELECT: each product's average price, a float.
+_BSBM_AVERAGE = (
+    "SELECT ?product (AVG(xsd:float(xsd:string(?price))) AS ?avg) "
+    "WHERE { ?offer ex:product ?product ; ex:price ?price } GROUP BY ?product"
+)
+
+#: BSBM BI Q8's shape: each product's offers cheaper than its average price,
+#: which only the FILTER reads.
+_BSBM_Q8 = (
+    "SELECT ?product (COUNT(?offer) AS ?below) WHERE { "
+    f"?offer ex:product ?product ; ex:price ?price {{ {_BSBM_AVERAGE} }} "
+    "FILTER(xsd:float(xsd:string(?price)) < ?avg) } GROUP BY ?product"
+)
+
+
+def _bsbm_offers(count: int = 60, products: int = 7) -> tuple[list[str], list[str]]:
+    """``count`` offers of ``products`` products, each with a price in
+    dollars: the N-Triples lines and the prices."""
+    lines, prices = [], []
+    for i in range(count):
+        offer, product = f"<{EX}o{i}>", f"<{EX}p{i % products}>"
+        price = f"{(i * 7919) % 4000 / 4:.2f}"
+        prices.append(price)
+        lines.append(f"{offer} <{EX}product> {product} .\n")
+        lines.append(f'{offer} <{EX}price> "{price}"^^<{_USD}> .\n')
+    return lines, prices
+
+
+def _oxigraph_counts(lines: list[str], sparql: str) -> dict[str, int]:
+    """Oxigraph's answer to a query of products and a count, per product."""
     store = pyoxigraph.Store()
     store.load("".join(lines).encode(), pyoxigraph.RdfFormat.N_TRIPLES)
     solutions = store.query(PREFIXES + sparql)
     assert isinstance(solutions, pyoxigraph.QuerySolutions)
-    theirs = {s["product"].value: int(s["below"].value) for s in solutions}
+    return {s["product"].value: int(s["below"].value) for s in solutions}
+
+
+@contextmanager
+def _floats_made(monkeypatch) -> Generator[list[str]]:
+    """The lexical forms of the rdflib literals typed ``xsd:float`` made
+    while the block runs, whoever makes them."""
+    made: list[str] = []
+    original = Literal.__new__
+
+    def new(cls, lexical_or_value, lang=None, datatype=None, normalize=None):
+        if datatype is not None and str(datatype) == str(XSD.float):
+            made.append(str(lexical_or_value))
+        return original(cls, lexical_or_value, lang, datatype, normalize)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Literal, "__new__", new)
+        yield made
+
+
+def test_an_average_only_a_filter_reads_is_kept_as_its_number(tmp_path, monkeypatch):
+    """BSBM BI Q8 (vortex-rdflib#111): the sub-SELECT's averages are read
+    only by the FILTER and never written out. Each keeps its number with
+    its code: no rdflib literal is made of it, its spelling is looked up in
+    the dictionary without one, and the FILTER reads its number without
+    parsing it. The answer is Oxigraph's."""
+    lines, _ = _bsbm_offers()
+    graph = _graph(tmp_path, lines)
+    register_sparql_pushdown()
+    averages = {str(avg) for _, avg in run(graph, PREFIXES + _BSBM_AVERAGE)}
+    parsed: list = []
+    original = values._parsed_number
+    monkeypatch.setattr(
+        values, "_parsed_number", lambda dt, lex: parsed.append(lex) or original(dt, lex)
+    )
+    with _floats_made(monkeypatch) as made:
+        rows = run(graph, PREFIXES + _BSBM_Q8)
+    assert made == []
+    assert averages.isdisjoint(parsed)
+    assert {str(product): int(below) for product, below in rows} == _oxigraph_counts(
+        lines, _BSBM_Q8
+    )
+
+
+def test_a_having_reads_its_averages_as_numbers(tmp_path, monkeypatch):
+    """A sub-SELECT's HAVING over an average, decided over the codes of its
+    groups (vortex-rdflib#93), reads each average as the number it keeps
+    with its code: no rdflib literal is made of it and none is parsed
+    (vortex-rdflib#111). The answer is Oxigraph's."""
+    lines, _ = _bsbm_offers()
+    graph = _graph(tmp_path, lines)
+    sparql = (
+        "SELECT ?product (COUNT(?offer) AS ?below) WHERE { ?offer ex:product ?product "
+        "{ SELECT ?product WHERE { ?o ex:product ?product ; ex:price ?price } GROUP BY ?product "
+        "HAVING (AVG(xsd:float(xsd:string(?price))) > 550) } } GROUP BY ?product"
+    )
+    register_sparql_pushdown()
+    averages = {str(avg) for _, avg in run(graph, PREFIXES + _BSBM_AVERAGE)}
+    parsed: list = []
+    original = values._parsed_number
+    monkeypatch.setattr(
+        values, "_parsed_number", lambda dt, lex: parsed.append(lex) or original(dt, lex)
+    )
+    with _floats_made(monkeypatch) as made:
+        rows = run(graph, PREFIXES + sparql)
+    assert made == []
+    assert averages.isdisjoint(parsed)
+    theirs = _oxigraph_counts(lines, sparql)
+    assert 0 < len(theirs) < 7
     assert {str(product): int(below) for product, below in rows} == theirs
+
+
+#: Groups whose sums and averages rdflib writes otherwise than the number's
+#: shortest spelling: an average whose shortest float spelling has an
+#: exponent (``"9.25e+03"``, which rdflib writes ``"9250.0"``), a float sum
+#: past the float range (``"INF"``, written ``"inf"``), a double, a
+#: decimal average and an integer sum.
+WRITTEN = {
+    "g0": [typed("9250", "float"), typed("9250", "float")],
+    "g1": [typed("3e38", "float"), typed("3e38", "float")],
+    "g2": [typed("0.1", "double"), typed("0.2", "double")],
+    "g3": [typed("1", "integer"), typed("2", "integer")],
+}
+
+
+def test_an_aggregate_s_number_is_written_as_rdflib_writes_its_literal(tmp_path):
+    """A sub-SELECT's sums and averages, kept as codes and joined, are
+    written out as the literals rdflib makes of them, the terms the
+    aggregate alone answers: a number given its code without its literal
+    (vortex-rdflib#111) has it made, as rdflib writes it, once a solution
+    holds it."""
+    lines = []
+    for group, held in WRITTEN.items():
+        for i, value in enumerate(held):
+            lines.append(f"<{EX}{group}s{i}> <{EX}p> {value} .\n")
+            lines.append(f"<{EX}{group}s{i}> <{EX}g> <{EX}{group}> .\n")
+        lines.append(f'<{EX}{group}> <{EX}label> "{group}" .\n')
+    graph = _graph(tmp_path, lines)
+    register_sparql_pushdown()
+    aggregate = (
+        "SELECT ?g (SUM(?v) AS ?sum) (AVG(?v) AS ?avg) WHERE { ?s ex:p ?v ; ex:g ?g } GROUP BY ?g"
+    )
+    alone = run(graph, PREFIXES + aggregate)
+    joined = run(
+        graph, PREFIXES + f"SELECT ?g ?sum ?avg WHERE {{ {{ {aggregate} }} ?g ex:label ?l }}"
+    )
+    assert joined == alone
+    written = {str(g)[len(EX) :]: (total, average) for g, total, average in joined}
+    assert written["g0"][1] == Literal("9250.0", datatype=XSD.float)
+    assert str(written["g0"][1]) == "9250.0"
+    assert str(written["g1"][0]) == str(written["g1"][1]) == "inf"
+    assert written["g2"][0] == Literal(repr(0.1 + 0.2), datatype=XSD.double)
+    assert written["g3"] == (Literal(3), Literal("1.5", datatype=XSD.decimal))
+
+
+@pytest.mark.parametrize(
+    "joined",
+    [
+        # A literal of the file equal to an average: its dictionary code.
+        "?x ex:same ?avg",
+        # Query constants the file lacks: their codes, the query's own.
+        'VALUES ?avg { "3.5"^^xsd:decimal "9250.0"^^xsd:float }',
+    ],
+)
+@pytest.mark.parametrize("first", [True, False], ids=["joined first", "joined last"])
+def test_an_aggregate_s_number_joins_the_terms_equal_to_it(tmp_path, joined, first):
+    """A sub-SELECT's average, given its code by its spelling without its
+    literal (vortex-rdflib#111), has the code of every term equal to that
+    literal: a term of the file, or a constant of the query, whichever is
+    coded first. The answer is Oxigraph's."""
+    held_by = {
+        "p1": [typed("2", "integer"), typed("3", "integer")],  # 2.5, which the file holds
+        "p2": [typed("3", "integer"), typed("4", "integer")],  # 3.5
+        "p3": [typed("9250", "float"), typed("9250", "float")],  # "9250.0"
+        "p4": [typed("1", "integer"), typed("1", "integer")],  # 1.0, joined by nothing
+    }
+    lines = [f'<{EX}x> <{EX}same> "2.5"^^<{XSD}decimal> .\n']
+    for product, held in held_by.items():
+        for i, value in enumerate(held):
+            lines.append(f"<{EX}{product}o{i}> <{EX}product> <{EX}{product}> .\n")
+            lines.append(f"<{EX}{product}o{i}> <{EX}n> {value} .\n")
+    average = (
+        "{ SELECT ?product (AVG(?n) AS ?avg) WHERE { ?o ex:product ?product ; ex:n ?n } "
+        "GROUP BY ?product }"
+    )
+    body = f"{joined} {average}" if first else f"{average} {joined}"
+    sparql = f"SELECT ?product WHERE {{ {body} }}"
+    graph = _graph(tmp_path, lines)
+    register_sparql_pushdown()
+    rows = run(graph, PREFIXES + sparql)
+    store = pyoxigraph.Store()
+    store.load("".join(lines).encode(), pyoxigraph.RdfFormat.N_TRIPLES)
+    solutions = store.query(PREFIXES + sparql)
+    assert isinstance(solutions, pyoxigraph.QuerySolutions)
+    theirs = sorted(s["product"].value for s in solutions)
+    assert theirs
+    assert sorted(str(product) for (product,) in rows) == theirs
 
 
 #: Terms a cast of a string reads, three groups round robin: a group of

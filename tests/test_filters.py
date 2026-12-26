@@ -12,6 +12,7 @@ from decimal import Decimal, localcontext
 from fractions import Fraction
 
 import pytest
+import rdflib
 from rdflib import Graph
 from rdflib.term import Literal, URIRef, Variable
 from tests.corpus import SPELLINGS
@@ -19,7 +20,17 @@ from tests.oracle import bound_value, departs, spec_answer
 from tests.support import V, W, file_codes, filter_expr, store_file, typed
 
 from vortex_rdflib import VortexRdflibStore, filters
-from vortex_rdflib.terms import BLANK, IRI, LITERAL, KindRanges, TermView, parse_spelling
+from vortex_rdflib.terms import (
+    BLANK,
+    IRI,
+    LITERAL,
+    UNREAD,
+    KindRanges,
+    TermView,
+    canonical_spelling,
+    parse_spelling,
+    view_of,
+)
 
 XSD = "http://www.w3.org/2001/XMLSchema#"
 
@@ -792,6 +803,60 @@ def test_exact_sums_of_integers():
     sums = values.ExactSums(rank, [5, None, -2, 10])
     assert sums.join([sums.every()]) == (rank, 13)
     assert sums.join([sums.without([0, 1]), sums.only([3])]) == (rank, 18)
+
+
+def _computed_numbers() -> list[tuple]:
+    """Numbers of every rank a sum, an average or a cast computes: integers;
+    decimals of several exponents, a 28-digit quotient among them; every
+    float the float numerals read as (halfway points, the edges of the
+    range, infinity), averages whose shortest spelling has an exponent, and
+    the special values; doubles, the special values among them."""
+    values = filters.values
+    integer, decimal, single, double = range(4)
+    floats = {values._parsed_number(XSD + "float", text) for text in FLOAT_NUMERALS}
+    floats |= {9250.0, 1e20, 0.1 + 0.2, -0.0, -math.inf, math.nan, values._single(16777217.5)}
+    floats |= {values._single(1.4e-45), values._single(3.4028235e38)}
+    return [
+        *((integer, n) for n in (0, -5, 7, 10**30)),
+        *(
+            (decimal, Decimal(text))
+            for text in ("2.5", "2.50", "-0.0", "0E-28", "100", "1E+2", "-12.0625")
+        ),
+        values.numeric_average((integer, 10), 3),
+        values.numeric_average((integer, 5), 2),
+        *((single, values._single(value)) for value in sorted(floats, key=repr)),
+        values.numeric_average((single, values._single(3e38) * 2), 2),
+        *(
+            (double, value)
+            for value in (0.1 + 0.2, 1e16, 1e300, 5e-324, -0.0, 9250.0, math.inf, math.nan)
+        ),
+    ]
+
+
+@pytest.mark.parametrize("normalize", [True, False], ids=["normalized", "as spelled"])
+def test_a_number_s_written_view_is_the_view_of_the_literal_rdflib_makes(normalize, monkeypatch):
+    """A computed number's literal is made only where a solution holds it
+    (vortex-rdflib#111); until then its term view stands for it: the view
+    of ``Literal(lex, datatype=dt)``, which rdflib writes otherwise for a
+    float or a double ("9.25e+03" as "9250.0", "INF" as "inf") unless
+    ``rdflib.NORMALIZE_LITERALS`` is off, with the number that literal reads
+    as already known, the very one a parse of it gives."""
+    monkeypatch.setattr(rdflib, "NORMALIZE_LITERALS", normalize)
+    values = filters.values
+    for operand in _computed_numbers():
+        number = values.number_term(operand)
+        literal = Literal(number.lex, datatype=number.dt)
+        made = view_of(literal)
+        written = values.written_number(number)
+        assert (written.kind, written.lex, written.dt, written.lang) == (
+            made.kind,
+            made.lex,
+            made.dt,
+            made.lang,
+        ), operand
+        assert written.operand is not UNREAD, operand
+        assert repr(written.operand) == repr(values.numeric_operand(made)), operand
+        assert values.written_spelling(written) == canonical_spelling(literal), operand
 
 
 #: Casts whose value rdflib's evaluator agrees on. The specification leaves
