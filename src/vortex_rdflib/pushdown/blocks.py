@@ -473,9 +473,9 @@ def _shared_equalities(ctx, store, node: Block, sides, scope) -> tuple[Block, tu
     The shared variable answers alike (vortex-rdflib#72) where:
 
     - the body is a FILTER over a BGP directly inside the EXISTS, where it
-      sees every binding of the row (rdflib joins the BGP to an empty one,
-      :func:`_nonempty_side`), and the BGP binds ``?inner`` in each of its
-      solutions;
+      sees every binding of the row (the join to an empty BGP rdflib leaves
+      between them is not in the block, :func:`algebra.block`), and the BGP
+      binds ``?inner`` in each of its solutions;
     - ``?outer`` is a side's variable, bound in each of its rows, that the
       BGP does not name and no ``GRAPH`` binds;
     - ``?inner`` is no side's variable nor the context's, and no other
@@ -486,7 +486,7 @@ def _shared_equalities(ctx, store, node: Block, sides, scope) -> tuple[Block, tu
       (``1 = 1.0``); ``sameTerm`` compares terms always."""
     if not isinstance(node, algebra.Filter) or node.kept is not None:
         return node, ()
-    bgp = _nonempty_side(node.inner)
+    bgp = node.inner
     if not isinstance(bgp, algebra.Bgp):
         return node, ()
     where = {var: side for side in sides for var in side[0].schema}
@@ -531,20 +531,6 @@ def _shared_equalities(ctx, store, node: Block, sides, scope) -> tuple[Block, tu
                 rewritten.vars, rewritten.bound_vars, frozenset(), conjuncts[k], None, rewritten
             )
     return rewritten, tuple(sorted(renames.items()))
-
-
-def _nonempty_side(node: Block) -> Block:
-    """``node`` without the joins to an empty BGP, which yields one empty
-    solution, rdflib puts around a group it does not simplify — an EXISTS
-    body's (:func:`algebra._unwrap_empty_joins`)."""
-    while isinstance(node, algebra.Join):
-        if isinstance(node.left, algebra.Bgp) and not node.left.triples:
-            node = node.right
-        elif isinstance(node.right, algebra.Bgp) and not node.right.triples:
-            node = node.left
-        else:
-            break
-    return node
 
 
 def _binds_terms(store, rel: Relation, rows: list, var, any_kind: bool) -> bool:

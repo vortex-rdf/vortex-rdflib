@@ -275,7 +275,9 @@ def block(node, every_row: bool = False) -> Block:
     anything it does not — the capability check, made eagerly, before
     anything is matched. Where ``every_row`` says every row is read — under
     an aggregate — a UNION is a block (:class:`Union`), and so is a
-    sub-SELECT alone, as the table of its solutions (:class:`SubSelect`)."""
+    sub-SELECT alone, as the table of its solutions (:class:`SubSelect`). A
+    join to an empty BGP, which yields one empty solution, is its other
+    side's block."""
     name = getattr(node, "name", None)
     if name == "BGP":
         triples = tuple(field(node, "triples"))
@@ -310,6 +312,12 @@ def block(node, every_row: bool = False) -> Block:
         raise NotImplementedError
     if every_row and is_subselect(node):
         return _side(node, every_row)
+    if name == "Join" and (other := _unwrap_empty_joins(node)) is not node:
+        # One empty solution joins every solution unchanged: the joins to an
+        # empty BGP rdflib leaves around each group of an EXISTS body, which
+        # its simplify never reaches (vortex-rdflib#120), are their other
+        # side's block — that side's columns are not crossed with ``()``.
+        return _side(other, every_row)
     if name in ("Join", "LeftJoin", "Minus", "Union"):
         left, right = _side(field(node, "p1"), every_row), _side(field(node, "p2"), every_row)
         mentioned = _merged(left.vars, right.vars)
