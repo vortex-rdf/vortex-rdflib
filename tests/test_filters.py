@@ -282,6 +282,47 @@ def test_a_literal_is_parsed_once_however_often_it_is_compared(monkeypatch):
     assert parsed == ["2.5", "5.5", "x"]
 
 
+@pytest.mark.parametrize(
+    "datatype, low, high, inside, after, ill_typed",
+    [
+        ("date", "2008-04-26", "2008-05-24", "2008-05-01", "2008-06-01", "2008-02-30"),
+        (
+            "dateTime",
+            "2008-04-26T00:00:00Z",
+            "2008-05-24T00:00:00Z",
+            "2008-05-01T12:30:00Z",
+            "2008-06-01T08:00:00Z",
+            "2008-02-30T00:00:00Z",
+        ),
+    ],
+)
+def test_a_date_is_parsed_once_however_often_it_is_compared(
+    monkeypatch, datatype, low, high, inside, after, ill_typed
+):
+    """A term view keeps the value a date or a dateTime compares as, as it
+    keeps a number's (vortex-rdflib#112): a stored date a FILTER's range
+    compares twice on each of many rows, and each of its constants, are each
+    parsed once, an ill-typed one too."""
+    parsed: list = []
+    values = filters.values
+    for dt in (values._XSD_DATE, values._XSD_DATETIME):
+        space, read = values._SPACES[dt]
+        monkeypatch.setitem(
+            values._SPACES,
+            dt,
+            (space, lambda view, read=read: parsed.append(view.lex) or read(view)),
+        )
+    predicate = filters.compiler.compile_fast(
+        filter_expr(f'?v >= "{low}"^^xsd:{datatype} && ?v < "{high}"^^xsd:{datatype}'),
+        (V,),
+        {},
+    )
+    assert predicate is not None
+    rows = [(parse_spelling(typed(lex, datatype)),) for lex in (inside, after, ill_typed)]
+    assert [predicate(row) for row in rows for _ in range(3)] == [True] * 3 + [False] * 6
+    assert sorted(parsed) == sorted([low, high, inside, after, ill_typed])
+
+
 #: Comparisons of two operands of one variable each, which a FILTER over
 #: rows decides by value (:func:`filters.filter_rows`): every operator, an
 #: operand computed from one variable on either side, and BSBM BI Q8's

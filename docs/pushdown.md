@@ -39,7 +39,7 @@ feature, and where in the code each step happens.
 | &nbsp;&nbsp;[`values.py`](../src/vortex_rdflib/filters/values.py) | SPARQL 1.1's value semantics over parsed spellings: numbers and their arithmetic, equality, order, truth, `REGEX`; |
 | &nbsp;&nbsp;[`compiler.py`](../src/vortex_rdflib/filters/compiler.py) | the fast route, a whitelist of shapes compiled to a predicate over parsed spellings; |
 | &nbsp;&nbsp;[`native.py`](../src/vortex_rdflib/filters/native.py) | the shapes vortex-rdf decides: recognized, pushed into a match as keeps, or evaluated over the codes a query produced. |
-| [`query_scope.py`](../src/vortex_rdflib/query_scope.py) | What a query learns about terms — decoded terms, alias classes, the codes of constants outside the dictionary — kept for that query alone, with its cancel token and its trace. |
+| [`query_scope.py`](../src/vortex_rdflib/query_scope.py) | What a query learns about terms — decoded terms, alias classes, the codes of constants outside the dictionary — kept for that query alone, with its cancel token and its trace; a query run during another's evaluation has a scope of its own. |
 | [`trace.py`](../src/vortex_rdflib/trace.py) | The query trace (`VORTEX_RDF_TRACE_QUERY=1`): one per query, kept on its scope, and a native keep and a batch probe as its JSON. |
 | [`boundary.py`](../src/vortex_rdflib/boundary.py) | Every call into vortex-rdf's store and term dictionary: the query's cancel token by one policy, the trace's native events and the work counters, and the bare handles when nothing observes. |
 | [`nodes.py`](../src/vortex_rdflib/nodes.py) | rdflib's query nodes and terms, read as rdflib answers them without its slow paths: a node's field as the dict item it is, a term told by its exact class. |
@@ -73,17 +73,17 @@ every supported subtree below them.
 
 **One scope per query.** rdflib offers the hook the query node itself first.
 The hook opens the query's scope there
-([`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L105)) and hands the node
+([`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L106)) and hands the node
 back to rdflib's `evalPart`, so every node below runs inside it. With a scope
 current, the hook answers a node only through a handler: `AskQuery` has one,
 `SelectQuery` none, so rdflib evaluates it. A lazy result keeps the scope
 current around each of its steps
-([`_scoped_iterator`](../src/vortex_rdflib/pushdown/hook.py#L174)). See
+([`_scoped_iterator`](../src/vortex_rdflib/pushdown/hook.py#L185)). See
 [Caches and lifetimes](#caches-and-lifetimes).
 
 | Algebra node | Handler |
 | --- | --- |
-| `SelectQuery`, `AskQuery`, `ConstructQuery`, `DescribeQuery`, offered first, with no scope current | [`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L105): opens the query's scope, then hands the node back to rdflib's `evalPart`, which offers it again |
+| `SelectQuery`, `AskQuery`, `ConstructQuery`, `DescribeQuery`, offered first, with no scope current | [`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L106): opens the query's scope, then hands the node back to rdflib's `evalPart`, which offers it again |
 | `BGP`, `Filter`, `LeftJoin`, `Minus`, `Graph` | [`_eval_block_node`](../src/vortex_rdflib/pushdown/blocks.py#L26) |
 | `Join` | [`_eval_join`](../src/vortex_rdflib/pushdown/solution_joins.py#L52): a block, else the join of its sides' solutions |
 | `ToMultiSet` | [`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L53): a `VALUES` table as a block, a sub-SELECT from its solutions |
@@ -141,13 +141,13 @@ dictionary.
   with the attributes those set; every other spelling reaches the
   constructors split once. At import, a fixed sample is built both ways, and
   if any term differs the constructors build every term
-  ([`_term_builder`](../src/vortex_rdflib/terms.py#L543)).
+  ([`_term_builder`](../src/vortex_rdflib/terms.py#L547)).
 
 Codes follow the byte order of the term spellings, so each kind of term fills
 one contiguous range of codes: first the default graph's empty name, then
 literals (`"…`), then IRIs (`<…>`), then blank nodes (`_:…`). Asking whether a
 code is an IRI is a range check, with no decoding
-([`KindRanges`](../src/vortex_rdflib/terms.py#L321), read once per open file:
+([`KindRanges`](../src/vortex_rdflib/terms.py#L325), read once per open file:
 [`Codes.kind_ranges`](../src/vortex_rdflib/open_file.py#L48)).
 
 Much of the integer work runs inside vortex-rdf ("natively") instead of in
@@ -415,7 +415,7 @@ as it answers a term the dictionary lacks
 ([`code_of`](../src/vortex_rdflib/boundary.py#L109)). Where there is no
 lookup — a store that reads no codes, and `Store.triples()` — a common
 spelling is decided locally
-([`spelling_verdict`](../src/vortex_rdflib/terms.py#L277)), an ASCII one
+([`spelling_verdict`](../src/vortex_rdflib/terms.py#L281)), an ASCII one
 against forms of ASCII alone, which scan faster; any other by vortex-rdf's
 own parser, once per pattern
 ([`any_refused`](../src/vortex_rdflib/boundary.py#L141)); `Store.triples()`
@@ -794,7 +794,7 @@ It has two routes
 
 - **Fast route.** [`compile_fast`](../src/vortex_rdflib/filters/compiler.py#L525)
   compiles a known set of expression shapes into a Python function that reads
-  the term's spelling ([`parse_spelling`](../src/vortex_rdflib/terms.py#L102))
+  the term's spelling ([`parse_spelling`](../src/vortex_rdflib/terms.py#L106))
   instead of building an rdflib term. It covers comparisons, `IN`/`NOT IN`,
   `sameTerm`, `datatype`, `lang`, `langMatches`, `isIRI`/`isBlank`/`isLiteral`,
   `isNumeric`, `bound`, `str`, `regex`, `strstarts`,
@@ -824,7 +824,7 @@ and `STR` and `sameTerm` of a sum agree with rdflib's.
 
 The seven XSD casts rdflib's evaluator registers, `xsd:string`, `xsd:float`,
 `xsd:double`, `xsd:decimal`, `xsd:integer`, `xsd:boolean` and `xsd:dateTime`
-(§17.5), are XPath's casts ([`cast`](../src/vortex_rdflib/filters/values.py#L910)).
+(§17.5), are XPath's casts ([`cast`](../src/vortex_rdflib/filters/values.py#L919)).
 That holds while rdflib's own cast (`default_cast`) is the function registered
 under the IRI: a function an application registers there instead keeps the
 generic route, which calls it.
@@ -852,11 +852,16 @@ A cast's lexical form is the one rdflib writes for its value, as for a sum,
 except for an `xsd:dateTime`, which keeps its operand's (rdflib writes Python's
 `isoformat`, `+00:00` for `Z`).
 
-A term view keeps the number its lexical form reads as, once something has
-read it (`TermView.operand`,
-[`numeric_operand`](../src/vortex_rdflib/filters/values.py#L248)). A stored
-literal a conjunct compares on many rows, whose view is parsed once per code,
-and the conjunct's own constant, are parsed once. A plain numeral, digits with
+A term view keeps the number its lexical form reads as, and the value it
+compares as, a date's and a dateTime's among them, once something has read
+them (`TermView.operand`,
+[`numeric_operand`](../src/vortex_rdflib/filters/values.py#L248), and
+`TermView.compared`,
+[`literal_value`](../src/vortex_rdflib/filters/values.py#L701),
+vortex-rdflib#112). A stored literal a conjunct compares on many rows, whose
+view is parsed once per code, and the conjunct's own constant, are parsed
+once: BSBM BI Q3's date range compares each date twice and parses it once.
+A plain numeral, digits with
 at most one point, is in every float lexical space, so it is read without
 the lexical pattern
 ([`_parsed_number`](../src/vortex_rdflib/filters/values.py#L220)). Its double
@@ -888,7 +893,7 @@ a price, is computed from the code's spelling instead, without its view
 depends only on a literal's lexical form, whatever the literal's datatype or
 tag, or on an IRI's string: the cast reads that text in the target's lexical
 space, as it reads the simple literal `STR` makes
-([`spelled_cast`](../src/vortex_rdflib/filters/values.py#L956)), and a blank
+([`spelled_cast`](../src/vortex_rdflib/filters/values.py#L965)), and a blank
 node has none, an error. A spelling that escapes a character is read from its
 view, which unescapes it. The codes a table lacks are decoded in one batch,
 as spellings ([`operand_values`](../src/vortex_rdflib/filters/__init__.py#L467)).
@@ -898,7 +903,7 @@ A FILTER comparison over rows held in full and a `SUM` or `AVG` that is not
 `xsd:double`, the codes whose string is a plain numeral, digits with at most
 one point, are read to numbers in one batch, with no term view
 ([`operand_numbers`](../src/vortex_rdflib/filters/__init__.py#L489),
-[`SpelledCast.numbers`](../src/vortex_rdflib/filters/values.py#L1013),
+[`SpelledCast.numbers`](../src/vortex_rdflib/filters/values.py#L1022),
 vortex-rdflib#110). Their doubles are parsed together and rounded to single
 precision together. A number is read alone, as one numeral is, only where it
 lies halfway between two floats or past the normal float range. The query
@@ -1718,8 +1723,9 @@ each offer's average would cover that offer's own price alone.
   evaluation — one that calls `RAND`, `BNODE`, `UUID`, `STRUUID` or a
   function other than an XML Schema cast, which an application may have
   registered as anything — is solved again. So is one of a query that such
-  a function runs while another is evaluated: it shares that one's scope,
-  but is an evaluation of its own, over its own store and `initBindings`.
+  a function runs while another is evaluated: that query is an evaluation
+  of its own, over its own store and `initBindings`, with a scope of its own
+  ([Caches and lifetimes](#caches-and-lifetimes)).
   rdflib's contexts of one evaluation share a blank-node map, and the
   solved sub-SELECTs are listed by its id. Each list keeps its map, so no
   later evaluation's map gets that id while the list lives.
@@ -2165,7 +2171,7 @@ a relation, which then joins like any other:
 - All constants are looked up in one `TermDict.encode_many` call
   ([`_constant_codes`](../src/vortex_rdflib/pushdown/blocks.py#L217)), spelled the
   way the dictionary stores terms
-  ([`canonical_spelling`](../src/vortex_rdflib/terms.py#L155)). An IRI of no
+  ([`canonical_spelling`](../src/vortex_rdflib/terms.py#L159)). An IRI of no
   IRI's form is not looked up, and a spelling vortex-rdf's parser refuses
   reads as absent ([`codes_of`](../src/vortex_rdflib/boundary.py#L96)): no file
   holds either.
@@ -2266,11 +2272,20 @@ live in the query's scope, as do the solutions of each sub-SELECT, one set
 per active graph, and the table of each that is a leaf of a block, made in a
 context that binds none of its variables
 ([Sub-SELECTs and joins over solutions](#sub-selects-and-joins-over-solutions)). That scope is a `ContextVar`:
-[`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L105) opens it when rdflib
+[`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L106) opens it when rdflib
 offers the query node, and it stays current around each step of a lazy result
-([`_scoped_iterator`](../src/vortex_rdflib/pushdown/hook.py#L174)). It is dropped
+([`_scoped_iterator`](../src/vortex_rdflib/pushdown/hook.py#L185)). It is dropped
 when the last solution is produced, or when the result is closed or
-garbage-collected. The scope holds the query's cancel token too
+garbage-collected. A query run while another is evaluated, as an
+application's SPARQL function can run one, gets a scope of its own. rdflib's
+contexts of one query evaluation share one blank-node map
+(`QueryContext.bnodes`), which the scope keeps, and the hook opens another
+scope for a node offered with another map
+([`_eval_part`](../src/vortex_rdflib/pushdown/hook.py#L61)). So a prepared query
+run that way under other `initBindings`, or over another store, solves its
+sub-SELECTs again instead of taking the solutions kept for the same algebra
+node (vortex-rdflib#108). It runs under the outer query's cancel token and
+adds its events to that query's trace. The scope holds the query's cancel token too
 (`QueryScope.cancel`), copied from the token current when the query starts, so
 a lazy result keeps the token of the query that made it, and the token goes
 with the scope. `Store.triples()` called outside a query (rdflib's non-SPARQL
@@ -2299,7 +2314,7 @@ vortex-rdf opens a file-backed store memory-mapped.
 | `TermDict.encode` | The terms of every pattern, each once per query ([`_coded`](../src/vortex_rdflib/pushdown/matching.py#L318)). |
 | `TermDict.encode_many` | `VALUES` constants ([`_constant_codes`](../src/vortex_rdflib/pushdown/blocks.py#L217)), the IRIs of an IRI equality or inequality ([`_iri_codes`](../src/vortex_rdflib/filters/native.py#L260)) and the canonical spellings of the typed literals `DISTINCT` and `COUNT` alias ([`_canonical_twins`](../src/vortex_rdflib/pushdown/aliasing.py#L122)). |
 | `TermDict.decode_many` | Decoding results ([`_prime_decode_cache`](../src/vortex_rdflib/store.py#L566)) and the IRIs `ORDER BY` ranks ([`_rank_codes`](../src/vortex_rdflib/pushdown/head.py#L322)). |
-| `TermDict.prefix_range` | The code range of each term kind ([`KindRanges`](../src/vortex_rdflib/terms.py#L321)). |
+| `TermDict.prefix_range` | The code range of each term kind ([`KindRanges`](../src/vortex_rdflib/terms.py#L325)). |
 | `U64Column.distinct`, `value_counts` | `DISTINCT` over one variable and a variable's candidate codes ([`_distinct_codes`](../src/vortex_rdflib/pushdown/relation.py#L370)), `GROUP BY` counts ([`_columnar_groups`](../src/vortex_rdflib/pushdown/aggregate.py#L1072)). |
 | `U64Column.join_indices`, `take` | The columnar join ([`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L461)), which passes the pair budget as `max_pairs=` past the product bound, so the kernel counts the pairs before it builds any; compacting a match to the rows a FILTER keeps ([`_compact_pattern`](../src/vortex_rdflib/pushdown/matching.py#L502)), a group's rows for `COUNT(DISTINCT)`, intersecting keeps ([`intersect_keeps`](../src/vortex_rdflib/filters/native.py#L611)). |
 | `U64Column.join_count` | The pairs of a join of Python rows, counted before it is built ([`_hash_join`](../src/vortex_rdflib/pushdown/relation.py#L431)), and whether a pattern fits when a step is reordered ([`_fits`](../src/vortex_rdflib/pushdown/planner.py#L519)). |
@@ -2582,7 +2597,11 @@ shapes under
   check against rdflib's normalization over generated lexical forms, and the
   alias classes against rdflib's term equality over a generated store.
 - [`tests/test_query_scope.py`](../tests/test_query_scope.py) checks that
-  nothing a query learns outlives it, its cancel token included.
+  nothing a query learns outlives it, its cancel token included. A query run
+  while another is evaluated has a scope of its own: a prepared count run
+  per outer row under other `initBindings`, alone, joined with a pattern or
+  over another store, answers as rdflib does, under the outer query's cancel
+  token and in its trace.
 - [`tests/test_native_contract.py`](../tests/test_native_contract.py) pins the
   vortex-rdf API this package relies on: how stores open, what `filter_codes`
   answers and leaves undecided, how keeps and limits narrow a count, and the

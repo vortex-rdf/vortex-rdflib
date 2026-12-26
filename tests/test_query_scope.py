@@ -10,8 +10,8 @@ import weakref
 
 import pytest
 import rdflib.plugins.sparql.evaluate as rdflib_evaluate
-from rdflib import Graph, URIRef
-from rdflib.plugins.sparql import CUSTOM_EVALS
+from rdflib import Graph, Literal, URIRef, Variable
+from rdflib.plugins.sparql import CUSTOM_EVALS, operators, prepareQuery
 from tests.support import (
     both_ways,
     counting_term_dict,
@@ -19,6 +19,7 @@ from tests.support import (
     is_graph_name_check,
     row_key,
     run,
+    trace_events,
 )
 from vortex_rdf import Cancelled, CancelToken, serialize_rdf
 
@@ -472,3 +473,135 @@ def test_interleaved_queries_keep_their_own_foreign_codes(tmp_path, tracked, mon
     # a1 and b1 share one negative code, a2 and b2 another.
     assert len({term for _, term in given}) == 4 and len({code for code, _ in given}) == 2
     _assert_released(store, before, tracked)
+
+
+def _graph(tmp_path, name: str, lines: list[str]) -> Graph:
+    nt = tmp_path / f"{name}.nt"
+    nt.write_text("".join(lines), encoding="utf-8")
+    out = tmp_path / f"{name}.vortex"
+    serialize_rdf(str(nt), str(out), layout="dictionary")
+    return Graph(store=VortexRdflibStore(str(out)))
+
+
+#: Five offers: p0 has three, p1 two.
+_OFFERS = [
+    f"<http://ex.org/o{i}> <http://ex.org/product> <http://ex.org/p{i % 2}> .\n" for i in range(5)
+]
+#: One offer, of p0.
+_OTHER_OFFERS = ["<http://ex.org/z> <http://ex.org/product> <http://ex.org/p0> .\n"]
+_COUNT = "{ SELECT (COUNT(*) AS ?n) WHERE { ?o <http://ex.org/product> ?p } }"
+#: The offers of ``?p`` counted by a sub-SELECT alone, and by one joined
+#: with a pattern: a table of a block.
+_COUNTS = {
+    "alone": f"SELECT ?n WHERE {{ {_COUNT} }}",
+    "joined": f"SELECT ?n WHERE {{ ?x <http://ex.org/product> ?p . {_COUNT} }}",
+}
+_FUNCTION = URIRef("http://ex.org/offers")
+_PER_PRODUCT = """SELECT ?p ?m WHERE {
+    VALUES ?p { <http://ex.org/p0> <http://ex.org/p1> } BIND(<http://ex.org/offers>() AS ?m) }"""
+
+
+@pytest.mark.parametrize(
+    ("shape", "elsewhere", "answers"),
+    [
+        ("alone", False, {"p0": "3", "p1": "2"}),
+        ("joined", False, {"p0": "3", "p1": "2"}),
+        ("alone", True, {"p0": "3/1", "p1": "2/0"}),
+    ],
+    ids=["sub-select", "block-table", "another-store"],
+)
+def test_a_query_run_inside_another_has_a_scope_of_its_own(tmp_path, shape, elsewhere, answers):
+    """A query an application's function runs while another is evaluated
+    answers as rdflib does: here a prepared count of ``?p``'s offers, run
+    once per outer row with ``initBindings`` binding ``?p``, and then over a
+    second store. Its algebra nodes are the same at every run, and it takes
+    no solutions kept for them by another run or by the outer query's scope
+    (vortex-rdflib#108)."""
+    graph = _graph(tmp_path, "offers", _OFFERS)
+    other = _graph(tmp_path, "other", _OTHER_OFFERS)
+    count = prepareQuery(_COUNTS[shape])
+
+    def counted(target, p):
+        return next(iter(target.query(count, initBindings={"p": p})))[0]
+
+    def offers(expr, ctx):
+        p = ctx[Variable("p")]
+        return (
+            Literal(f"{counted(graph, p)}/{counted(other, p)}") if elsewhere else counted(graph, p)
+        )
+
+    operators.register_custom_function(_FUNCTION, offers, override=True, raw=True)
+    try:
+        with_pushdown, without_pushdown = both_ways(graph, _PER_PRODUCT)
+    finally:
+        operators.unregister_custom_function(_FUNCTION)
+    assert with_pushdown == without_pushdown
+    assert {str(p).rsplit("/", 1)[1]: str(m) for p, m in with_pushdown} == answers
+
+
+def _count_per_product(graph, count) -> list:
+    """``_PER_PRODUCT``'s answer, its function counting ``?p``'s offers in
+    ``graph`` with the prepared query ``count``."""
+
+    def offers(expr, ctx):
+        return next(iter(graph.query(count, initBindings={"p": ctx[Variable("p")]})))[0]
+
+    operators.register_custom_function(_FUNCTION, offers, override=True, raw=True)
+    register_sparql_pushdown()
+    try:
+        return run(graph, _PER_PRODUCT)
+    finally:
+        operators.unregister_custom_function(_FUNCTION)
+
+
+def test_a_query_run_inside_another_runs_under_its_cancel_token(tmp_path):
+    """A query run while another is evaluated runs under the token that one
+    started with, as every other call made in its steps does: cancelled in
+    the function, after the outer query's block is left, it raises
+    ``Cancelled`` itself."""
+    graph = _graph(tmp_path, "offers", _OFFERS)
+    count = prepareQuery(_COUNTS["alone"])
+    token = CancelToken()
+    raised = []
+
+    def offers(expr, ctx):
+        token.cancel()
+        try:
+            return next(iter(graph.query(count, initBindings={"p": ctx[Variable("p")]})))[0]
+        except Cancelled:
+            raised.append(True)
+            raise
+
+    operators.register_custom_function(_FUNCTION, offers, override=True, raw=True)
+    register_sparql_pushdown()
+    try:
+        with cancel_scope(token):
+            rows = iter(graph.query(_PER_PRODUCT))
+        with pytest.raises(Cancelled):
+            list(rows)
+    finally:
+        operators.unregister_custom_function(_FUNCTION)
+    assert raised == [True]
+
+
+def test_a_query_run_inside_another_writes_to_its_trace(tmp_path, capsys, monkeypatch):
+    """A query run while a traced one is evaluated adds its events to that
+    one's trace, numbered in its sequence."""
+    monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
+    graph = _graph(tmp_path, "offers", _OFFERS)
+    rows = _count_per_product(graph, prepareQuery(_COUNTS["alone"]))
+    assert [str(m) for _, m in rows] == ["3", "2"]
+    events = trace_events(capsys.readouterr().err)
+    assert [event["sequence"] for event in events] == list(range(1, len(events) + 1))
+    assert sum(event["event"] == "subselect_solved" for event in events) == 2
+
+
+def test_the_scope_of_a_query_run_inside_another_is_released(tmp_path, tracked):
+    graph = _graph(tmp_path, "offers", _OFFERS)
+    count = prepareQuery(_COUNTS["alone"])
+    assert [str(m) for _, m in _count_per_product(graph, count)] == ["3", "2"]
+    before = _footprint(graph.store)
+    opened = len(tracked)
+    assert [str(m) for _, m in _count_per_product(graph, count)] == ["3", "2"]
+    assert len(tracked) > opened
+    _assert_released(graph.store, before, tracked)
