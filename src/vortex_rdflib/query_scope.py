@@ -80,7 +80,9 @@ class QueryScope:
     (``cancel.cancel_scope``), ``None`` for a query started outside a block;
     its trace (:mod:`vortex_rdflib.trace`), ``None`` for a query not traced;
     the solutions of its sub-SELECTs, each solved once per active graph
-    (``pushdown.subselect._eval_multiset``); the tables of those that are
+    (``pushdown.subselect._eval_multiset``), and listed per query evaluation
+    and active graph for a sub-SELECT alike to take
+    (``pushdown.subselect._Solved.share``); the tables of those that are
     leaves of a block, each made once per active graph
     (``pushdown.blocks._solve_subselect``); and the plans of its computed
     numbers, each made once (``pushdown.computed.plan``)."""
@@ -91,6 +93,7 @@ class QueryScope:
         "cancel",
         "trace",
         "subselects",
+        "twins",
         "tables",
         "plans",
         "__weakref__",
@@ -102,6 +105,7 @@ class QueryScope:
         self.cancel: CancelToken | None = None
         self.trace: QueryTrace | None = None
         self.subselects: dict[tuple, object] = {}
+        self.twins: dict[tuple, tuple] = {}
         self.tables: dict[tuple, object] = {}
         self.plans: dict[int, tuple] = {}
 
@@ -117,6 +121,7 @@ class QueryScope:
         self._by_store.clear()
         self.bnodes = None
         self.subselects.clear()
+        self.twins.clear()
         self.tables.clear()
         self.plans.clear()
         self.cancel = None
