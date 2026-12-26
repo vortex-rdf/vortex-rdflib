@@ -267,23 +267,33 @@ def _having_plan(ctx, node, bound: set) -> filters.FilterPlan | None:
 
 def _having(store, plan: filters.FilterPlan, size: int, columns: dict) -> tuple[int, dict]:
     """The solutions a ``HAVING`` keeps, of the ``size`` in ``columns`` (per
-    variable bound, its code in each solution, ``None`` unbound): those
-    every conjunct of its ``plan`` holds for, decided as a FILTER over rows
-    of codes is (``filters.filter_rows``). An aggregate's result the
-    dictionary lacks is a code of the query's own, read as its term
-    (``QueryTerms.foreign``)."""
+    variable bound, its code in each solution, ``None`` unbound), as
+    :func:`_having_picks` decides them."""
+    picks = _having_picks(store, plan, size, columns)
+    if picks is None:
+        return size, columns
+    return len(picks), {var: [column[i] for i in picks] for var, column in columns.items()}
+
+
+def _having_picks(store, plan: filters.FilterPlan, size: int, columns: dict) -> list[int] | None:
+    """The positions, in order, of the solutions a ``HAVING`` keeps, of the
+    ``size`` in ``columns`` (per variable bound, its code in each solution,
+    ``None`` unbound; a variable it lacks is unbound), or ``None`` for
+    every one: those every conjunct of its ``plan`` holds for, decided as a
+    FILTER over rows of codes is (``filters.filter_rows``). An aggregate's
+    result the dictionary lacks is a code of the query's own, read as its
+    term (``QueryTerms.foreign``)."""
     if not all(filters.evaluate_constant(conjunct) for conjunct in plan.constant):
-        return 0, {var: [] for var in columns}
+        return []
     conjuncts = plan.row_conjuncts
     if not conjuncts or not size:
-        return size, columns
+        return None
     unbound = [None] * size
     schema = tuple(dict.fromkeys(var for conjunct in conjuncts for var in conjunct.vars))
     # Each row ends in its solution's position, which the kept rows give back.
     rows = list(zip(*[columns.get(var, unbound) for var in schema], range(size), strict=True))
     positions = [[schema.index(var) for var in conjunct.vars] for conjunct in conjuncts]
-    picks = [row[-1] for row in filters.filter_rows(store, rows, conjuncts, positions, {})]
-    return len(picks), {var: [column[i] for i in picks] for var, column in columns.items()}
+    return [row[-1] for row in filters.filter_rows(store, rows, conjuncts, positions, {})]
 
 
 def _terms_of(store, rel: Relation) -> list[dict]:
