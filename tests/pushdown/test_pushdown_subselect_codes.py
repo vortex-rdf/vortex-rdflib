@@ -480,8 +480,9 @@ def test_a_sub_select_calling_an_application_s_function_is_solved_again(
 
 def test_a_query_run_inside_another_solves_its_own_sub_selects(quads_file, tmp_path):
     """A query an application's function runs while another is evaluated
-    shares that one's scope, but not the solutions of its sub-SELECTs: an
-    alike sub-SELECT is solved again, over the inner query's own store."""
+    has a scope of its own, and takes none of the solutions of that one's
+    sub-SELECTs: an alike sub-SELECT is solved again, over the inner query's
+    own store."""
     source = tmp_path / "other.nq"
     source.write_text("<http://ex/o9> <http://ex/product> <http://ex/p9> .\n", encoding="utf-8")
     serialize_rdf(str(source), str(tmp_path / "other.vortex"), layout="dictionary")

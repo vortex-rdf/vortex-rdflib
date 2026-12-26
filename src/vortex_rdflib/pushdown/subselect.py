@@ -351,13 +351,13 @@ class _Solved:
         active graph — of the scope's ``twins`` (``QueryScope.twins``), and
         whether it did (vortex-rdflib#104). Each is solved on its own
         (:func:`_alone`), so both have the same solutions. A query that an
-        application's function runs while another is evaluated shares that
-        one's scope but is an evaluation of its own, over its own store and
-        ``initBindings``. The list keeps the evaluation's blank-node map
-        (``bnodes``), whose id the key holds, so no other map gets the id
-        while the list lives. rdflib's own comparison of their algebra,
-        quick to tell most apart, picks those :func:`_shape` compares to the
-        letter."""
+        application's function runs while another is evaluated is an
+        evaluation of its own, over its own store and ``initBindings``, with
+        a scope of its own (vortex-rdflib#108). The list keeps the
+        evaluation's blank-node map (``bnodes``), whose id the key holds, so
+        no other map gets the id while the list lives. rdflib's own
+        comparison of their algebra, quick to tell most apart, picks those
+        :func:`_shape` compares to the letter."""
         entry = twins.get(query)
         if entry is None or entry[0] is not bnodes:
             entry = twins[query] = (bnodes, [])

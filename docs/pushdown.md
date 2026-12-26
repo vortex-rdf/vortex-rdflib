@@ -1704,8 +1704,9 @@ each offer's average would cover that offer's own price alone.
   evaluation — one that calls `RAND`, `BNODE`, `UUID`, `STRUUID` or a
   function other than an XML Schema cast, which an application may have
   registered as anything — is solved again. So is one of a query that such
-  a function runs while another is evaluated: it shares that one's scope,
-  but is an evaluation of its own, over its own store and `initBindings`.
+  a function runs while another is evaluated: that query is an evaluation
+  of its own, over its own store and `initBindings`, with a scope of its own
+  ([Caches and lifetimes](#caches-and-lifetimes)).
   rdflib's contexts of one evaluation share a blank-node map, and the
   solved sub-SELECTs are listed by its id. Each list keeps its map, so no
   later evaluation's map gets that id while the list lives.
