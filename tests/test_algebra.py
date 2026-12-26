@@ -2,6 +2,8 @@
 kind mentions, binds and may leave unbound, whether its rows carry a
 ``GRAPH ?g``'s column, and what conversion refuses — the capability check."""
 
+import dataclasses
+
 import pytest
 from rdflib.plugins.sparql import prepareQuery
 from rdflib.term import Literal, Variable
@@ -258,6 +260,53 @@ def test_a_filter_block_carries_its_expression_and_what_it_may_see():
     body = filters.exprs.exists_shape(outer.algebra.p.p.expr)[1]
     inner = pd.algebra.block(pd.algebra._unwrap_empty_joins(body))
     assert isinstance(inner, pd.algebra.Filter) and inner.kept is None
+
+
+def _blocks(node):
+    """``node`` and every block under it."""
+    yield node
+    for field in dataclasses.fields(node):
+        value = getattr(node, field.name)
+        if isinstance(value, pd.algebra.Block):
+            yield from _blocks(value)
+
+
+def _exists_body(group: str):
+    """The body of ``FILTER EXISTS { group }`` as rdflib translates it, its
+    joins to an empty BGP and all: rdflib's ``simplify`` never reaches an
+    EXISTS body."""
+    query = prepareQuery(f"SELECT * {{ ?a <r> ?z FILTER EXISTS {{ {group} }} }}", base="http://e/")
+    return filters.exprs.exists_shape(query.algebra.p.p.expr)[1]
+
+
+@pytest.mark.parametrize(
+    "group, kind",
+    [
+        ("?a <p> ?b", pd.algebra.Bgp),
+        ("?a <p> ?b . FILTER(?b = <x>)", pd.algebra.Filter),
+        ("?a <p> ?b OPTIONAL { ?b <q> ?c }", pd.algebra.LeftJoin),
+        ("?a <p> ?b MINUS { ?b <q> ?c }", pd.algebra.Minus),
+        ("GRAPH ?g { ?a <p> ?b }", pd.algebra.Graph),
+        ("?a <p> ?b { ?b <q> ?c }", pd.algebra.Join),
+        ("?a <p> ?b { SELECT ?b { ?b <q> ?c } }", pd.algebra.Join),
+    ],
+    ids=["triples", "filter", "optional", "minus", "graph", "group", "subselect"],
+)
+def test_an_exists_body_joins_no_empty_bgp(group, kind):
+    """rdflib leaves a join to an empty BGP around each group of an EXISTS
+    body: at its top, and under a FILTER, an OPTIONAL, a MINUS or a GRAPH.
+    One empty solution joins every solution unchanged, so the body's block
+    holds none of them: each group is its own block (vortex-rdflib#120)."""
+    node = pd.algebra.block(_exists_body(group))
+    assert isinstance(node, kind)
+    assert all(not isinstance(b, pd.algebra.Bgp) or b.triples for b in _blocks(node))
+
+
+def test_an_empty_exists_body_is_one_empty_solution():
+    """``EXISTS {}`` is an empty BGP alone, which yields one empty solution:
+    its block stays that BGP, joined to nothing (vortex-rdflib#120)."""
+    node = pd.algebra.block(_exists_body(""))
+    assert isinstance(node, pd.algebra.Bgp) and node.triples == ()
 
 
 def test_an_optional_block_carries_its_condition():
