@@ -1,7 +1,9 @@
-"""A ``Filter`` node (:func:`_eval_filter`): the block solver's, or, where it
-declines the node, the pushdown's FILTER over rdflib's solutions of the
-node's pattern — a block the solver hands back, a sub-SELECT's rows, a join
-it declines (:func:`filtered`).
+"""A ``Filter`` node (:func:`_eval_filter`): the block solver's, a query's
+``HAVING`` over an aggregate the hook answers, decided over the codes of the
+groups' results (:func:`_having`), or, where neither takes the node, the
+pushdown's FILTER over rdflib's solutions of the node's pattern — a block
+the solver hands back, a sub-SELECT's rows, a join it declines
+(:func:`filtered`).
 
 Each conjunct but a (NOT) EXISTS is tested row by row
 (:func:`filters.bindings_filter`), on the bindings rdflib's ``evalFilter``
@@ -39,20 +41,87 @@ from .. import filters, trace
 from ..cancel import check_cancelled
 from ..nodes import field
 from ..settings import SETTINGS
-from . import algebra, blocks, relation
+from . import aggregate, algebra, blocks, relation, renames, subselect
 from .relation import Relation
 
 
 def _eval_filter(ctx, store, part):
-    """A ``Filter`` node: the pushdown's block, or — when the block goes back
-    to rdflib (a join step over the pair budget, a shape the pushdown does not
-    take) — rdflib's solutions of the node's pattern, kept by the pushdown's
-    own FILTER (:func:`filtered`), so the answer does not depend on which
-    route solved the pattern."""
+    """A ``Filter`` node: the pushdown's block, a query's ``HAVING`` decided
+    over codes (:func:`_having`), or — when the block goes back to rdflib (a
+    join step over the pair budget, a shape the pushdown does not take) —
+    rdflib's solutions of the node's pattern, kept by the pushdown's own
+    FILTER (:func:`filtered`), so the answer does not depend on which route
+    solved the pattern."""
     try:
         return blocks._eval_block_node(ctx, store, part)
     except NotImplementedError:
-        return filtered(ctx, store, part)
+        pass
+    kept = _having(ctx, store, part)
+    return filtered(ctx, store, part) if kept is None else kept
+
+
+def _having(ctx, store, part) -> Iterator | None:
+    """A query's ``HAVING`` — the ``Filter`` ``part`` over the renames of
+    its ``GROUP BY`` keys (:func:`renames._chain`) and an ``AggregateJoin``
+    the hook answers (``aggregate._answer``) — decided over the codes of the
+    results it reads, as a sub-SELECT's is (``subselect._having_picks``),
+    and the solutions of the groups it keeps alone, renamed
+    (:func:`renames._renamed`), whose SUMs' and AVGs' literals alone are
+    made (vortex-rdflib#117). The query trace records a
+    ``having_over_codes`` event.
+
+    ``None`` where :func:`filtered` keeps rdflib's solutions instead: an
+    aggregate, renames or ``HAVING`` the switches or the routes leave to
+    rdflib (``subselect._having_plan``), as one holding an ``EXISTS`` or an
+    impure expression; another node below the renames; a rename that reads
+    or binds a variable the query's ``initBindings`` bind, or binds a
+    variable twice; a context binding more than the ``initBindings``, which
+    rdflib's ``HAVING`` does not read; and a result whose code would not be
+    the term rdflib carries (``aggregate._result_codes``)."""
+    steps, below = renames._chain(ctx, field(part, "p"))
+    if getattr(below, "name", None) != "AggregateJoin":
+        return None
+    enabled = SETTINGS.enabled_ops
+    if "AggregateJoin" not in enabled or (steps and "Extend" not in enabled):
+        return None
+    init = ctx.initBindings or {}
+    if any(var not in init for var, _ in ctx.bindings.items()):
+        return None
+    results = {field(agg, "res") for agg in field(below, "A")}
+    # The result whose binding each variable bound below the HAVING takes.
+    origin = {res: res for res in results}
+    targets: set = set()
+    for step in steps:
+        if isinstance(step, renames._Step):
+            return None  # rdflib computes no number below a HAVING
+        target, source = step
+        if target in init or source in init or target in results or target in targets:
+            return None
+        targets.add(target)
+        if source in origin:
+            origin[target] = origin[source]
+    plan = subselect._having_plan(ctx, part, results | targets)
+    if plan is None:
+        return None
+    read = {var for conjunct in plan.row_conjuncts for var in conjunct.vars}
+    wanted = {origin[var] for var in read if var in origin}
+    try:
+        answer = aggregate._answer(ctx, store, below)
+        started = trace.stopwatch()
+        size, codes = aggregate._result_codes(ctx, store, answer, wanted)
+    except NotImplementedError:
+        return None
+    columns = {var: codes[origin[var]] for var in read if var in origin}
+    picks = subselect._having_picks(store, plan, size, columns)
+    trace.event(
+        "having_over_codes",
+        groups=size,
+        kept=size if picks is None else len(picks),
+        results_read=len(wanted),
+        elapsed_ns=started(),
+    )
+    solutions = aggregate._solutions_of(ctx, store, answer, picks)
+    return renames._renamed(ctx, solutions, steps) if steps else solutions
 
 
 def filtered(ctx, store, part) -> Iterator:
