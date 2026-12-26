@@ -41,7 +41,11 @@ class QueryTerms:
     ``values`` holds, per expression of one variable the fast route computes
     (by ``filters.exprs.value_key``), its value at each code it was
     computed for, which every FILTER operand and aggregate argument of that
-    expression reads (``filters._code_env``, ``pushdown.aggregate._arguments``).
+    expression reads (``filters._code_env``, ``pushdown.aggregate._arguments``);
+    ``numbers`` holds, per such expression that casts its variable's string
+    to a float or a double, its number at each code whose string is a plain
+    numeral, read in one batch with no term view (``filters.operand_numbers``),
+    which a FILTER over rows and a SUM or AVG read in place of its value.
     """
 
     __slots__ = (
@@ -54,6 +58,7 @@ class QueryTerms:
         "foreign_codes",
         "blank_graphs",
         "values",
+        "numbers",
     )
 
     def __init__(self) -> None:
@@ -66,6 +71,7 @@ class QueryTerms:
         self.foreign_codes: dict[Node, int] = {}
         self.blank_graphs: dict[str, bool] = {}
         self.values: dict[tuple, dict] = {}
+        self.numbers: dict[tuple, dict] = {}
 
 
 class QueryScope:

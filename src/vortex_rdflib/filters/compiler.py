@@ -51,7 +51,7 @@ class Derived(NamedTuple):
     key: tuple
     value: Callable
     viewed: bool = True
-    spelled: Callable | None = None
+    spelled: values.SpelledCast | None = None
 
 
 class _Slots(dict):
@@ -501,7 +501,7 @@ def _cast_target(node) -> str | None:
     return str(iri)
 
 
-def spelled_value(node, var) -> Callable[[str], object] | None:
+def spelled_value(node, var) -> values.SpelledCast | None:
     """The value of ``node``, an expression of the variable ``var``, at a term
     of ``var``'s, read from the term's spelling without its view
     (vortex-rdflib#94), where ``node`` casts ``var``'s string:
