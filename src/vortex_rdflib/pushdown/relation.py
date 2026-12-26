@@ -5,7 +5,8 @@ streamed pieces — read as rows, and the join kernels over them.
 from array import array
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
-from operator import itemgetter
+from itertools import compress
+from operator import itemgetter, not_
 
 from vortex_rdf import JoinTooLarge, U64Column
 
@@ -619,6 +620,38 @@ def _join(schema_a, rows_a, schema_b, rows_b):
             else:
                 out.append(ra + tails)
     return schema, out
+
+
+def _key_set(rel: Relation, positions: Sequence[int]) -> set:
+    """The distinct keys of the relation's rows at ``positions``
+    (:func:`_row_keys`). A columnar body gives them from its columns, not a
+    row at a time (vortex-rdflib#116): one column's distinct codes from the
+    native kernel; several columns zipped a slice at a time
+    (:func:`_column_rows`), the other columns left unread. Row predicates
+    still to apply, and a row or streamed body, give them from the rows."""
+    if positions and rel.cols is not None and not rel.preds:
+        assert not rel.rest, "rdflib finishes this relation's rows: only the emitter reads them"
+        assert rel.weights is None, "a weighted body is the aggregate's alone"
+        if len(positions) == 1:
+            return set(_distinct_codes(rel.cols[positions[0]]))
+        return set(_column_rows([rel.cols[i] for i in positions], rel.nrows))
+    return set(_row_keys(_code_rows(rel), positions))
+
+
+def _row_keys(rows, positions: Sequence[int]) -> Iterator:
+    """Each row's key, in order, as :func:`~operator.itemgetter` gives it:
+    its code at the one position of ``positions``, a bare ``int`` that no
+    tuple is made for; the tuple of its codes at several; ``()`` at none."""
+    if not positions:
+        return (() for _ in rows)
+    return map(itemgetter(*positions), rows)
+
+
+def _rows_keyed(rows: list, positions: Sequence[int], keys: set, negate: bool) -> list:
+    """The rows whose key at ``positions`` (:func:`_row_keys`) is in
+    ``keys`` — not in it under ``negate`` — in order."""
+    found = map(keys.__contains__, _row_keys(rows, positions))
+    return list(compress(rows, map(not_, found) if negate else found))
 
 
 def _code_rows(rel: Relation) -> Iterator[tuple]:
