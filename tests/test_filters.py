@@ -6,7 +6,10 @@ applied to a pattern scan) and every ordered pair of spellings for two (the
 row predicate applied to joined rows). No value is left to rdflib."""
 
 import math
-from decimal import Decimal
+import random
+import struct
+from decimal import Decimal, localcontext
+from fractions import Fraction
 
 import pytest
 from rdflib import Graph
@@ -587,6 +590,133 @@ def test_float_sums_round_at_each_addition(numbers):
     middle = len(numbers) // 2
     segments = [numbers[:middle], [], numbers[middle:]]
     assert values.uniform_sum(rank, segments) == (rank, expected)
+
+
+def _nearest_float(text: str) -> float:
+    """The float nearest the unsigned decimal ``text``, from its exact value:
+    ties to even, and infinity from the largest float's half step past it
+    (IEEE 754 single precision, as xsd:float reads a lexical form)."""
+    exact = Fraction(Decimal(text))
+    if exact == 0:
+        return 0.0
+    exponent = exact.numerator.bit_length() - exact.denominator.bit_length()
+    if exact < Fraction(2) ** exponent:
+        exponent -= 1
+    step = Fraction(2) ** (max(exponent, -126) - 23)
+    nearest = round(exact / step) * step  # a Fraction rounds half to even
+    return math.inf if nearest >= 2**128 else float(nearest)
+
+
+def _plain(number: Fraction) -> str:
+    """The decimal numeral, digits and a point, of a number whose decimal
+    expansion ends."""
+    with localcontext(prec=4000):
+        return format(Decimal(number.numerator) / Decimal(number.denominator), "f")
+
+
+def _float_at(bits: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", bits))[0]
+
+
+def _halfway_numerals() -> list[str]:
+    """Plain numerals at each halfway point between two neighbouring floats
+    of several magnitudes, and a hair above and below it: so near that their
+    nearest double is the halfway point, which rounding to single again
+    would round to even, the wrong way for one of the two."""
+    numerals = []
+    for bits in (
+        0x3F800000,  # 1
+        0x41A1C28F,  # 20.22, a price
+        0x449A51EC,  # 1234.56
+        0x4B7FFFFF,  # 16777215, the last float of its binade
+        0x4B800000,  # 2**24
+        0x00800000,  # the smallest normal float
+        0x007FFFFF,  # the largest subnormal one
+        0x00000001,  # the smallest
+        0x7F7FFFFE,  # next to the largest float
+    ):
+        low, high = Fraction(_float_at(bits)), Fraction(_float_at(bits + 1))
+        half = (low + high) / 2
+        hair = half / 10**60
+        numerals += [_plain(half), _plain(half + hair), _plain(half - hair)]
+    return numerals
+
+
+_LARGEST = Fraction(2**24 - 1) * 2**104
+#: Plain numerals read as xsd:float: halfway points, the edges of the float
+#: range, zeros, long numerals and prices. The general lexical forms ride
+#: along.
+FLOAT_NUMERALS = [
+    *_halfway_numerals(),
+    _plain(_LARGEST),
+    _plain(_LARGEST + 2**103 - 1),  # below the half step past it: the largest
+    _plain(_LARGEST + 2**103),  # the half step: infinite
+    _plain(Fraction(2) ** 128),
+    "0",
+    "0.0",
+    "000.000",
+    "0.",
+    ".5",
+    "1.",
+    "16777217",
+    "0." + "0" * 44 + "7",  # a subnormal float
+    "0." + "0" * 46 + "1",  # under half the smallest float: zero
+    "123456789012345678901234567890.123456789012345678901234567890",
+    *(f"{n // 100}.{n % 100:02d}" for n in random.Random(103).sample(range(10**7), 2000)),
+]
+
+
+@pytest.mark.parametrize("dt", [XSD + "float", XSD + "double"])
+def test_float_numerals_read_as_their_nearest_float(dt):
+    """Every plain numeral, digits with a point or without, reads as the
+    float nearest its exact value, ties to even, or as the nearest double
+    for xsd:double; a general lexical form as before."""
+    values = filters.values
+    for text in FLOAT_NUMERALS:
+        expected = _nearest_float(text) if dt == XSD + "float" else float(text)
+        assert values._parsed_number(dt, text) == expected, text
+    assert values._parsed_number(dt, "-1.5E1") == -15.0
+    assert values._parsed_number(dt, "INF") == math.inf
+    assert values._parsed_number(dt, " 1.5") is None
+    assert values._parsed_number(dt, "1_5") is None
+    assert values._parsed_number(dt, "\u0661") is None
+    assert values._parsed_number(dt, "\u0661.5") is None
+    assert values._parsed_number(dt, ".") is None
+
+
+class _Recorded:
+    """A compiled pattern whose ``fullmatch`` calls are recorded."""
+
+    def __init__(self, pattern) -> None:
+        self.pattern = pattern
+        self.calls: list = []
+
+    def fullmatch(self, text):
+        self.calls.append(text)
+        return self.pattern.fullmatch(text)
+
+
+def test_a_plain_numeral_reads_without_the_lexical_pattern(monkeypatch):
+    """A plain numeral is in every float lexical space, so it is read without
+    the lexical pattern; and away from a halfway point between two floats, its
+    double rounds to the nearest float without the floats around it being
+    built (vortex-rdflib#103)."""
+    values = filters.values
+    pattern = _Recorded(values._FLOAT_LEX)
+    monkeypatch.setattr(values, "_FLOAT_LEX", pattern)
+    adjacent: list = []
+    original = values._adjacent_single
+    monkeypatch.setattr(
+        values,
+        "_adjacent_single",
+        lambda single, toward: adjacent.append(single) or original(single, toward),
+    )
+    numerals = ["10.11", "1234.56", "0.1", "7", "1.", ".25", "16777215"]
+    for text in numerals:
+        assert values._parsed_number(XSD + "float", text) == _nearest_float(text)
+        assert values._parsed_number(XSD + "double", text) == float(text)
+    assert pattern.calls == []
+    assert adjacent == []
 
 
 #: Decimals of several exponents, ``None`` where a row holds none.
