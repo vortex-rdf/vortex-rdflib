@@ -145,7 +145,7 @@ class _Fold:
     #: The expression's value at a term's spelling, without its view, where
     #: :func:`~vortex_rdflib.filters.compiler.spelled_value` reads it, else
     #: ``None``.
-    spelled: Callable | None = None
+    spelled: values.SpelledCast | None = None
 
     @property
     def res(self) -> Variable:
@@ -1218,14 +1218,27 @@ def _arguments(ctx, store, fold: _Fold, codes: set) -> tuple[dict, dict]:
     fold and for every FILTER operand of the same expression, the codes
     decoded in one batch — their spellings where the expression is a cast
     of the variable's string, which they answer without a term view
-    (``filters.operand_values``)."""
+    (``filters.operand_values``). A SUM or an AVG that is not DISTINCT reads
+    numbers alone: where the expression casts the variable's string to a
+    float or a double, the number at each code whose string is a plain
+    numeral is read in one batch (``filters.operand_numbers``,
+    vortex-rdflib#110), and ``results`` lacks those codes."""
     table: dict = {None: values.ERROR}
     results: dict = {}
     if fold.value is None:
         for code, view in _views(store, [c for c in codes if c is not None]).items():
             table[code] = _number(view)
         return table, results
-    computed = store._terms().values.setdefault(fold.key, {})
+    terms = store._terms()
+    computed = terms.values.setdefault(fold.key, {})
+    if fold.agg.name in _SUMS and not fold.distinct:
+        numbers = terms.numbers.setdefault(fold.key, {})
+        filters.operand_numbers(store, fold, codes, numbers, computed)
+        for code in codes:
+            number = numbers.get(code)
+            if number is not None:
+                table[code] = number
+        codes = {code for code in codes if code not in table or code is None}
     filters.operand_values(store, fold, codes, computed, {})
     unknown = []
     for code in codes:

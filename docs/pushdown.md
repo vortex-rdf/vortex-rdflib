@@ -702,7 +702,7 @@ are grouped by how many of the block's variables they use
     conjunct is applied after the join.
 - **Several variables:** applied to the joined rows, with each answer
   remembered per distinct tuple of codes
-  ([`tuple_predicate`](../src/vortex_rdflib/filters/__init__.py#L492)). Over columns,
+  ([`tuple_predicate`](../src/vortex_rdflib/filters/__init__.py#L516)). Over columns,
   the test runs while the rows stream out
   ([`_filter_relation`](../src/vortex_rdflib/pushdown/relation.py#L319)), so a `LIMIT`
   above stops it early. Each operand of one variable is computed once per
@@ -855,20 +855,20 @@ except for an `xsd:dateTime`, which keeps its operand's (rdflib writes Python's
 A term view keeps the number its lexical form reads as, and the value it
 compares as, a date's and a dateTime's among them, once something has read
 them (`TermView.operand`,
-[`numeric_operand`](../src/vortex_rdflib/filters/values.py#L250), and
+[`numeric_operand`](../src/vortex_rdflib/filters/values.py#L249), and
 `TermView.compared`,
-[`literal_value`](../src/vortex_rdflib/filters/values.py#L744),
+[`literal_value`](../src/vortex_rdflib/filters/values.py#L743),
 vortex-rdflib#112). A stored literal a conjunct compares on many rows, whose
 view is parsed once per code, and the conjunct's own constant, are parsed
 once: BSBM BI Q3's date range compares each date twice and parses it once.
 A plain numeral, digits with
 at most one point, is in every float lexical space, so it is read without
 the lexical pattern
-([`_parsed_number`](../src/vortex_rdflib/filters/values.py#L222)). Its double
+([`_parsed_number`](../src/vortex_rdflib/filters/values.py#L221)). Its double
 rounds to the nearest float unless it lies exactly halfway between two
 floats, which in the normal float range its low bits tell; there, and
 outside that range, the exact value decides
-([`_nearest_single`](../src/vortex_rdflib/filters/values.py#L190),
+([`_nearest_single`](../src/vortex_rdflib/filters/values.py#L189),
 vortex-rdflib#103).
 
 ### Operands of one variable
@@ -893,14 +893,27 @@ a price, is computed from the code's spelling instead, without its view
 depends only on a literal's lexical form, whatever the literal's datatype or
 tag, or on an IRI's string: the cast reads that text in the target's lexical
 space, as it reads the simple literal `STR` makes
-([`spelled_cast`](../src/vortex_rdflib/filters/values.py#L1008)), and a blank
+([`spelled_cast`](../src/vortex_rdflib/filters/values.py#L1007)), and a blank
 node has none, an error. A spelling that escapes a character is read from its
 view, which unescapes it. The codes a table lacks are decoded in one batch,
 as spellings ([`operand_values`](../src/vortex_rdflib/filters/__init__.py#L470)).
 
+A FILTER comparison over rows held in full and a `SUM` or `AVG` that is not
+`DISTINCT` read numbers alone. So where the cast is to `xsd:float` or
+`xsd:double`, the codes whose string is a plain numeral, digits with at most
+one point, are read to numbers in one batch, with no term view
+([`operand_numbers`](../src/vortex_rdflib/filters/__init__.py#L492),
+[`SpelledCast.numbers`](../src/vortex_rdflib/filters/values.py#L1064),
+vortex-rdflib#110). Their doubles are parsed together and rounded to single
+precision together. A number is read alone, as one numeral is, only where it
+lies halfway between two floats or past the normal float range. The query
+keeps the numbers by code beside its values (`QueryTerms.numbers`), so Q8's
+FILTER reads the numbers its `AVG` read. Every other code is cast alone, as
+above. BSBM BI Q8 reads up to 181,102 prices this way.
+
 Where a variable is read only through such operands, the predicate needs no
 view of it once their values are in the tables: those codes are not decoded
-([`prime_tuple_views`](../src/vortex_rdflib/filters/__init__.py#L760)). A
+([`prime_tuple_views`](../src/vortex_rdflib/filters/__init__.py#L793)). A
 predicate over rdflib's terms rather than codes, or one called without the
 values, computes each operand in place.
 
@@ -913,25 +926,26 @@ recognized when it is compiled
 FILTER, `xsd:float(xsd:string(?price)) < ?avgPrice`, is one, over the rows
 of a join with the sub-SELECT of averages. Over rows held in full, it
 decides the rows before the block's other conjuncts
-([`filter_rows`](../src/vortex_rdflib/filters/__init__.py#L527)), where a
+([`filter_rows`](../src/vortex_rdflib/filters/__init__.py#L551)), where a
 memoized predicate would cost a call chain per row, every pair of a price
 and an average being new:
 
 - Each operand's numbers are read once per distinct code, into one
   dictionary per kind of number
-  ([`_operand_numbers`](../src/vortex_rdflib/filters/__init__.py#L588)): a
-  variable's from its term's view, an operand of it from the query's table
-  of its values, the one an aggregate of the same expression fills. Nothing
+  ([`_operand_numbers`](../src/vortex_rdflib/filters/__init__.py#L612)): a
+  variable's from its term's view, an operand of it from the query's numbers
+  of it where a batch read them, else from its table of values, the ones an
+  aggregate of the same expression fills. Nothing
   else is kept per code: a tuple per code, kept alive, set Python's
   collector walking the query's objects, a third to a half of the test's
   time on BSBM BI Q8.
 - A row whose two numbers are of one kind, integers and decimals or floats
   and doubles, is decided by comparing them
-  ([`_compared_rows`](../src/vortex_rdflib/filters/__init__.py#L548)); where
+  ([`_compared_rows`](../src/vortex_rdflib/filters/__init__.py#L572)); where
   every row's are, as BSBM BI Q8's are, the rows are decided by that
   comparison alone, with no test of kinds per row. Promotion within a kind
   is exact: an integer is the decimal it equals, a float the double it
-  equals ([`BINARY_RANKS`](../src/vortex_rdflib/filters/values.py#L150)).
+  equals ([`BINARY_RANKS`](../src/vortex_rdflib/filters/values.py#L149)).
   Python then compares the values SPARQL compares after promotion; in both,
   a NaN is less than, equal to and greater than nothing.
 - The conjunct's predicate decides every other row: one whose operand is no
@@ -1217,13 +1231,13 @@ group is folded as SPARQL 1.1 defines its set function (§18.5.1), so a value
 that is an error leaves the aggregate unbound:
 
 - `SUM` adds the values with `op:numeric-add`, from `0`
-  ([`numeric_sum`](../src/vortex_rdflib/filters/values.py#L353)). The sum
+  ([`numeric_sum`](../src/vortex_rdflib/filters/values.py#L352)). The sum
   has the widest type among them (integer, decimal, float, double); integers
   and decimals are added exactly, floats at single precision. A value that
   is not a number, or an error, makes the sum an error. An unbound variable
   is an error (§18.5).
 - `AVG` divides that sum by the count of values
-  ([`numeric_average`](../src/vortex_rdflib/filters/values.py#L494)). An
+  ([`numeric_average`](../src/vortex_rdflib/filters/values.py#L493)). An
   integer or decimal sum gives a decimal, to 28 digits as rdflib divides; a
   float sum gives a float. Over no value that is not an error, the average is
   `0`.
@@ -1235,7 +1249,7 @@ that is an error leaves the aggregate unbound:
   and the block is not solved again. But where an expression is an error on
   a row of the group (`xsd:integer("x")`, or its variable unbound), the
   aggregate is an error, so unbound, as Oxigraph has it
-  ([`_extremum`](../src/vortex_rdflib/pushdown/aggregate.py#L1322)): rdflib's
+  ([`_extremum`](../src/vortex_rdflib/pushdown/aggregate.py#L1335)): rdflib's
   fold cannot order the error, and raises, or binds the error's message. A
   variable's unbound rows are still rdflib's fold's, which skips them.
 - `SAMPLE` of a variable is its first bound value.
@@ -1264,7 +1278,7 @@ batch, and otherwise the query's own, which the query's constant of that
 literal has too
 ([`_number_code`](../src/vortex_rdflib/store.py#L630)). Its term view is that
 literal's, built without it
-([`written_number`](../src/vortex_rdflib/filters/values.py#L569)): rdflib
+([`written_number`](../src/vortex_rdflib/filters/values.py#L568)): rdflib
 writes a float's or a double's lexical form as Python spells the double it
 reads as, `"9250.0"` for `"9.25e+03"`, and an infinite sum as `"inf"`, which
 no XML Schema float spells, so that literal is no number. A `FILTER`, a
@@ -1373,7 +1387,7 @@ feature over the offers
 - A sum of integers or decimals of one type is exact, so it is the value
   group's total less the values of the rows a `NOT EXISTS` skips, or the
   values of the rows an `EXISTS` keeps
-  ([`ExactSums`](../src/vortex_rdflib/filters/values.py#L416)): the work is
+  ([`ExactSums`](../src/vortex_rdflib/filters/values.py#L415)): the work is
   the value rows and the matched pairs, not every pair. A decimal is written
   as a sum in order writes it: `1.10` plus `2.5` is `3.60`, where the total
   `3.601` less `0.001` is `3.600`. Values of several types, errors and
@@ -1381,7 +1395,7 @@ feature over the offers
 
 Float and double sums keep their order: they are added at single (double)
 precision, one addition after another, each key row's kept values in turn
-([`uniform_sum`](../src/vortex_rdflib/filters/values.py#L367)), so the value
+([`uniform_sum`](../src/vortex_rdflib/filters/values.py#L369)), so the value
 group is read once per key row. vortex-rdf/vortex-rdf#373 would fold them
 natively. The query trace records each fold as a `product_fold_complete`
 event, with the rows of both sides, the pairs the spanning conjunct
@@ -2193,7 +2207,7 @@ a relation, which then joins like any other:
   dropped, even where a pattern that binds the variable tests it too. Each
   distinct term is tested once, as the query writes it, which is the term
   rdflib binds
-  ([`constant_predicate`](../src/vortex_rdflib/filters/__init__.py#L621)).
+  ([`constant_predicate`](../src/vortex_rdflib/filters/__init__.py#L654)).
 
 **Left to rdflib:** a constant whose rdflib term differs from the dictionary's
 term, such as `"042"^^xsd:integer` (rdflib would return the query's own
@@ -2399,10 +2413,10 @@ shapes under
   error on a row against Oxigraph's, and that the aggregates left to rdflib
   go back to it. On BSBM BI Q8's shape it checks that the FILTER reads the
   casts the `AVG` computed, decoding no price, that no price is parsed into
-  a view, and that each price is parsed once and no average is: an
-  average only a `FILTER` or a `HAVING` reads makes no literal, and a sum's
-  and an average's literal, and the terms it joins, are the ones rdflib
-  makes of the number. The folds of
+  a view, and that no price and no average is parsed: the prices are read
+  in one batch, and an average only a `FILTER` or a `HAVING` reads makes no
+  literal. A sum's and an average's literal, and the terms it joins, are
+  the ones rdflib makes of the number. The folds of
   a cast of a variable's string read each value from its term's spelling,
   parsing no view but an escaped spelling's, and answer as from the views.
   Over a columnar body grouped by at most one variable, it checks that the

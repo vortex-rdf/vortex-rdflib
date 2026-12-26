@@ -489,6 +489,30 @@ def operand_values(store, operand, codes, table: dict, views: dict) -> None:
         table[code] = value((None if code is None else view_at(code),))
 
 
+def operand_numbers(store, operand, codes, numbers: dict, table: dict) -> None:
+    """Read into ``numbers``, the query's numbers of ``operand`` by code
+    (``QueryTerms.numbers``), the number at each code of ``codes`` that
+    neither ``numbers`` nor ``table``, the query's values of ``operand``,
+    holds, where the operand casts its variable's string to a float or a
+    double and the code's string is a plain numeral: from the codes'
+    spellings, decoded in one batch and read in one batch, with no term view
+    (:meth:`.values.SpelledCast.numbers`, vortex-rdflib#110). The caller
+    computes the other codes' values (:func:`operand_values`)."""
+    spelled = operand.spelled
+    if spelled is None or spelled.rank is None:
+        return
+    coded = [
+        code
+        for code in codes
+        if code is not None and code >= 0 and code not in numbers and code not in table
+    ]
+    if coded:
+        found = spelled.numbers(store._opened().codes.spellings(coded))
+        numbers.update(
+            (code, number) for code, number in zip(coded, found, strict=True) if number is not None
+        )
+
+
 def tuple_predicate(
     store, conjunct: Conjunct, positions: list, shared_views: dict | None = None
 ) -> Callable[[tuple], bool]:
@@ -593,28 +617,37 @@ def _operand_numbers(
     integer or a decimal, or a float or a double. A code whose operand is
     no number is in neither. A variable's number is its term's, read from
     the term's view, the views decoded in one batch (:func:`decode_views`);
-    an operand computed from the variable reads its value from the query's
-    table of that operand's values by code (``QueryTerms.values``), and
-    computes it there for the codes the table lacks, in one batch
+    an operand computed from the variable reads its number from the query's
+    numbers of that operand by code (``QueryTerms.numbers``), where a batch
+    reads them (:func:`operand_numbers`), else its value from the query's
+    table of the operand's values by code (``QueryTerms.values``), and
+    computes either there for the codes they lack, in one batch
     (:func:`operand_values`). Nothing is kept per code but the two
     dictionaries' entries: as many tuples kept alive would set the collector
     walking the query's objects."""
     derived = operand.derived
+    numbers: dict = {}
     if derived is None:
         codes = {code for code in codes if code is not None}
         decode_views(store, [code for code in codes if code >= 0], views)
         term_at = view_at
     else:
         table = tables.setdefault(derived.key, {})
-        operand_values(store, derived, codes, table, views)
+        numbers = store._terms().numbers.setdefault(derived.key, {})
+        operand_numbers(store, derived, codes, numbers, table)
+        operand_values(store, derived, [c for c in codes if c not in numbers], table, views)
         term_at = table.__getitem__
     exact, binary = {}, {}
     for code in codes:
-        term = term_at(code)
-        if term is not ERROR and term is not UNKNOWN:
+        number = numbers.get(code)
+        if number is None:
+            term = term_at(code)
+            if term is ERROR or term is UNKNOWN:
+                continue
             number = values.numeric_operand(term)
-            if number is not None:
-                (binary if number[0] in values.BINARY_RANKS else exact)[code] = number[1]
+            if number is None:
+                continue
+        (binary if number[0] in values.BINARY_RANKS else exact)[code] = number[1]
     return exact, binary
 
 
