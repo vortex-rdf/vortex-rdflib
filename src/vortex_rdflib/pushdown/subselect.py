@@ -18,7 +18,9 @@ row keeps. The first evaluation reads the solutions as rdflib makes them, so
 a sub-SELECT evaluated once is streamed, and they are kept only once read to
 their end (:meth:`_Solved.streamed`); a later evaluation reads them kept
 (:meth:`_Solved.compatible`), or solves the sub-SELECT whole when the first
-was left before its end.
+was left before its end. A sub-SELECT alike to the letter to one solved in
+the same graph takes that one's kept solutions, unless it may make new
+values (:meth:`_Solved.share`, vortex-rdflib#104).
 
 A sub-SELECT whose query is an aggregate's solutions renamed is solved at
 once into the codes its aggregate answers with, and kept as codes
@@ -35,9 +37,11 @@ the solutions as a VALUES table, or the codes kept as they are
 
 from collections.abc import Iterator
 
+from rdflib.namespace import XSD
 from rdflib.plugins.sparql.evaluate import evalPart
 from rdflib.plugins.sparql.parserutils import CompValue
 from rdflib.plugins.sparql.sparql import Bindings
+from rdflib.term import Identifier, Literal
 
 from .. import filters, query_scope, trace
 from ..nodes import field
@@ -69,11 +73,63 @@ def _eval_multiset(ctx, store, part):
     solved = scope.subselects.get(key)
     if not (isinstance(solved, _Solved) and solved.part is part):
         solved = scope.subselects[key] = _Solved(part, inner)
-        if not solved.code(ctx, store):
+        # rdflib's contexts of one query evaluation share its blank nodes.
+        query = (id(ctx.bnodes), key[1])
+        if not solved.share(scope.twins, query, ctx.bnodes) and not solved.code(ctx, store):
             return solved.streamed(ctx, projected)
     elif solved.rows is None and solved.coded is None:
         solved.solve(ctx)
     return solved.compatible(ctx, store, projected)
+
+
+#: The functions that make a new value at each call (§17.4).
+_FRESH = frozenset({"Builtin_RAND", "Builtin_BNODE", "Builtin_UUID", "Builtin_STRUUID"})
+
+
+class _Unshared(Exception):
+    """An algebra node whose solutions no other sub-SELECT takes."""
+
+
+def _shape(node) -> tuple | None:
+    """The algebra ``node`` as a value two nodes share only when they are
+    alike to the letter (vortex-rdflib#104), or ``None`` where it may make a
+    new value at each evaluation — it calls a function of :data:`_FRESH`, or
+    a function other than an XML Schema cast, which an application may have
+    registered as anything — or holds a value this does not know. rdflib's
+    own comparison would not do: a ``CompValue`` compares as a dict, without
+    its name (``UCASE(?x)`` equals ``LCASE(?x)``), and a literal compares
+    its language tag without its case, which ``LANG`` keeps."""
+    try:
+        return _shaped(node)
+    except _Unshared:
+        return None
+
+
+def _alike(part, other) -> bool:
+    """Whether the algebra of two sub-SELECTs is alike to the letter and
+    makes no new value at each evaluation (:func:`_shape`)."""
+    shape = _shape(part)
+    return shape is not None and shape == _shape(other)
+
+
+def _shaped(node):
+    if isinstance(node, CompValue):
+        if node.name in _FRESH or (node.name == "Function" and not node.iri.startswith(XSD)):
+            raise _Unshared
+        return (node.name, tuple((key, _shaped(value)) for key, value in node.items()))
+    if isinstance(node, Literal):
+        return (Literal, str(node), node.language, node.datatype)
+    if isinstance(node, Identifier):
+        return (type(node), str(node))
+    if isinstance(node, list | tuple):
+        return (type(node), tuple(_shaped(value) for value in node))
+    if isinstance(node, set | frozenset):
+        return (frozenset, frozenset(_shaped(value) for value in node))
+    if isinstance(node, dict):
+        return (dict, frozenset((_shaped(key), _shaped(value)) for key, value in node.items()))
+    if node is None or type(node) in (str, int, bool, float):
+        return (type(node), node)
+    raise _Unshared
 
 
 def _alone(ctx):
@@ -288,6 +344,36 @@ class _Solved:
         self.rows: list | None = None
         self.coded: Relation | None = None
         self._indexes: dict[tuple, tuple] = {}
+
+    def share(self, twins: dict, query: tuple, bnodes) -> bool:
+        """Take the solutions kept of a sub-SELECT alike to this one that
+        was solved in the same ``query`` — one evaluation of a query, in one
+        active graph — of the scope's ``twins`` (``QueryScope.twins``), and
+        whether it did (vortex-rdflib#104). Each is solved on its own
+        (:func:`_alone`), so both have the same solutions. A query that an
+        application's function runs while another is evaluated shares that
+        one's scope but is an evaluation of its own, over its own store and
+        ``initBindings``. The list keeps the evaluation's blank-node map
+        (``bnodes``), whose id the key holds, so no other map gets the id
+        while the list lives. rdflib's own comparison of their algebra,
+        quick to tell most apart, picks those :func:`_shape` compares to the
+        letter."""
+        entry = twins.get(query)
+        if entry is None or entry[0] is not bnodes:
+            entry = twins[query] = (bnodes, [])
+        solved = entry[1]
+        for twin in solved:
+            if (
+                (twin.coded is not None or twin.rows is not None)
+                and twin.part == self.part
+                and _alike(twin.part, self.part)
+            ):
+                self.coded, self.rows = twin.coded, twin.rows
+                rows = len(twin.rows) if twin.coded is None else twin.coded.nrows
+                trace.event("subselect_shared", rows=rows)
+                return True
+        solved.append(self)
+        return False
 
     def code(self, ctx, store) -> bool:
         """Solve the sub-SELECT into codes, in a context of its own, where

@@ -22,7 +22,7 @@ feature, and where in the code each step happens.
 | &nbsp;&nbsp;[`blocks.py`](../src/vortex_rdflib/pushdown/blocks.py) | `FILTER`, group joins, `OPTIONAL`, `MINUS`, `EXISTS`, `VALUES`, `GRAPH`; |
 | &nbsp;&nbsp;[`solution_joins.py`](../src/vortex_rdflib/pushdown/solution_joins.py) | a group join the block solver declines, hash-joined over its sides' solutions; |
 | &nbsp;&nbsp;[`solution_filters.py`](../src/vortex_rdflib/pushdown/solution_filters.py) | a `FILTER` over the rows rdflib solves, its `EXISTS` decided a batch of rows at a time; |
-| &nbsp;&nbsp;[`subselect.py`](../src/vortex_rdflib/pushdown/subselect.py) | sub-SELECTs, each solved once per query and active graph; |
+| &nbsp;&nbsp;[`subselect.py`](../src/vortex_rdflib/pushdown/subselect.py) | sub-SELECTs, each solved once per query and active graph, and those alike once; |
 | &nbsp;&nbsp;[`bgp.py`](../src/vortex_rdflib/pushdown/bgp.py) | basic graph patterns: one pattern matched whole, several handed to the planner; |
 | &nbsp;&nbsp;[`planner.py`](../src/vortex_rdflib/pushdown/planner.py) | the incremental join planner: counts, the seed, each step's probes, keep-scan or hash join within the pair budget; |
 | &nbsp;&nbsp;[`pushed.py`](../src/vortex_rdflib/pushdown/pushed.py) | the FILTER conjuncts a FILTER hands down into its block; |
@@ -86,7 +86,7 @@ current around each of its steps
 | `SelectQuery`, `AskQuery`, `ConstructQuery`, `DescribeQuery`, offered first, with no scope current | [`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L105): opens the query's scope, then hands the node back to rdflib's `evalPart`, which offers it again |
 | `BGP`, `Filter`, `LeftJoin`, `Minus`, `Graph` | [`_eval_block_node`](../src/vortex_rdflib/pushdown/blocks.py#L26) |
 | `Join` | [`_eval_join`](../src/vortex_rdflib/pushdown/solution_joins.py#L52): a block, else the join of its sides' solutions |
-| `ToMultiSet` | [`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L49): a `VALUES` table as a block, a sub-SELECT from its solutions |
+| `ToMultiSet` | [`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L53): a `VALUES` table as a block, a sub-SELECT from its solutions |
 | `Project`, `Slice`, `Distinct`, `OrderBy` | [`_eval_head`](../src/vortex_rdflib/pushdown/head.py#L126) |
 | `AggregateJoin` | [`_eval_aggregate`](../src/vortex_rdflib/pushdown/aggregate.py#L33) |
 | `Extend` | [`_eval_renames`](../src/vortex_rdflib/pushdown/renames.py#L69): a chain of renames and computed numbers in one step |
@@ -1675,14 +1675,14 @@ a sub-SELECT there sees all of them, its private variables included: above,
 each offer's average would cover that offer's own price alone.
 
 - **Sub-SELECT**
-  ([`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L49)): solved
+  ([`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L53)): solved
   once per query and active graph, in a context that keeps only the query's
-  `initBindings` ([`_alone`](../src/vortex_rdflib/pushdown/subselect.py#L79)).
+  `initBindings` ([`_alone`](../src/vortex_rdflib/pushdown/subselect.py#L135)).
   Each evaluation rdflib asks for is answered with the solutions compatible
   with the context's bindings of the variables the sub-SELECT projects: the
   rows a join with the context's row keeps. The first evaluation reads the
   solutions as rdflib makes them
-  ([`_Solved.streamed`](../src/vortex_rdflib/pushdown/subselect.py#L304)), so
+  ([`_Solved.streamed`](../src/vortex_rdflib/pushdown/subselect.py#L390)), so
   a sub-SELECT evaluated once is streamed, and keeps them in the query's
   scope once it has read them to their end. The later evaluations read the
   kept solutions, through an index on the projected variables the context
@@ -1690,8 +1690,27 @@ each offer's average would cover that offer's own price alone.
   `LIMIT`, an `EXISTS` that found its row) keeps nothing, and the next one
   solves the sub-SELECT whole. Under `GRAPH ?g`, rdflib makes each named
   graph active in turn, and the sub-SELECT is solved once in each.
+- **Sub-SELECTs alike**
+  ([`_Solved.share`](../src/vortex_rdflib/pushdown/subselect.py#L348)): a
+  sub-SELECT alike to the letter to one the query solved in the same graph
+  takes the solutions that one kept instead of being solved again, as BSBM
+  BI Q5's count of reviews per country and product does, once under its
+  `MAX` and once beside it (vortex-rdflib#104). Each is solved on its own, so
+  both have the same solutions. rdflib's own comparison of their algebra is
+  quick to tell most apart, but it leaves out an operator's name (`MIN(?x)`
+  equals `MAX(?x)`) and a language tag's case, which `LANG` keeps, so
+  [`_shape`](../src/vortex_rdflib/pushdown/subselect.py#L93) compares those it
+  finds equal to the letter. A sub-SELECT that may make a new value at each
+  evaluation — one that calls `RAND`, `BNODE`, `UUID`, `STRUUID` or a
+  function other than an XML Schema cast, which an application may have
+  registered as anything — is solved again. So is one of a query that such
+  a function runs while another is evaluated: it shares that one's scope,
+  but is an evaluation of its own, over its own store and `initBindings`.
+  rdflib's contexts of one evaluation share a blank-node map, and the
+  solved sub-SELECTs are listed by its id. Each list keeps its map, so no
+  later evaluation's map gets that id while the list lives.
 - **Sub-SELECT of an aggregate**
-  ([`_coded`](../src/vortex_rdflib/pushdown/subselect.py#L107)): a sub-SELECT
+  ([`_coded`](../src/vortex_rdflib/pushdown/subselect.py#L163)): a sub-SELECT
   whose query is an aggregate's solutions renamed and filtered by its
   `HAVING` — rdflib's `Project` over the [renames](#renames) and the
   `HAVING`'s `Filter` over an `AggregateJoin` the hook answers — is solved at
@@ -1712,7 +1731,7 @@ each offer's average would cover that offer's own price alone.
     (COUNT(?review) > 0)`, a second `COUNT`. The `HAVING` keeps the
     solutions it holds for, decided as a [FILTER](#filter) over rows of
     codes is
-    ([`_having`](../src/vortex_rdflib/pushdown/subselect.py#L212)): an
+    ([`_having`](../src/vortex_rdflib/pushdown/subselect.py#L268)): an
     aggregate's result the store lacks is a code of the query's own, read
     as its term, and one that errs is unbound, so its test errs and the
     solution goes. The expression sees the solution's variables and the
@@ -2427,7 +2446,12 @@ shapes under
   rdflib's join over solutions reads the kept codes, that `initBindings`
   reach them and the `HAVING`, and that literal keys in other spellings,
   a blank node and terms the store lacks answer as the solutions read as
-  rdflib's terms do.
+  rdflib's terms do. It checks that a sub-SELECT alike to one solved before
+  in the query and graph takes its solutions, spelled apart or not, and that
+  one alike but for an operator's name or a language tag's case, one that
+  makes new values or calls an application's function, one in another
+  graph and one of a query run inside another are solved again, against
+  Oxigraph or rdflib.
 - [`tests/pushdown/test_pushdown_sorted_subselects.py`](../tests/pushdown/test_pushdown_sorted_subselects.py)
   checks heads that sort or deduplicate a sub-SELECT alone, or a `UNION`,
   against Oxigraph, in order, file-backed and in memory: a ranked count under

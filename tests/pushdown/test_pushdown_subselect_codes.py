@@ -13,8 +13,10 @@ against Oxigraph's, and against rdflib's own where rdflib departs from
 SPARQL in ways the hook keeps."""
 
 import pytest
-from rdflib import Dataset, URIRef, Variable
-from rdflib.plugins.sparql import evaluate
+from rdflib import Dataset, Literal, URIRef, Variable
+from rdflib.plugins.sparql import algebra, evaluate
+from rdflib.plugins.sparql.operators import register_custom_function, unregister_custom_function
+from rdflib.plugins.sparql.parser import parseQuery
 from tests import oracle
 from tests.support import both_ways, captured_trace
 from vortex_rdf import serialize_rdf
@@ -179,7 +181,87 @@ RDFLIB = {
         {{ {_PER_PRODUCT} }} }} GROUP BY ?p""",
 }
 
-ORACLE = {**OVER, **BESIDE, **HAVING, **TERMS, **IN_GRAPHS}
+#: _PER_PRODUCT spelled apart: its algebra is equal to _PER_PRODUCT's.
+_PER_PRODUCT_AGAIN = """SELECT ?f ?p (COUNT(*) AS ?n) {
+    ?p <http://ex/feature> ?f .
+    ?o <http://ex/product> ?p . } GROUP BY ?f ?p"""
+#: A sum per graph: 3 in <http://ex/g1>, 7 in <http://ex/g2>.
+_SCORES = "SELECT (SUM(?v) AS ?t) WHERE { ?s <http://ex/score> ?v }"
+
+#: Queries holding two equal sub-SELECTs (vortex-rdflib#104), by name, each
+#: with how many sub-SELECTs it solves and how many take the solutions of an
+#: equal one: BSBM BI Q5's shape, its count per product once under a MAX and
+#: once beside it. They project no product: one is a blank node, whose label
+#: is each engine's own.
+TWICE = {
+    "beside": (
+        f"SELECT ?f ?n WHERE {{ {{ {_PER_PRODUCT} }} {{ {_PER_PRODUCT_AGAIN} }} }}",
+        1,
+        1,
+    ),
+    "max-and-beside": (
+        f"""SELECT ?f ?n WHERE {{
+        {{ SELECT ?f (MAX(?n) AS ?m) WHERE {{ {{ {_PER_PRODUCT} }} }} GROUP BY ?f }}
+        {{ {_PER_PRODUCT_AGAIN} }}
+        FILTER(?n = ?m) }}""",
+        2,
+        1,
+    ),
+    "in-two-graphs": (
+        f"""SELECT ?t WHERE {{ {{ GRAPH <http://ex/g1> {{ {{ {_SCORES} }} }} }}
+        UNION {{ GRAPH <http://ex/g2> {{ {{ {_SCORES} }} }} }} }}""",
+        2,
+        0,
+    ),
+}
+
+#: Equal sub-SELECTs whose query makes a new value at each call (§17.4), by
+#: name: each solved on its own, so the join on those values keeps no row.
+FRESH = {
+    name: f"""SELECT * WHERE {{
+        {{ SELECT ?p ({call} AS ?x) WHERE {{ ?o <http://ex/product> ?p }} }}
+        {{ SELECT ?p ({call} AS ?x) WHERE {{ ?o <http://ex/product> ?p }} }} }}"""
+    for name, call in (
+        ("struuid", "STRUUID()"),
+        ("uuid", "UUID()"),
+        ("bnode", "BNODE()"),
+        ("rand", "RAND()"),
+    )
+}
+
+#: Sub-SELECTs alike but for an operator's name, which rdflib's algebra
+#: leaves out of its comparison (a ``CompValue`` compares as a dict): each
+#: solved on its own. The least price of each product joined with its
+#: greatest keeps p2's and p3's alone; streamed in a UNION, the first is
+#: kept before the second is evaluated. Each projects a variable bound on
+#: every row: rdflib drops a solution that binds nothing.
+UNLIKE = {
+    "min-and-max": """SELECT ?v WHERE {
+        { SELECT ?p (MIN(?x) AS ?v) WHERE { ?o <http://ex/product> ?p ; <http://ex/price> ?x }
+          GROUP BY ?p }
+        { SELECT ?p (MAX(?x) AS ?v) WHERE { ?o <http://ex/product> ?p ; <http://ex/price> ?x }
+          GROUP BY ?p } }""",
+    "ucase-and-lcase": """SELECT ?o ?u WHERE {
+        { SELECT ?o (UCASE(?x) AS ?u) WHERE { ?o <http://ex/price> ?x } }
+        UNION { SELECT ?o (LCASE(?x) AS ?u) WHERE { ?o <http://ex/price> ?x } } }""",
+}
+
+#: Sub-SELECTs alike but for a language tag's case, which rdflib's literals
+#: leave out of their comparison, though LANG keeps it as written.
+LANGUAGE_CASE = """SELECT ?l WHERE {
+    { SELECT (LANG("a"@EN) AS ?l) WHERE { } }
+    UNION { SELECT (LANG("a"@en) AS ?l) WHERE { } } }"""
+
+ORACLE = {
+    **OVER,
+    **BESIDE,
+    **HAVING,
+    **TERMS,
+    **IN_GRAPHS,
+    **{name: sparql for name, (sparql, _, _) in TWICE.items()},
+    **FRESH,
+    **UNLIKE,
+}
 
 
 @pytest.fixture(scope="module")
@@ -333,6 +415,93 @@ def test_a_having_left_to_rdflib_stays_rdflib_s(quads_file, monkeypatch):
     assert len(tables) == 1
 
 
+@pytest.mark.parametrize(("sparql", "solved", "shared"), TWICE.values(), ids=TWICE.keys())
+def test_an_equal_sub_select_takes_the_solutions_of_the_first(
+    quads_file, monkeypatch, capsys, sparql, solved, shared
+):
+    """A sub-SELECT is solved on its own, so one whose algebra is equal to a
+    sub-SELECT's solved before in the query and graph takes that one's
+    solutions instead of being solved again (vortex-rdflib#104); one in
+    another graph is solved there."""
+    dataset = _dataset(quads_file)
+    _traced(monkeypatch, capsys)
+    _rows(dataset, sparql)
+    trace = captured_trace(capsys)
+    assert len(_events(trace, "subselect_solved")) == solved
+    assert len(_events(trace, "subselect_shared")) == shared
+
+
+@pytest.mark.parametrize("sparql", FRESH.values(), ids=FRESH.keys())
+def test_a_sub_select_making_new_values_is_solved_again(quads_file, monkeypatch, capsys, sparql):
+    """RAND, BNODE, UUID and STRUUID make a new value at each call, so an
+    equal sub-SELECT that calls one is solved again, its values its own."""
+    dataset = _dataset(quads_file)
+    _traced(monkeypatch, capsys)
+    assert _rows(dataset, sparql) == []
+    assert _events(captured_trace(capsys), "subselect_shared") == []
+
+
+@pytest.mark.parametrize("sparql", UNLIKE.values(), ids=UNLIKE.keys())
+def test_sub_selects_alike_but_for_an_operator_are_each_solved(
+    quads_file, monkeypatch, capsys, sparql
+):
+    dataset = _dataset(quads_file)
+    _traced(monkeypatch, capsys)
+    _rows(dataset, sparql)
+    assert _events(captured_trace(capsys), "subselect_shared") == []
+
+
+def test_sub_selects_alike_but_for_a_language_tag_s_case_are_each_solved(quads_file):
+    with_pushdown, without_pushdown = both_ways(_dataset(quads_file), LANGUAGE_CASE)
+    assert with_pushdown == without_pushdown
+    assert sorted(str(row[0]) for row in without_pushdown) == ["EN", "en"]
+
+
+def test_a_sub_select_calling_an_application_s_function_is_solved_again(
+    quads_file, monkeypatch, capsys
+):
+    """A function an application registers may make a new value at each
+    call, as this counter does, so an equal sub-SELECT that calls one is
+    solved again: the join on the counts keeps no row."""
+    counter = iter(range(1, 1000))
+    iri = URIRef("http://ex/next")
+    register_custom_function(iri, lambda expr, ctx: Literal(next(counter)), raw=True)
+    try:
+        dataset = _dataset(quads_file)
+        _traced(monkeypatch, capsys)
+        sparql = f"""SELECT * WHERE {{
+            {{ SELECT ?p (<{iri}>() AS ?x) WHERE {{ ?o <http://ex/product> ?p }} }}
+            {{ SELECT ?p (<{iri}>() AS ?x) WHERE {{ ?o <http://ex/product> ?p }} }} }}"""
+        assert _rows(dataset, sparql) == []
+        assert _events(captured_trace(capsys), "subselect_shared") == []
+    finally:
+        unregister_custom_function(iri)
+
+
+def test_a_query_run_inside_another_solves_its_own_sub_selects(quads_file, tmp_path):
+    """A query an application's function runs while another is evaluated
+    shares that one's scope, but not the solutions of its sub-SELECTs: an
+    alike sub-SELECT is solved again, over the inner query's own store."""
+    source = tmp_path / "other.nq"
+    source.write_text("<http://ex/o9> <http://ex/product> <http://ex/p9> .\n", encoding="utf-8")
+    serialize_rdf(str(source), str(tmp_path / "other.vortex"), layout="dictionary")
+    other = _dataset(str(tmp_path / "other.vortex"))
+    counted = "SELECT (COUNT(*) AS ?n) WHERE { ?o <http://ex/product> ?p }"
+    iri = URIRef("http://ex/inner")
+
+    def inner(expr, ctx):
+        return next(iter(other.query(f"SELECT ?n WHERE {{ {{ {counted} }} }}")))[0]
+
+    register_custom_function(iri, inner, raw=True)
+    try:
+        rows = _rows(
+            _dataset(quads_file), f"SELECT ?n ?m WHERE {{ {{ {counted} }} BIND(<{iri}>() AS ?m) }}"
+        )
+    finally:
+        unregister_custom_function(iri)
+    assert rows == [(f'"6"^^{_INT}', f'"1"^^{_INT}')]
+
+
 @pytest.mark.parametrize("sparql", TERMS.values(), ids=TERMS.keys())
 def test_a_sub_select_of_another_query_is_joined_as_its_terms(quads_file, monkeypatch, sparql):
     """A computed number over the aggregate is a step of the hook's renames
@@ -473,3 +642,30 @@ def test_codes_answer_as_the_terms_encoded_again(moved_file, monkeypatch, in_mem
     coded = _rows(dataset, sparql)
     monkeypatch.setattr(subselect, "_coded", lambda ctx, store, inner: None)
     assert _rows(dataset, sparql) == coded
+
+
+def test_twins_are_listed_for_the_blank_node_map_of_one_evaluation():
+    """The sub-SELECTs that one evaluation solved are taken only by that
+    evaluation's own. Their list is keyed by the id of the evaluation's
+    blank-node map and keeps the map, so another evaluation that gets the
+    id once the first map is freed (simulated here with the same key) starts
+    a list of its own."""
+    query = algebra.translateQuery(
+        parseQuery("SELECT ?n WHERE { { SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o } } }")
+    )
+    parts: list = []
+    algebra.traverse(
+        query.algebra,
+        visitPre=lambda node: (
+            parts.append(node) if getattr(node, "name", None) == "ToMultiSet" else None
+        ),
+    )
+    [part] = parts
+    first, second, third = (subselect._Solved(part, part.p) for _ in range(3))
+    twins: dict = {}
+    key, mine, another = (12345, "<urn:graph>"), {}, {}
+    assert not first.share(twins, key, mine)
+    first.rows = []
+    assert not second.share(twins, key, another)
+    second.rows = []
+    assert third.share(twins, key, another)
