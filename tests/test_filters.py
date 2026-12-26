@@ -911,6 +911,60 @@ def test_a_cast_of_a_string_is_read_from_the_spelling(cast):
             assert _seen(read) == _seen(expected), (cast, spelling, read, expected)
 
 
+def _plain_string(spelling: str) -> str | None:
+    """A term's string — a literal's lexical form, an IRI — where it is a
+    plain numeral, digits with at most one point, and the spelling escapes
+    no character; ``None`` otherwise."""
+    if "\\" in spelling:
+        return None
+    try:
+        view = parse_spelling(spelling)
+    except ValueError:
+        return None
+    if view.kind == BLANK:
+        return None
+    digits = view.lex.replace(".", "", 1)
+    return view.lex if digits.isascii() and digits.isdigit() else None
+
+
+_BSBM_USD = "http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/USD"
+
+
+@pytest.mark.parametrize("target", ["float", "double", "integer", "decimal"])
+def test_a_batch_reads_plain_numerals_as_the_cast_does(target):
+    """A cast of a string to a float or a double reads, in one batch, the
+    number of each spelling whose string is a plain numeral, as the cast of
+    that spelling alone reads it, with no term view (vortex-rdflib#110): the
+    float numerals' halfway points, edges, long numerals and prices, written
+    as BSBM writes a price, as simple literals, tagged and as IRIs. It reads
+    no other spelling, which the cast of the spelling alone reads; and for
+    another target it reads none."""
+    spelled = filters.compiler.spelled_value(
+        filter_expr(f"xsd:{target}(xsd:string(?v)) = 1").expr, V
+    )
+    assert spelled is not None
+    forms = (f'"{{}}"^^<{_BSBM_USD}>', '"{}"', '"{}"@en', "<{}>")
+    plain = [form.format(text) for text in FLOAT_NUMERALS for form in forms]
+    others = [s for s in SPELLINGS if s is not None] + CAST_SPELLINGS
+    spellings = plain + others
+    numbers = spelled.numbers(spellings)
+    assert len(numbers) == len(spellings)
+    if target in ("integer", "decimal"):
+        assert numbers == [None] * len(spellings)
+        return
+    read = 0
+    for spelling, number in zip(spellings, numbers, strict=True):
+        if _plain_string(spelling) is None:
+            assert number is None, spelling
+        else:
+            alone = spelled(spelling)
+            assert isinstance(alone, TermView), spelling
+            assert number == filters.values.numeric_operand(alone), spelling
+            assert type(number[1]) is float, spelling
+            read += 1
+    assert read >= len(plain)
+
+
 @pytest.mark.parametrize(
     "sparql_expr",
     [

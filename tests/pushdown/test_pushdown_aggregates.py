@@ -601,14 +601,14 @@ def test_a_filter_reads_the_values_its_average_read(tmp_path, monkeypatch):
     the value the AVG computed at each price code, without the price's
     spelling; and it keeps each average's number, reading it once, not once
     per row. The query decodes each price once, for the AVG, which reads its
-    number from the spelling without a term view (vortex-rdflib#94), and
-    parses each price and each average once. The answer is Oxigraph's."""
+    number from the spelling without a term view (vortex-rdflib#94), in one
+    batch with the other prices (vortex-rdflib#110), and parses each average
+    once. The answer is Oxigraph's."""
     usd = "http://ex.org/USD"
-    lines, prices = [], []
+    lines = []
     for i in range(60):
         offer, product = f"<{EX}o{i}>", f"<{EX}p{i % 7}>"
         price = f"{(i * 7919) % 4000 / 4:.2f}"
-        prices.append(price)
         lines.append(f"{offer} <{EX}product> {product} .\n")
         lines.append(f'{offer} <{EX}price> "{price}"^^<{usd}> .\n')
     average = (
@@ -632,7 +632,7 @@ def test_a_filter_reads_the_values_its_average_read(tmp_path, monkeypatch):
     read = filters.parse_spelling
     monkeypatch.setattr(filters, "parse_spelling", lambda s: spelled.append(s) or read(s))
     rows = run(graph, PREFIXES + sparql)
-    assert sorted(parsed) == sorted([*set(prices), *averages])
+    assert sorted(parsed) == sorted(averages)
     assert spelled == []
     store = pyoxigraph.Store()
     store.load("".join(lines).encode(), pyoxigraph.RdfFormat.N_TRIPLES)
@@ -640,6 +640,56 @@ def test_a_filter_reads_the_values_its_average_read(tmp_path, monkeypatch):
     assert isinstance(solutions, pyoxigraph.QuerySolutions)
     theirs = {s["product"].value: int(s["below"].value) for s in solutions}
     assert {str(product): int(below) for product, below in rows} == theirs
+
+
+def test_bi_q8s_casts_read_plain_numerals_in_one_batch(tmp_path, monkeypatch):
+    """BSBM BI Q8's AVG and FILTER read the number of each price whose
+    string is a plain numeral in one batch, from the prices' spellings, with
+    no term view: the cast of one spelling reads only the prices written
+    otherwise, each once. The batch reads each price once, for the AVG,
+    whose numbers the FILTER reads (vortex-rdflib#110). The answer is the
+    one every price's view reads."""
+    usd = "http://ex.org/USD"
+    lines, spellings = [], set()
+    for i in range(60):
+        offer, product = f"<{EX}o{i}>", f"<{EX}p{i % 7}>"
+        price = f"{(i * 7919) % 4000 / 4:.2f}"
+        if i in (5, 6):
+            price = ("1.25E2", " 30 ")[i - 5]  # no plain numeral
+        spelling = f'"{price}"^^<{usd}>'
+        spellings.add(spelling)
+        lines.append(f"{offer} <{EX}product> {product} .\n")
+        lines.append(f"{offer} <{EX}price> {spelling} .\n")
+    sparql = PREFIXES + (
+        "SELECT ?product (COUNT(?offer) AS ?below) WHERE { "
+        "?offer ex:product ?product ; ex:price ?price "
+        "{ SELECT ?product (AVG(xsd:float(xsd:string(?price))) AS ?avg) "
+        "WHERE { ?offer ex:product ?product ; ex:price ?price } GROUP BY ?product } "
+        "FILTER(xsd:float(xsd:string(?price)) < ?avg) } GROUP BY ?product"
+    )
+    graph = _graph(tmp_path, lines)
+    register_sparql_pushdown()
+    cast: list = []
+    original = values._cast_lexical
+    monkeypatch.setattr(
+        values, "_cast_lexical", lambda target, text: cast.append(text) or original(target, text)
+    )
+    batched: list = []
+    numbers = values.SpelledCast.numbers
+    monkeypatch.setattr(
+        values.SpelledCast,
+        "numbers",
+        lambda self, given: batched.extend(given) or numbers(self, given),
+    )
+    spelled: list = []
+    read = filters.parse_spelling
+    monkeypatch.setattr(filters, "parse_spelling", lambda s: spelled.append(s) or read(s))
+    rows = run(graph, sparql)
+    assert sorted(cast) == ["1.25E2", "30"]
+    assert sorted(batched) == sorted(spellings)
+    assert [s for s in spelled if s.endswith(f"<{usd}>")] == []
+    monkeypatch.setattr(filters.compiler, "spelled_value", lambda node, var: None)
+    assert rows == run(graph, sparql)
 
 
 #: Terms a cast of a string reads, three groups round robin: a group of
