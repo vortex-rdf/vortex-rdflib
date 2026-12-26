@@ -418,7 +418,7 @@ def _apply_exists(
 
     def joined(keys) -> Relation:
         ia = [rel.schema.index(v) for v in shared]
-        return rel.with_rows([row for row in rows if (tuple(row[i] for i in ia) in keys) != negate])
+        return rel.with_rows(relation._rows_keyed(rows, ia, keys, negate))
 
     reading = (rel.schema, renamed)
     keys = None if held is None else held.get(reading)
@@ -456,8 +456,7 @@ def _apply_exists(
         # Where the body's solutions leave a key unbound, rdflib's body sees
         # the row's own binding of it, which a semi-join cannot.
         return generic()
-    ib = [inner.schema.index(v) for v in shared]
-    keys = {tuple(row[i] for i in ib) for row in relation._code_rows(inner)}
+    keys = relation._key_set(inner, [inner.schema.index(v) for v in shared])
     if held is not None and apart:
         held[reading] = keys
     return joined(keys)
@@ -951,11 +950,9 @@ def _solve_minus(ctx, store, node: algebra.Minus, frame: _Frame) -> Relation:
             return left.with_rows([])
         return left.with_rows(left_rows)
     relation._shared_key_ok(left, right, shared)
+    keys = relation._key_set(right, [right.schema.index(v) for v in shared])
     ia = [left.schema.index(v) for v in shared]
-    ib = [right.schema.index(v) for v in shared]
-    keys = {tuple(rb[i] for i in ib) for rb in relation._code_rows(right)}
-    rows = [ra for ra in left_rows if tuple(ra[i] for i in ia) not in keys]
-    return left.with_rows(rows)
+    return left.with_rows(relation._rows_keyed(left_rows, ia, keys, negate=True))
 
 
 def _plan_side(
