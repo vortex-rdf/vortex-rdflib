@@ -58,7 +58,8 @@ class _Unread:
         return "UNREAD"  # pickled by name: a copied view keeps the one marker
 
 
-#: A view's number before anything has read it (``TermView.operand``).
+#: A view's number, or the value it compares as, before anything has read
+#: it (``TermView.operand``, ``TermView.compared``).
 UNREAD = _Unread()
 
 
@@ -71,11 +72,13 @@ class TermView:
     (``None`` for plain and language-tagged literals) and ``lang`` the
     language tag; for an IRI ``lex`` is the IRI, for a blank node the label.
     ``operand`` is the number the view reads as, kept by the first read
-    (``filters.values.numeric_operand``), :data:`UNREAD` until then: a
-    view compared on many rows is parsed once.
+    (``filters.values.numeric_operand``), and ``compared`` the value it
+    compares as, a date's or a dateTime's among them
+    (``filters.values.literal_value``); each is :data:`UNREAD` until
+    then: a view compared on many rows is parsed once.
     """
 
-    __slots__ = ("kind", "lex", "dt", "lang", "operand")
+    __slots__ = ("kind", "lex", "dt", "lang", "operand", "compared")
 
     def __init__(self, kind: str, lex: str, dt: str | None = None, lang: str | None = None):
         self.kind = kind
@@ -83,6 +86,7 @@ class TermView:
         self.dt = dt
         self.lang = lang
         self.operand: tuple | _Unread | None = UNREAD
+        self.compared: tuple | _Unread | None = UNREAD
 
     def __repr__(self) -> str:
         return f"TermView({self.kind}, {self.lex!r}, dt={self.dt!r}, lang={self.lang!r})"

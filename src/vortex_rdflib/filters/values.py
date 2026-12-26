@@ -545,7 +545,7 @@ class _NumberView(TermView):
 
     def __init__(self, operand: tuple):
         self.kind, self.dt, self.lang = LITERAL, _RANK_TYPE[operand[0]], None
-        self.operand = operand
+        self.operand, self.compared = operand, UNREAD
 
     def __getattr__(self, name: str):
         # Only reached for an empty slot: `lex`, until it is first read.
@@ -702,7 +702,16 @@ def _left_open(view: TermView) -> bool:
 def literal_value(view: TermView):
     """``(space, value)`` of a literal in a value space SPARQL compares
     (:data:`_SPACES`), or ``None`` for one it does not: an unknown datatype,
-    or an ill-typed literal of a known one."""
+    or an ill-typed literal of a known one. The view keeps the answer
+    (``TermView.compared``), so a date or a dateTime compared on many rows
+    is parsed once, as a number is (vortex-rdflib#112)."""
+    compared = view.compared
+    if compared is UNREAD:
+        compared = view.compared = _literal_value(view)
+    return compared
+
+
+def _literal_value(view: TermView):
     if view.lang:
         return _LANG, (view.lex, view.lang.lower())
     dt = view.dt
