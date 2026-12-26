@@ -39,7 +39,7 @@ feature, and where in the code each step happens.
 | &nbsp;&nbsp;[`values.py`](../src/vortex_rdflib/filters/values.py) | SPARQL 1.1's value semantics over parsed spellings: numbers and their arithmetic, equality, order, truth, `REGEX`; |
 | &nbsp;&nbsp;[`compiler.py`](../src/vortex_rdflib/filters/compiler.py) | the fast route, a whitelist of shapes compiled to a predicate over parsed spellings; |
 | &nbsp;&nbsp;[`native.py`](../src/vortex_rdflib/filters/native.py) | the shapes vortex-rdf decides: recognized, pushed into a match as keeps, or evaluated over the codes a query produced. |
-| [`query_scope.py`](../src/vortex_rdflib/query_scope.py) | What a query learns about terms — decoded terms, alias classes, the codes of constants outside the dictionary — kept for that query alone, with its cancel token and its trace. |
+| [`query_scope.py`](../src/vortex_rdflib/query_scope.py) | What a query learns about terms — decoded terms, alias classes, the codes of constants outside the dictionary — kept for that query alone, with its cancel token and its trace; a query run during another's evaluation has a scope of its own. |
 | [`trace.py`](../src/vortex_rdflib/trace.py) | The query trace (`VORTEX_RDF_TRACE_QUERY=1`): one per query, kept on its scope, and a native keep and a batch probe as its JSON. |
 | [`boundary.py`](../src/vortex_rdflib/boundary.py) | Every call into vortex-rdf's store and term dictionary: the query's cancel token by one policy, the trace's native events and the work counters, and the bare handles when nothing observes. |
 | [`nodes.py`](../src/vortex_rdflib/nodes.py) | rdflib's query nodes and terms, read as rdflib answers them without its slow paths: a node's field as the dict item it is, a term told by its exact class. |
@@ -73,17 +73,17 @@ every supported subtree below them.
 
 **One scope per query.** rdflib offers the hook the query node itself first.
 The hook opens the query's scope there
-([`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L105)) and hands the node
+([`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L106)) and hands the node
 back to rdflib's `evalPart`, so every node below runs inside it. With a scope
 current, the hook answers a node only through a handler: `AskQuery` has one,
 `SelectQuery` none, so rdflib evaluates it. A lazy result keeps the scope
 current around each of its steps
-([`_scoped_iterator`](../src/vortex_rdflib/pushdown/hook.py#L174)). See
+([`_scoped_iterator`](../src/vortex_rdflib/pushdown/hook.py#L185)). See
 [Caches and lifetimes](#caches-and-lifetimes).
 
 | Algebra node | Handler |
 | --- | --- |
-| `SelectQuery`, `AskQuery`, `ConstructQuery`, `DescribeQuery`, offered first, with no scope current | [`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L105): opens the query's scope, then hands the node back to rdflib's `evalPart`, which offers it again |
+| `SelectQuery`, `AskQuery`, `ConstructQuery`, `DescribeQuery`, offered first, with no scope current | [`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L106): opens the query's scope, then hands the node back to rdflib's `evalPart`, which offers it again |
 | `BGP`, `Filter`, `LeftJoin`, `Minus`, `Graph` | [`_eval_block_node`](../src/vortex_rdflib/pushdown/blocks.py#L26) |
 | `Join` | [`_eval_join`](../src/vortex_rdflib/pushdown/solution_joins.py#L52): a block, else the join of its sides' solutions |
 | `ToMultiSet` | [`_eval_multiset`](../src/vortex_rdflib/pushdown/subselect.py#L53): a `VALUES` table as a block, a sub-SELECT from its solutions |
@@ -1704,8 +1704,9 @@ each offer's average would cover that offer's own price alone.
   evaluation — one that calls `RAND`, `BNODE`, `UUID`, `STRUUID` or a
   function other than an XML Schema cast, which an application may have
   registered as anything — is solved again. So is one of a query that such
-  a function runs while another is evaluated: it shares that one's scope,
-  but is an evaluation of its own, over its own store and `initBindings`.
+  a function runs while another is evaluated: that query is an evaluation
+  of its own, over its own store and `initBindings`, with a scope of its own
+  ([Caches and lifetimes](#caches-and-lifetimes)).
   rdflib's contexts of one evaluation share a blank-node map, and the
   solved sub-SELECTs are listed by its id. Each list keeps its map, so no
   later evaluation's map gets that id while the list lives.
@@ -2252,11 +2253,20 @@ live in the query's scope, as do the solutions of each sub-SELECT, one set
 per active graph, and the table of each that is a leaf of a block, made in a
 context that binds none of its variables
 ([Sub-SELECTs and joins over solutions](#sub-selects-and-joins-over-solutions)). That scope is a `ContextVar`:
-[`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L105) opens it when rdflib
+[`_eval_scoped`](../src/vortex_rdflib/pushdown/hook.py#L106) opens it when rdflib
 offers the query node, and it stays current around each step of a lazy result
-([`_scoped_iterator`](../src/vortex_rdflib/pushdown/hook.py#L174)). It is dropped
+([`_scoped_iterator`](../src/vortex_rdflib/pushdown/hook.py#L185)). It is dropped
 when the last solution is produced, or when the result is closed or
-garbage-collected. The scope holds the query's cancel token too
+garbage-collected. A query run while another is evaluated, as an
+application's SPARQL function can run one, gets a scope of its own. rdflib's
+contexts of one query evaluation share one blank-node map
+(`QueryContext.bnodes`), which the scope keeps, and the hook opens another
+scope for a node offered with another map
+([`_eval_part`](../src/vortex_rdflib/pushdown/hook.py#L61)). So a prepared query
+run that way under other `initBindings`, or over another store, solves its
+sub-SELECTs again instead of taking the solutions kept for the same algebra
+node (vortex-rdflib#108). It runs under the outer query's cancel token and
+adds its events to that query's trace. The scope holds the query's cancel token too
 (`QueryScope.cancel`), copied from the token current when the query starts, so
 a lazy result keeps the token of the query that made it, and the token goes
 with the scope. `Store.triples()` called outside a query (rdflib's non-SPARQL
@@ -2568,7 +2578,11 @@ shapes under
   check against rdflib's normalization over generated lexical forms, and the
   alias classes against rdflib's term equality over a generated store.
 - [`tests/test_query_scope.py`](../tests/test_query_scope.py) checks that
-  nothing a query learns outlives it, its cancel token included.
+  nothing a query learns outlives it, its cancel token included. A query run
+  while another is evaluated has a scope of its own: a prepared count run
+  per outer row under other `initBindings`, alone, joined with a pattern or
+  over another store, answers as rdflib does, under the outer query's cancel
+  token and in its trace.
 - [`tests/test_native_contract.py`](../tests/test_native_contract.py) pins the
   vortex-rdf API this package relies on: how stores open, what `filter_codes`
   answers and leaves undecided, how keeps and limits narrow a count, and the
