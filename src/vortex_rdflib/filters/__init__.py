@@ -378,14 +378,17 @@ def _python_routes(store, conjuncts: list, codes, views: dict) -> set:
 
 def _view_at(store, views: dict) -> Callable[[int], TermView]:
     """The term view of a code, parsed once, through ``views``: a dictionary
-    code decoded, a negative (query-constant) one taken from the query's
-    foreign terms."""
+    code decoded, a negative one taken from the query's foreign terms, or,
+    for a computed number, the view its code keeps, which holds its number
+    (``ForeignTerms.views``, vortex-rdflib#111)."""
 
     def view_at(code):
         view = views.get(code)
         if view is None:
             if code < 0:
-                view = views[code] = view_of(store._terms().foreign[code])
+                foreign = store._terms().foreign
+                view = foreign.views.get(code) or view_of(foreign[code])
+                views[code] = view
             else:
                 view = views[code] = parse_spelling(store._opened().codes.spelling(code))
         return view

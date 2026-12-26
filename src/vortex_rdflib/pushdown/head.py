@@ -258,7 +258,7 @@ def _trace_block_solved(store, rel: Relation, elapsed_ns: int) -> None:
         rows=relation._relation_rows(rel),
         columns=len(rel.schema),
         nullable_columns=len(rel.nullable),
-        foreign_terms=len(store._terms().foreign),
+        foreign_terms=store._terms().foreign_count(),
         elapsed_ns=elapsed_ns,
     )
 

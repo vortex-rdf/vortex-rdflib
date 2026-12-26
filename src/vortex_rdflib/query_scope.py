@@ -24,11 +24,33 @@ from collections.abc import Callable, MutableMapping
 from contextvars import ContextVar, Token
 from typing import TYPE_CHECKING
 
-from rdflib.term import Node
+from rdflib.term import Literal, Node
 from vortex_rdf import CancelToken
 
 if TYPE_CHECKING:
+    from .terms import TermView
     from .trace import QueryTrace
+
+
+class ForeignTerms(dict):
+    """The term of each negative code of a query (``QueryTerms.foreign``),
+    which stands for a term the dictionary lacks. A computed number given
+    its code by its value (``store._number_code``) keeps, in ``views``, the
+    term view of the literal rdflib makes of it
+    (``filters.values.written_number``), which a FILTER reads; that literal
+    is made the first time something reads the code's term, and only then
+    (vortex-rdflib#111)."""
+
+    __slots__ = ("views",)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.views: dict[int, TermView] = {}
+
+    def __missing__(self, code: int) -> Literal:
+        view = self.views[code]
+        term = self[code] = Literal(view.lex, datatype=view.dt)
+        return term
 
 
 class QueryTerms:
@@ -39,9 +61,14 @@ class QueryTerms:
     one no quad holds, ``pushdown.matching._coded``); ``alias_*`` are
     the literal codes classified for term aliasing (``pushdown.aliasing._alias_codes``):
     every code looked at, the code representing each typed term built, and
-    the codes whose term another code represents; ``foreign`` and
-    ``foreign_codes`` map the negative codes of query constants the
-    dictionary lacks to their terms and back; ``blank_graphs`` says, per
+    the codes whose term another code represents; ``foreign`` maps the
+    negative codes of the terms the dictionary lacks, query constants and
+    computed numbers, to their terms (:class:`ForeignTerms`), and
+    ``foreign_codes`` and ``foreign_numbers`` map them back: a literal a
+    computed number can be, typed ``xsd:integer``, ``xsd:decimal``,
+    ``xsd:float`` or ``xsd:double``, by its lexical form and datatype, so
+    that it has one code whether the query met it as a term or computed it,
+    and every other term by itself; ``blank_graphs`` says, per
     blank-node spelling, whether the file holds a graph by that name;
     ``values`` holds, per expression of one variable the fast route computes
     (by ``filters.exprs.value_key``), its value at each code it was
@@ -61,6 +88,7 @@ class QueryTerms:
         "alias_reps",
         "foreign",
         "foreign_codes",
+        "foreign_numbers",
         "blank_graphs",
         "values",
         "numbers",
@@ -72,11 +100,22 @@ class QueryTerms:
         self.alias_classified: set[int] = set()
         self.alias_firsts: dict[Node, int] = {}
         self.alias_reps: dict[int, int] = {}
-        self.foreign: dict[int, Node] = {}
+        self.foreign = ForeignTerms()
         self.foreign_codes: dict[Node, int] = {}
+        self.foreign_numbers: dict[tuple[str, str], int] = {}
         self.blank_graphs: dict[str, bool] = {}
         self.values: dict[tuple, dict] = {}
         self.numbers: dict[tuple, dict] = {}
+
+    def foreign_count(self) -> int:
+        """How many negative codes the query has given: each stands for one
+        key of ``foreign_codes`` or of ``foreign_numbers``. ``foreign`` holds
+        no literal of a computed number until something reads it."""
+        return len(self.foreign_codes) + len(self.foreign_numbers)
+
+    def next_foreign_code(self) -> int:
+        """The negative code a term the dictionary lacks gets next."""
+        return -1 - self.foreign_count()
 
 
 class QueryScope:
