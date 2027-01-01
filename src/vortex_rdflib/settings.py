@@ -215,6 +215,11 @@ class Settings:
     #: probes ahead of the caller's pulls. A batch of point lookups, by
     #: reference too, names none and runs under the binding's default.
     scan_lookahead: int = field(default_factory=_scan_lookahead)
+    #: Scanning counts per native call. Each may read the whole store, and a
+    #: call that has begun runs to its end, so this bounds what a cancelled
+    #: query still waits for. Larger calls gain nothing, and calls of 64 take
+    #: a tenth longer from a file.
+    scan_batch: int = 128
 
     #: Rows are read and decoded in slices that grow geometrically, from
     #: ``chunk_start`` rows by four times up to ``chunk_max``: the first keeps

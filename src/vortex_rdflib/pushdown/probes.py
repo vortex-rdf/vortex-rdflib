@@ -181,8 +181,7 @@ def _run_probes(store, probes, count: bool) -> _Answers:
     of them (:func:`_one_by_one`), on a file-backed store until one waits
     for the disk (:func:`_until_the_disk`). The native boundary is taken
     once (:mod:`vortex_rdflib.boundary`), so the query's cancel token is read
-    once: a batch call races it, a plain call races or checks it as the
-    boundary's policy says.
+    once, and checked before every call and every answer pulled.
     """
     answers = _Answers()
     if probes:
@@ -233,19 +232,25 @@ def _plain_matches(native, probes, answers: _Answers) -> Iterator:
 
 
 def _in_a_batch(store, native, probes, count: bool, answers: _Answers) -> Iterable:
-    """The answers of one batch call over ``probes``, every probe parsed
+    """The answers of a batch call over ``probes``, every probe parsed
     before any runs and a file-backed store overlapping their reads:
     ``count_quads_many``, made at once, or ``match_codes_many``, which the
     first pull makes (:func:`_batch_answers`). Point lookups run under the
     binding's default ``lookahead`` (``None``), probes that scan under
-    ``SETTINGS.scan_lookahead``."""
+    ``SETTINGS.scan_lookahead``, their counts ``SETTINGS.scan_batch`` to a
+    call."""
     first, _ = probes[0]
-    lookahead = None if store._opened().point_lookup(first) else SETTINGS.scan_lookahead
+    scans = not store._opened().point_lookup(first)
+    lookahead = SETTINGS.scan_lookahead if scans else None
     asked = [_batch_probe(*probe) for probe in probes]
     if not count:
         return _batch_answers(native, asked, lookahead, answers)
     answers.sent += len(asked)
-    return native.count_quads_many(asked, lookahead=lookahead)
+    size = SETTINGS.scan_batch if scans else len(asked)
+    counts: list[int] = []
+    for start in range(0, len(asked), size):
+        counts += native.count_quads_many(asked[start : start + size], lookahead=lookahead)
+    return counts
 
 
 def _batch_probe(n3, narrowing):

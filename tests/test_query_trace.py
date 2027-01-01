@@ -15,7 +15,7 @@ from tests.support import (
     three_predicate_graph,
     trace_events,
 )
-from vortex_rdf import Cancelled, CancelToken, serialize_rdf
+from vortex_rdf import serialize_rdf
 
 import vortex_rdflib.pushdown as pd
 from vortex_rdflib import (
@@ -26,7 +26,7 @@ from vortex_rdflib import (
     settings,
     trace,
 )
-from vortex_rdflib.cancel import CANCEL_TOKEN, cancel_scope
+from vortex_rdflib.cancel import CANCEL_TOKEN, Cancelled, CancelToken, cancel_scope
 from vortex_rdflib.open_file import OpenFile
 from vortex_rdflib.settings import SETTINGS
 
@@ -398,8 +398,8 @@ def test_a_traced_chunk_call_without_codes_returns_none(tmp_path):
 
 
 def test_the_traced_native_forwards_the_native_keywords(file_graph):
-    """Traced, the boundary passes a call's keywords on and gives it the
-    query's cancel token, which a scan, a chunked match and a batch race."""
+    """Traced, the boundary passes a call's keywords on and checks the
+    query's cancel token before each."""
     with cancel_scope(CancelToken()) as token, _tracing():
         traced: Any = boundary.native(file_graph.store)
         counts = traced.count_quads_many(_FOUR_PROBES, lookahead=1)

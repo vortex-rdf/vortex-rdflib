@@ -85,8 +85,8 @@ def test_version_is_0_17():
     assert vortex_rdf.__version__.split(".")[:2] == ["0", "17"]
 
 
-#: The 0.17 names, and the members of each that the batch, chunk, cancel,
-#: join, union and FILTER code of this package calls.
+#: The 0.17 names, and the members of each that the batch, chunk, join,
+#: union and FILTER code of this package calls.
 _SURFACE_0_17 = {
     "VortexRdfStore": (
         "ABSENT",
@@ -100,11 +100,9 @@ _SURFACE_0_17 = {
     "ColumnChunks": ("__iter__", "__next__"),
     "ProbeAnswers": ("__iter__", "__next__", "__len__"),
     "CodeChunks": ("__iter__", "__next__", "columns", "batch_rows"),
-    "CancelToken": ("cancel", "cancelled"),
     "U64Column": ("slice", "take", "run_starts", "join_count", "join_indices", "groups"),
     "CodeGroups": ("__len__", "count", "join", "gather"),
     "JoinTooLarge": ("pairs",),
-    "Cancelled": (),
 }
 
 
@@ -113,7 +111,6 @@ def test_surface_is_0_17():
         assert hasattr(vortex_rdf, name), name
         for member in members:
             assert hasattr(getattr(vortex_rdf, name), member), f"{name}.{member}"
-    assert issubclass(vortex_rdf.Cancelled, vortex_rdf.VortexRdfError)
     assert issubclass(vortex_rdf.JoinTooLarge, vortex_rdf.VortexRdfError)
 
 
@@ -289,40 +286,14 @@ def test_probe_answers_are_an_iterator_with_a_length(contract_store):
     ]
 
 
-def test_batch_calls_take_lookahead_and_cancel(contract_store):
+def test_batch_calls_take_a_lookahead(contract_store):
     store = VortexRdfStore(contract_store)
-    token = vortex_rdf.CancelToken()
-    assert store.count_quads_many(_PROBES, lookahead=1, cancel=token) == [7, 1, 0]
-    answers = store.match_codes_many(_PROBES, lookahead=1, cancel=token)
+    assert store.count_quads_many(_PROBES, lookahead=1) == [7, 1, 0]
+    answers = store.match_codes_many(_PROBES, lookahead=1)
     assert [len(_columns(answer)[0]) for answer in answers] == [7, 1, 0]
     for call in (store.count_quads_many, store.match_codes_many):
         with pytest.raises(ValueError, match="lookahead"):
             call(_PROBES, lookahead=0)
-    assert store.count_quads(cancel=token) == 7
-    assert len(_columns(store.match_codes(cancel=token))[0]) == 7
-    assert token.cancelled is False
-
-
-_CANCELLABLE = {
-    "match_codes": lambda store, token: store.match_codes(cancel=token),
-    "count_quads": lambda store, token: store.count_quads(cancel=token),
-    "match_codes_many": lambda store, token: store.match_codes_many(_PROBES, cancel=token),
-    "count_quads_many": lambda store, token: store.count_quads_many(_PROBES, cancel=token),
-    "match_code_chunks": lambda store, token: store.match_code_chunks(cancel=token),
-}
-
-
-@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
-@pytest.mark.parametrize("call", _CANCELLABLE)
-def test_a_cancelled_token_is_refused_at_the_call(contract_store, in_memory, call):
-    store = VortexRdfStore(contract_store, in_memory=in_memory)
-    token = vortex_rdf.CancelToken()
-    assert token.cancelled is False
-    token.cancel()
-    token.cancel()  # final: cancelling again does nothing
-    assert token.cancelled is True
-    with pytest.raises(vortex_rdf.Cancelled):
-        _CANCELLABLE[call](store, token)
 
 
 def test_join_too_large_carries_the_pair_count():

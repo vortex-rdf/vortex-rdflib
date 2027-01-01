@@ -8,9 +8,15 @@ import gc
 import pytest
 from rdflib import Graph, URIRef
 from tests.support import native_spy, run
-from vortex_rdf import Cancelled, CancelToken, serialize_rdf
+from vortex_rdf import serialize_rdf
 
-from vortex_rdflib import VortexRdflibStore, cancel_scope, register_sparql_pushdown
+from vortex_rdflib import (
+    Cancelled,
+    CancelToken,
+    VortexRdflibStore,
+    cancel_scope,
+    register_sparql_pushdown,
+)
 from vortex_rdflib.settings import SETTINGS
 
 EX = "http://ex.org/"

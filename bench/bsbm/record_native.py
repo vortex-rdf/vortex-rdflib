@@ -12,8 +12,7 @@ vortex-rdf build, separating native time from Python time.
 
 Not recorded: operations on the ``U64Column`` results the proxies return
 (``join_indices``, ``take``, ``distinct``, ``value_counts``), ``len()`` on the
-proxies, calls that raise (a call is logged once it has returned) and the
-``cancel`` token of a call, a per-query control rather than native work.
+proxies, and calls that raise (a call is logged once it has returned).
 """
 
 import argparse
@@ -60,8 +59,7 @@ class _Sink:
 
     def add(self, obj, method, args, kwargs, ns) -> None:
         if self.on:
-            recorded = {key: value for key, value in kwargs.items() if key != "cancel"}
-            self.calls.append([obj, method, encode_value(list(args)), encode_value(recorded), ns])
+            self.calls.append([obj, method, encode_value(list(args)), encode_value(kwargs), ns])
 
 
 class _Recorder:

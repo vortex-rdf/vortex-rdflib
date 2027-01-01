@@ -793,17 +793,13 @@ def test_a_query_that_raises_is_recorded_up_to_the_raise(tmp_path, tiny_store, m
     assert f"({len(measured)} raised)" in capsys.readouterr().err
 
 
-def test_recording_drops_the_cancel_token(tmp_path, tiny_store, monkeypatch):
-    """A token is a per-query control, not native work: the trace records the
-    other keywords of the call and replays without it."""
-    from vortex_rdf import CancelToken
-
-    def native_calls_with_a_token(graph, text, **kwargs):
+def test_recording_keeps_the_keywords_of_a_call(tmp_path, tiny_store, monkeypatch):
+    def native_calls(graph, text, **kwargs):
         native = graph.store._opened().native  # through the proxy once the measured stream runs
-        native.count_quads(limit=3, cancel=CancelToken())
-        list(native.match_codes_many([(None, None, None, None)], lookahead=2, cancel=CancelToken()))
+        native.count_quads(limit=3)
+        list(native.match_codes_many([(None, None, None, None)], lookahead=2))
 
-    monkeypatch.setattr(record_native, "run_instance", native_calls_with_a_token)
+    monkeypatch.setattr(record_native, "run_instance", native_calls)
     warmup, measured = tiny_streams(1, 1)
     trace = tmp_path / "trace.jsonl"
     record_native.record(str(tiny_store), False, warmup, measured, str(trace))

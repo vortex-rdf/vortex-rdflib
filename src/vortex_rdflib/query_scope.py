@@ -25,9 +25,9 @@ from contextvars import ContextVar, Token
 from typing import TYPE_CHECKING
 
 from rdflib.term import Literal, Node
-from vortex_rdf import CancelToken
 
 if TYPE_CHECKING:
+    from .cancel import CancelToken
     from .terms import TermView
     from .trace import QueryTrace
 

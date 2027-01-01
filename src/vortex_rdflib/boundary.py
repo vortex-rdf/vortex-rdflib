@@ -3,38 +3,30 @@ store's native handle goes through :func:`native`, and every call into its
 term dictionary through :func:`term_dict`.
 
 While something observes the call they hand out a proxy, one per call to
-them, which gives the call the query's cancel token by the policy below,
-emits the query trace's native events (:mod:`vortex_rdflib.trace`) and
-tallies the work counters (:mod:`vortex_rdflib.counters`), and wraps an
-iterator the call returns once. With nothing to observe — no cancel token, no
-traced query, the counters off — they hand back the store's own handles, so
-a call pays nothing for the boundary.
+them, which checks the query's cancel token, emits the query trace's native
+events (:mod:`vortex_rdflib.trace`) and tallies the work counters
+(:mod:`vortex_rdflib.counters`), and wraps an iterator the call returns once.
+With nothing to observe — no cancel token, no traced query, the counters
+off — they hand back the store's own handles, so a call pays nothing for the
+boundary.
 
-The cancel policy, for the token of the query being evaluated — its
-scope's (:mod:`~vortex_rdflib.query_scope`), or outside any query the one
-:func:`~vortex_rdflib.cancel.cancel_scope` set:
-
-- ``count_quads`` and ``match_codes`` race the token (``cancel=``) when the
-  call can scan a file-backed store: not on an in-memory store, which
-  finishes without waiting, not capped at one row (``limit``), and not a
-  point lookup (``OpenFile.point_lookup``). Any other checks the
-  token before the call (:func:`~vortex_rdflib.cancel.check_cancelled`).
-- ``get_quads`` checks the token before the call.
-- The batches (``count_quads_many``, ``match_codes_many``), the chunked
-  match (``match_code_chunks``) and its string columns
-  (``match_column_chunks``, on the call and on every chunk it pulls) always
-  race it.
-
-No caller passes ``cancel=`` itself.
+The token is that of the query being evaluated — its scope's
+(:mod:`~vortex_rdflib.query_scope`), or outside any query the one
+:func:`~vortex_rdflib.cancel.cancel_scope` set. Every native call of the
+store checks it before it is made, and so does every pull of an iterator one
+returned: the answers of ``match_codes_many``, the chunks of
+``match_code_chunks`` and ``match_column_chunks``. A call that has begun runs
+to its end; a caller that could send a long one sends it in parts
+(``SETTINGS.scan_batch``).
 """
 
 import time
 from typing import Any, Protocol
 
-from vortex_rdf import Cancelled, CancelToken, VortexRdfStore
+from vortex_rdf import VortexRdfStore
 
 from . import counters, query_scope, trace
-from .cancel import CANCEL_TOKEN, CANCELLED, check_cancelled
+from .cancel import CANCEL_TOKEN, Cancelled, CancelToken
 from .settings import SETTINGS
 from .terms import spelling_verdict
 
@@ -55,8 +47,6 @@ class NativeHandle(Protocol):
     def match_code_chunks(self, *pattern: Any, **options: Any) -> Any: ...
 
     def match_column_chunks(self, *pattern: Any, **options: Any) -> Any: ...
-
-    def get_quads(self, *pattern: Any, **options: Any) -> Any: ...
 
     def term_dict(self, *args: Any, **options: Any) -> Any: ...
 
@@ -177,21 +167,11 @@ def _rows(result) -> int:
 
 class _Native:
     """A store's native handle as one call reaches it while it is observed
-    (:func:`native`): the cancel policy applied, the call traced and counted.
-    Any method not named here passes through, counted. The two one-shot
-    calls apply the policy inline, over the open file's residency and
-    point-lookup test taken once: a point lookup under a token costs the
-    call's frame and the test's, as it did before the boundary."""
+    (:func:`native`): the query's cancel token checked, the call traced and
+    counted. Any method not named here passes through, counted. The check is
+    inline, so a call under a token costs the proxy's frame alone."""
 
-    __slots__ = (
-        "_inner",
-        "_token",
-        "_traced",
-        "_counted",
-        "_observed",
-        "_in_memory",
-        "_point_lookup",
-    )
+    __slots__ = ("_inner", "_token", "_traced", "_counted", "_observed")
 
     def __init__(self, opened, token: CancelToken | None, traced: bool, counted: bool):
         self._inner = opened.native
@@ -199,30 +179,10 @@ class _Native:
         self._traced = traced
         self._counted = counted
         self._observed = traced or counted
-        self._in_memory = opened.in_memory
-        self._point_lookup = opened.point_lookup
-
-    def _racing(self, options: dict) -> dict:
-        """The keywords of a batch or a chunked match: ``options`` with the
-        token."""
-        return options if self._token is None else {**options, "cancel": self._token}
 
     def count_quads(self, *pattern, **options):
-        token = self._token
-        if token is not None:
-            # The policy: race the token where the call can scan a file,
-            # else check it now (the module docstring).
-            limit = options.get("limit") if options else None
-            if (
-                self._in_memory
-                or (limit is not None and limit <= 1)
-                or (pattern and pattern[0] is not None)
-                or self._point_lookup((*pattern, None, None, None, None)[:4])
-            ):
-                if token.cancelled:
-                    raise Cancelled(CANCELLED)
-            else:
-                options = {**options, "cancel": token}
+        if self._token is not None and self._token.cancelled:
+            raise Cancelled
         if not self._observed:
             return self._inner.count_quads(*pattern, **options)
         started = time.perf_counter_ns() if self._traced else 0
@@ -242,20 +202,8 @@ class _Native:
         return result
 
     def match_codes(self, *pattern, **options):
-        token = self._token
-        if token is not None:
-            # The policy, as count_quads applies it.
-            limit = options.get("limit") if options else None
-            if (
-                self._in_memory
-                or (limit is not None and limit <= 1)
-                or (pattern and pattern[0] is not None)
-                or self._point_lookup((*pattern, None, None, None, None)[:4])
-            ):
-                if token.cancelled:
-                    raise Cancelled(CANCELLED)
-            else:
-                options = {**options, "cancel": token}
+        if self._token is not None and self._token.cancelled:
+            raise Cancelled
         if not self._observed:
             return self._inner.match_codes(*pattern, **options)
         started = time.perf_counter_ns() if self._traced else 0
@@ -275,8 +223,10 @@ class _Native:
         return result
 
     def count_quads_many(self, probes, **options):
+        if self._token is not None and self._token.cancelled:
+            raise Cancelled
         started = time.perf_counter_ns() if self._traced else 0
-        result = self._inner.count_quads_many(probes, **self._racing(options))
+        result = self._inner.count_quads_many(probes, **options)
         if self._counted:
             counters.add(native_calls=1, count_calls=len(probes))
         if self._traced:
@@ -291,8 +241,10 @@ class _Native:
         return result
 
     def match_codes_many(self, probes, **options):
+        if self._token is not None and self._token.cancelled:
+            raise Cancelled
         started = time.perf_counter_ns() if self._traced else 0
-        answers = self._inner.match_codes_many(probes, **self._racing(options))
+        answers = self._inner.match_codes_many(probes, **options)
         if self._counted:
             counters.add(native_calls=1)
         event = None
@@ -302,11 +254,14 @@ class _Native:
                 "probe_count": len(probes),
                 "first_pattern": trace.probe_pattern(probes[0]) if probes else None,
             }
-        return _Pulled(answers, self._counted, "native_batch_complete", event, started)
+        name = "native_batch_complete"
+        return _Pulled(answers, self._token, self._counted, name, event, started)
 
     def match_code_chunks(self, *pattern, **options):
+        if self._token is not None and self._token.cancelled:
+            raise Cancelled
         started = time.perf_counter_ns() if self._traced else 0
-        chunks = self._inner.match_code_chunks(*pattern, **self._racing(options))
+        chunks = self._inner.match_code_chunks(*pattern, **options)
         if self._counted:
             counters.add(native_calls=1)
         if chunks is None:
@@ -319,20 +274,18 @@ class _Native:
                 "keep": trace.keep_summary(options.get("keep")),
                 "columns": list(options.get("columns", ("s", "p", "o", "g"))),
             }
-        return _Pulled(chunks, self._counted, "native_chunks_complete", event, started)
+        name = "native_chunks_complete"
+        return _Pulled(chunks, self._token, self._counted, name, event, started)
 
     def match_column_chunks(self, *pattern, **options):
-        # The string read was never traced (``match_columns`` before it), so
-        # its chunks pass unwrapped: no event, and nothing per chunk.
+        if self._token is not None and self._token.cancelled:
+            raise Cancelled
         if self._counted:
             counters.add(native_calls=1)
-        return self._inner.match_column_chunks(*pattern, **self._racing(options))
-
-    def get_quads(self, *pattern, **options):
-        check_cancelled()
-        if self._counted:
-            counters.add(native_calls=1)
-        return self._inner.get_quads(*pattern, **options)
+        chunks = self._inner.match_column_chunks(*pattern, **options)
+        # The string read was never traced (``match_columns`` before it) nor
+        # its rows counted: its chunks are wrapped only for the token.
+        return chunks if self._token is None else _Pulled(chunks, self._token)
 
     def term_dict(self):
         """The store's term dictionary, counted as any passed-through call."""
@@ -358,17 +311,18 @@ class _Native:
 class _Pulled:
     """A native iterator a call returned (the answers of a batch, the chunks
     of a match), wrapped once: each ``__next__`` is exactly one pull of it,
-    its rows counted while the counters are on and, while the query is
-    traced, its pulls and rows summed into one event (``event``'s fields),
-    emitted when it is exhausted or closed. Closing drops the native
-    iterator, which aborts the work it still has in flight. The time an
-    event reports is the native layer's: the call that made the iterator
-    and every pull. Its length and any other attribute are the native
-    iterator's (a batch's length is its number of probes)."""
+    the query's cancel token checked before it, its rows counted while the
+    counters are on and, while the query is traced, its pulls and rows summed
+    into one event (``event``'s fields), emitted when it is exhausted or
+    closed. Closing, as a cancelled token does, drops the native iterator,
+    which aborts the work it still has in flight. The time an event reports
+    is the native layer's: the call that made the iterator and every pull.
+    Its length and any other attribute are the native iterator's (a batch's
+    length is its number of probes)."""
 
     __slots__ = (
-        "_source",
         "_inner",
+        "_token",
         "_counted",
         "_name",
         "_event",
@@ -377,9 +331,9 @@ class _Pulled:
         "_rows",
     )
 
-    def __init__(self, source, counted, name, event, started):
-        self._source = source
-        self._inner = iter(source)
+    def __init__(self, iterator, token, counted=False, name="", event=None, started=0):
+        self._inner: Any = iterator
+        self._token = token
         self._counted = counted
         self._name = name
         self._event = event
@@ -391,12 +345,15 @@ class _Pulled:
         return self
 
     def __len__(self) -> int:  # special methods bypass __getattr__
-        return len(self._source)
+        return len(self._inner)
 
     def __getattr__(self, name):
-        return getattr(self._source, name)
+        return getattr(self._inner, name)
 
     def __next__(self):
+        if self._token is not None and self._token.cancelled:
+            self.close()
+            raise Cancelled
         inner = self._inner
         if inner is None:
             raise StopIteration

@@ -1,31 +1,44 @@
 """The native boundary (:mod:`vortex_rdflib.boundary`): every call into
-vortex-rdf's store and term dictionary goes through it, which gives a call
-the query's cancel token by one policy, traces it while the query is
-traced, and counts it while the counters are on — and hands back the bare
-handles when nothing observes."""
+vortex-rdf's store and term dictionary goes through it, which checks the
+query's cancel token before each call and each pull of an iterator one
+returns, traces them while the query is traced, and counts them while the
+counters are on — and hands back the bare handles when nothing observes."""
 
 import ast
 import cProfile
 import pstats
+import weakref
 from pathlib import Path
 
 import pytest
 from tests.support import file_codes
-from vortex_rdf import Cancelled, CancelToken, serialize_rdf
+from vortex_rdf import serialize_rdf
 
-from vortex_rdflib import VortexRdflibStore, boundary
-from vortex_rdflib.cancel import cancel_scope
+from vortex_rdflib import Cancelled, CancelToken, VortexRdflibStore, boundary, cancel_scope
 from vortex_rdflib.settings import SETTINGS
 
 EX = "http://ex.org/"
 
 
+class _Watched:
+    """An iterator the native handle returned, as an object that a weak
+    reference can watch."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __next__(self):
+        return next(self._inner)
+
+
 class _Spy:
-    """The native handle with every call recorded as ``(name, keywords)``."""
+    """The native handle with every call recorded as ``(name, keywords)`` and
+    every iterator one returned watched in ``returned``."""
 
     def __init__(self, inner):
         self.inner = inner
         self.calls: list[tuple[str, dict]] = []
+        self.returned: list[weakref.ref] = []
 
     def __getattr__(self, name):
         attr = getattr(self.inner, name)
@@ -34,7 +47,11 @@ class _Spy:
 
         def call(*args, **kwargs):
             self.calls.append((name, kwargs))
-            return attr(*args, **kwargs)
+            result = attr(*args, **kwargs)
+            if hasattr(result, "__next__"):
+                result = _Watched(result)
+                self.returned.append(weakref.ref(result))
+            return result
 
         return call
 
@@ -78,60 +95,62 @@ def test_bare_handles_when_nothing_observes(tmp_path):
     assert boundary.term_dict(store) is file_codes(store).term_dict
 
 
-def test_a_scan_on_a_file_store_races_the_token(tmp_path):
-    store, spy = _spied(_file(tmp_path), in_memory=False)
-    with cancel_scope(CancelToken()) as token:
-        assert boundary.native(store).count_quads(*SCAN) == 20
-        cols = boundary.native(store).match_codes(*SCAN)
-        assert cols is not None and len(cols[0]) == 20
-        boundary.native(store).match_codes(*SCAN, limit=5)
-    assert [kwargs.get("cancel") for _, kwargs in spy.calls] == [token, token, token]
+#: Every native call the package makes, over a scan or two.
+CALLS = {
+    "count_quads": lambda native: native.count_quads(*SCAN),
+    "count_quads_many": lambda native: native.count_quads_many([SCAN, SCAN], lookahead=1),
+    "match_codes": lambda native: native.match_codes(*SCAN, limit=5),
+    "match_codes_many": lambda native: native.match_codes_many([SCAN, SCAN], lookahead=1),
+    "match_code_chunks": lambda native: native.match_code_chunks(*SCAN, batch_rows=8),
+    "match_column_chunks": lambda native: native.match_column_chunks(*SCAN, batch_rows=8),
+}
 
 
-def test_in_memory_point_lookup_and_limit_one_check_instead(tmp_path):
-    point = (f"<{EX}s1>", f"<{EX}p>", f"<{EX}o1>", None)
-    in_memory, memory_spy = _spied(_file(tmp_path), in_memory=True)
-    file_store, file_spy = _spied(_file(tmp_path), in_memory=False)
-    with cancel_scope(CancelToken()):
-        boundary.native(in_memory).count_quads(*SCAN)
-        boundary.native(file_store).count_quads(*SCAN, limit=1)
-        boundary.native(file_store).match_codes(*point)
-    assert all("cancel" not in kwargs for _, kwargs in memory_spy.calls + file_spy.calls)
-    memory_spy.calls.clear()
-    file_spy.calls.clear()
-    with cancel_scope(_cancelled()):
-        for call in (
-            lambda: boundary.native(in_memory).count_quads(*SCAN),
-            lambda: boundary.native(file_store).count_quads(*SCAN, limit=1),
-            lambda: boundary.native(file_store).match_codes(*point),
-        ):
-            with pytest.raises(Cancelled):
-                call()
-    assert memory_spy.calls == [] and file_spy.calls == []
-
-
-def test_batches_and_chunks_always_race(tmp_path):
-    store, spy = _spied(_file(tmp_path), in_memory=True)
+@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
+@pytest.mark.parametrize("name", CALLS)
+def test_every_call_checks_the_token_first(tmp_path, name, in_memory):
+    """Under a token a call goes through with the keywords it was given; once
+    the token is cancelled it raises before the native call, through a handle
+    taken before as through a new one."""
+    store, spy = _spied(_file(tmp_path), in_memory=in_memory)
+    CALLS[name](boundary.native(store))
     with cancel_scope(CancelToken()) as token:
         native = boundary.native(store)
-        native.count_quads_many([SCAN, SCAN])
-        list(native.match_codes_many([SCAN]))
-        chunks = native.match_code_chunks(*SCAN, batch_rows=8)
-        assert chunks is not None
-        list(chunks)
-    assert spy.names() == ["count_quads_many", "match_codes_many", "match_code_chunks"]
-    assert all(kwargs.get("cancel") is token for _, kwargs in spy.calls)
+        CALLS[name](native)
+        assert spy.calls == [spy.calls[0]] * 2
+        token.cancel()
+        for handle in (native, boundary.native(store)):
+            with pytest.raises(Cancelled):
+                CALLS[name](handle)
+    assert spy.names() == [name, name]
 
 
-def test_a_string_fallback_read_races_the_token(tmp_path):
+@pytest.mark.parametrize("name", ["match_codes_many", "match_code_chunks", "match_column_chunks"])
+def test_every_pull_checks_the_token_first(tmp_path, name):
+    """The answers of a batch and the chunks of a match check the token of
+    the query that asked for them before each pull, after its block too. Once
+    it is cancelled every pull raises, so that no reader takes what it has
+    for the whole, and the native iterator is let go."""
+    store, spy = _spied(_file(tmp_path))
+    with cancel_scope(CancelToken()) as token:
+        pulled = CALLS[name](boundary.native(store))
+    assert next(pulled)
+    (returned,) = spy.returned
+    assert returned() is not None
+    token.cancel()
+    for _ in range(2):
+        with pytest.raises(Cancelled):
+            next(pulled)
+    assert returned() is None
+
+
+def test_a_string_fallback_read_checks_the_token(tmp_path):
     store, spy = _spied(_file(tmp_path, layout="default"))
     store._union_has_repeats()  # the file's one-time check, outside the scope
     spy.calls.clear()
-    token = _cancelled()
-    with cancel_scope(token), pytest.raises(Cancelled):
+    with cancel_scope(_cancelled()), pytest.raises(Cancelled):
         list(store.triples((None, None, None)))
-    assert spy.names() == ["match_column_chunks"]
-    assert spy.calls[0][1].get("cancel") is token
+    assert spy.calls == []
 
 
 def test_none_passes_through_with_counters_on(tmp_path, monkeypatch):
@@ -142,12 +161,12 @@ def test_none_passes_through_with_counters_on(tmp_path, monkeypatch):
 
 
 def test_the_union_check_stops_when_cancelled(tmp_path):
-    """Review Focus 1: the one-time check whether some triple is in two
-    graphs scans a file-backed store, so it races the token like any scan."""
+    """The one-time check whether some triple is in two graphs makes native
+    calls of its own, each of which checks the token."""
     store, spy = _spied(_file(tmp_path, quads=True), in_memory=False)
-    with cancel_scope(_cancelled()) as token, pytest.raises(Cancelled):
+    with cancel_scope(_cancelled()), pytest.raises(Cancelled):
         store._union_has_repeats()
-    assert spy.calls == [("count_quads", {"cancel": token})]
+    assert spy.calls == []
 
 
 def _python_frames(method, *pattern) -> list[str]:
@@ -160,17 +179,15 @@ def _python_frames(method, *pattern) -> list[str]:
     return sorted(name for name, entry in stats.items() if entry.file_name != "~")
 
 
-def test_a_one_shot_call_under_a_token_costs_main_s_frames(tmp_path):
-    """Under a cancel token a one-shot call through the proxy runs no helper
-    between it and the native call (R2-S6): a lookup by subject is the
-    proxy's one frame, and a scan the proxy's and the open file's
-    point-lookup test, which tells it to race the token."""
+def test_a_one_shot_call_under_a_token_costs_one_frame(tmp_path):
+    """Under a cancel token a one-shot call, which a probe join makes once
+    per row, runs no helper between the proxy and the native call."""
     store = VortexRdflibStore(_file(tmp_path))
     point = (f"<{EX}s7>", f"<{EX}p>", None, None)
     with cancel_scope(CancelToken()):
         native = boundary.native(store)
         assert _python_frames(native.count_quads, *point) == ["count_quads"]
-        assert _python_frames(native.match_codes, *SCAN) == ["match_codes", "point_lookup"]
+        assert _python_frames(native.match_codes, *SCAN) == ["match_codes"]
 
 
 def test_the_boundary_imports_nothing_from_the_pushdown():
