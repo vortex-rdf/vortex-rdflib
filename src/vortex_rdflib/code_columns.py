@@ -7,6 +7,8 @@ compare 64 bits.
 
 import sys
 from array import array
+from itertools import compress, count
+from operator import eq
 
 from vortex_rdf import U64Column
 
@@ -44,6 +46,18 @@ def bound_rows(column: U64Column) -> bytes | None:
     every row is bound."""
     tops = bytes(memoryview(column)[_TOP_BYTE::8])
     return tops.translate(_IS_BOUND) if _UNBOUND_TOP in tops else None
+
+
+def _equal_rows_in_python(a: U64Column, b: U64Column) -> U64Column:
+    """The rows where two equally long columns hold the same code,
+    ascending."""
+    codes = (memoryview(column).cast("Q") for column in (a, b))
+    return U64Column(array("Q", compress(count(), map(eq, *codes))))
+
+
+#: :func:`_equal_rows_in_python` inside vortex-rdf, from the release that has
+#: it (vortex-rdf/vortex-rdf#446).
+equal_rows = getattr(U64Column, "equal_rows", _equal_rows_in_python)
 
 
 def first_stored(column: U64Column) -> int | None:

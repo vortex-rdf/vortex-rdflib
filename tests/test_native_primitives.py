@@ -94,23 +94,19 @@ def test_limit_stops_a_single_pattern_match_behind_an_index(
 
 
 def test_limit_is_not_pushed_where_rows_are_dropped_in_python(tmp_path, monkeypatch, capsys):
-    """A conjunct the native layer cannot decide or a repeated variable keep
-    the match whole: the LIMIT applies to the rows as before."""
+    """A conjunct the native layer cannot decide keeps the match whole: the
+    LIMIT applies to the rows as before."""
     register_sparql_pushdown()
     monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
     store = VortexRdflibStore(products_file(tmp_path))
     store._union_has_repeats()  # the file's one-time bookkeeping is not a query's cost
     graph = Graph(store=store)
-    for query in [
-        'SELECT ?s WHERE { ?s ?p ?o FILTER(regex(str(?o), "1")) } LIMIT 3',
-        "SELECT ?s WHERE { ?s ?p ?s } LIMIT 3",
-    ]:
-        capsys.readouterr()
-        with_pushdown, without_pushdown = both_ways(graph, query)
-        assert with_pushdown == without_pushdown
-        assert all(
-            m["limit"] is None for m in native_call_events(captured_trace(capsys), "match_codes")
-        )
+    query = 'SELECT ?s WHERE { ?s ?p ?o FILTER(regex(str(?o), "1")) } LIMIT 3'
+    capsys.readouterr()
+    with_pushdown, without_pushdown = both_ways(graph, query)
+    assert with_pushdown == without_pushdown
+    [match] = native_call_events(captured_trace(capsys), "match_codes")
+    assert match["limit"] is None
 
 
 @pytest.mark.parametrize("in_memory", [True, False], ids=["mem", "file"])

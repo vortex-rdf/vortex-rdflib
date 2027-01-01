@@ -112,15 +112,15 @@ def _join_incremental_bgp(
     large, and probes. The smallest counted pattern is matched and is the
     seed. Each further step takes the smallest pattern sharing a variable
     with the relation so far (the smallest of all for a cross product; an
-    uncounted pattern ranks last). When the relation is at least
-    ``SETTINGS.probe_fanout`` times smaller than the pattern's count, the step joins
-    the pattern per row of the relation: it re-probes it natively per row
-    (``_probe_join``) where each probe is a point lookup
-    (``OpenFile.point_lookup``), and where each would scan the store it matches
-    the pattern once, narrowed to the codes the relation binds its shared
-    variables to (a keep-scan, :func:`_keep_scan`). Any other pattern is
-    matched once. A matched pattern is hash-joined — columnar while the
-    shapes allow, as rows otherwise.
+    uncounted pattern ranks last). When the relation is more than
+    ``SETTINGS.probe_fanout`` times smaller than the pattern's count
+    (:attr:`Pattern.fanout`), the step joins the pattern per row of the
+    relation: it re-probes it natively per row (``_probe_join``) where each
+    probe is a point lookup (``OpenFile.point_lookup``), and where each would
+    scan the store it matches the pattern once, narrowed to the codes the
+    relation binds its shared variables to (a keep-scan, :func:`_keep_scan`).
+    Any other pattern is matched once. A matched pattern is hash-joined —
+    columnar while the shapes allow, as rows otherwise.
     A pattern's native keep narrows it on whichever path it takes; its
     deferred per-variable restrictions apply to the variables the relation
     does not bind yet: a variable already bound was restricted by the
@@ -542,7 +542,7 @@ def _fits(rel: Relation, pat: Pattern, memo: dict) -> bool:
     running = rel.nrows
     if not pat.estimate_capped and running * estimate <= SETTINGS.pair_budget:
         return True
-    if running * SETTINGS.probe_fanout < estimate:
+    if running * pat.fanout < estimate:
         return False
     match = memo.get(matching._pattern_key(pat))
     if match is None:
@@ -559,12 +559,12 @@ def count_at_step(
     rows — a pattern the plan left uncounted, a step's copy that a tuple
     conjunct narrowed, or a block's one-pattern side — only as far as the
     probe-or-match decision (:func:`step_rule`) needs: up to ``running *
-    SETTINGS.probe_fanout + 1``, an answer at that cap a lower bound
+    pat.fanout + 1``, an answer at that cap a lower bound
     (``estimate_capped``, :func:`_fits`). The count is the pattern's, kept
     whether or not the step completes, and is booked on ``stats`` when given.
     Returns the cap."""
     clock = trace.stopwatch()
-    count_limit = running * SETTINGS.probe_fanout + 1
+    count_limit = running * pat.fanout + 1
     pat.estimate = matching._count_pattern(store, pat, counts, limit=count_limit)
     pat.estimate_capped = pat.estimate >= count_limit
     if stats is not None:
@@ -575,8 +575,8 @@ def count_at_step(
 
 def step_rule(store, running: int, pat: Pattern, shared: Sequence) -> str:
     """How a counted pattern joins a relation of ``running`` rows on its
-    ``shared`` variables: per row of the relation when the relation is at
-    least ``SETTINGS.probe_fanout`` times smaller than the pattern's count —
+    ``shared`` variables: per row of the relation when the relation is more
+    than :attr:`Pattern.fanout` times smaller than the pattern's count —
     ``"probe"`` where each probe is a point lookup
     (:meth:`OpenFile.point_lookup`), else ``"keep_scan"``, one match narrowed
     to the relation's codes rather than a scan per row — and ``"hash"``, its
@@ -584,7 +584,7 @@ def step_rule(store, running: int, pat: Pattern, shared: Sequence) -> str:
     :func:`probe_budget` rows."""
     estimate = pat.estimate
     assert estimate is not None, "a step counts its pattern before it plans the join"
-    if shared and running * SETTINGS.probe_fanout < estimate:
+    if shared and running * pat.fanout < estimate:
         cheap = store._opened().point_lookup(probes._probe_shape(pat, shared))
         return "probe" if cheap else "keep_scan"
     return "hash"

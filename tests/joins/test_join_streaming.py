@@ -120,20 +120,24 @@ def test_a_probed_relation_streams_as_columns(graph, monkeypatch, capsys):
     assert stream["output_rows"] == 20
 
 
-def test_a_fed_pattern_with_a_repeated_variable_is_sliced(graph, monkeypatch, capsys):
+def test_a_repeated_variable_is_fed_the_rows_that_agree(graph, monkeypatch, capsys):
     """`?k :loop ?k` counts 110 rows, more than a budget of 3 and than the
-    four seed rows, but its repeated variable is a test across two of a
-    row's columns, which chunks do not carry: the pattern is matched whole,
-    its ten passing rows are fed in slices, and its answers are rdflib's."""
+    four seed rows, so it is fed in chunks: of its quads' subjects and
+    objects, the ten rows where the two agree, which most chunks of seven
+    rows have none of."""
     monkeypatch.setattr(SETTINGS, "pair_budget", 3)
+    monkeypatch.setattr(SETTINGS, "piece_rows", 7)
     (with_pushdown, without_pushdown), events = _traced_both_ways(
         graph, monkeypatch, capsys, SELF_LOOP
     )
     assert with_pushdown == without_pushdown
     assert len(with_pushdown) == 4
     [step] = _streams(events)
-    assert (step["feed"], step["pair_count"], step["estimated_rows"]) == ("slices", 4, 110)
-    assert [event for event in events if event["event"] == "native_chunks_complete"] == []
+    assert (step["feed"], step["pair_count"], step["estimated_rows"]) == ("chunks", None, 110)
+    [chunks] = [event for event in events if event["event"] == "native_chunks_complete"]
+    assert (chunks["columns"], chunks["returned_rows"]) == (["s", "o"], 110)
+    [stream] = _fields(events, "bgp_stream_complete")
+    assert stream["output_rows"] == 4
 
 
 def test_a_row_over_budget_alone_is_gathered_whole(graph, monkeypatch, capsys):

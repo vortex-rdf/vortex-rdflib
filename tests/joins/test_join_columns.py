@@ -1,9 +1,8 @@
 """A hash join step whose two sides share one variable joins columns: a side
-held as rows of dictionary codes — a probe step's rows, a pattern that
-repeats a variable — becomes native columns first
-(:func:`relation._columnar_sides`), and the native kernels join it. Rows
-that columns cannot hold, and sides that share several variables or none,
-keep the Python row join."""
+held as rows of dictionary codes — a probe step's rows — becomes native
+columns first (:func:`relation._columnar_sides`), and the native kernels join
+it. Rows that columns cannot hold, and sides that share several variables or
+none, keep the Python row join."""
 
 import pytest
 from rdflib import Variable
@@ -40,10 +39,9 @@ def test_a_probe_steps_rows_join_the_next_pattern_as_columns(graph, monkeypatch,
 
 
 def test_a_pattern_that_repeats_a_variable_joins_as_columns(graph, monkeypatch, capsys):
-    """`?k :loop ?k` repeats `?k`, so its match is checked row by row and
-    held as rows: the ten loops of a key onto itself. Joined with the four
-    `ra` rows on `?k` alone, they become columns, and the four answers are
-    rdflib's."""
+    """`?k :loop ?k` repeats `?k`: its match is the ten loops of a key onto
+    itself, in columns as any other's. Joined with the four `ra` rows on
+    `?k` alone, they make the four answers, rdflib's."""
     (with_pushdown, without_pushdown), events = _traced_both_ways(
         graph, monkeypatch, capsys, LOOPED
     )

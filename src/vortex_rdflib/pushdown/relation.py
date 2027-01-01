@@ -397,10 +397,10 @@ def _columnar_sides(left: "Relation", right: "Relation") -> tuple["Relation", "R
     sides share exactly one variable and every row side converts. Otherwise
     the two sides as given, for the row join.
 
-    A probe step's rows and a pattern that repeats a variable are rows.
-    Joined as columns, the step pairs them natively (``join_indices`` and
-    ``take``, GIL released) where the row join builds a Python tuple per
-    pair, and its relation stays columnar for the steps after it."""
+    A probe step leaves rows. Joined as columns, the next step pairs them
+    natively (``join_indices`` and ``take``, GIL released) where the row join
+    builds a Python tuple per pair, and its relation stays columnar for the
+    steps after it."""
     if left.cols is not None and right.cols is not None:
         return left, right
     if sum(v in left.schema for v in right.schema) != 1:

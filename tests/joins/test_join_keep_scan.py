@@ -276,12 +276,11 @@ def test_an_over_budget_keep_scan_short_of_the_last_step_goes_back(graph, monkey
     assert _fields(events, "bgp_join_step_complete") == []
 
 
-def test_an_over_budget_keep_scan_needing_whole_columns_goes_back(graph, monkeypatch, capsys):
+def test_an_over_budget_keep_scan_of_a_repeated_variable_streams(graph, monkeypatch, capsys):
     """Forced to keep-scan, `?k :loop ?k` (pattern 0, as rdflib orders the
     block) comes back full at a budget of 1 on the last step, which shares
-    one variable; but its repeated `?k` asks for a test across two of a
-    row's columns, which chunks do not make. It goes back, and rdflib
-    finishes it per row (tier 3)."""
+    one variable: two of its rows agree, one past the budget, where the read
+    stops. It streams from chunks, of which those rows are kept again."""
     monkeypatch.setattr(SETTINGS, "pair_budget", 1)
     monkeypatch.setattr(SETTINGS, "probe_fanout", 0)
     monkeypatch.setattr(OpenFile, "point_lookup", lambda opened, n3: False)
@@ -297,8 +296,9 @@ def test_an_over_budget_keep_scan_needing_whole_columns_goes_back(graph, monkeyp
         "keep_scan",
         None,
     )
-    assert _plans(events) == [[0]]
-    assert "match_code_chunks" not in spy.names()
+    assert [step["feed"] for step in _streams(events)] == ["chunks"]
+    assert _plans(events) == [None]
+    assert "match_codes_many" not in spy.names()
 
 
 def test_an_over_budget_keep_scan_with_a_deferred_restriction_goes_back(graph, monkeypatch, capsys):

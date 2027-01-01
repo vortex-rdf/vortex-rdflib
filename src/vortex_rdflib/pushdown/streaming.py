@@ -9,7 +9,7 @@ from collections.abc import Iterator, Sequence
 
 from vortex_rdf import CodeGroups, U64Column
 
-from .. import boundary, trace, union
+from .. import trace
 from ..cancel import check_cancelled
 from ..settings import SETTINGS
 from . import matching, relation
@@ -99,12 +99,12 @@ def _streamed_step(
     another — and the relation are two held sides: the one with fewer rows
     is grouped on its key column (``U64Column.groups``), and the other is fed
     through the groups in slices (:func:`_slices`). A pattern left unread is
-    fed through the relation's groups in chunks of at most ``SETTINGS.piece_rows``
-    rows of ``match_code_chunks`` narrowed by its native keep, opened here,
-    so a store that cannot serve them raises ``NotImplementedError`` while
-    the query is planned. Returns the step's schema — the relation's, then
-    the pattern's new variables, as :func:`_join_columns` has it — and the
-    pieces (:func:`_gather_pieces`)."""
+    fed through the relation's groups in chunks
+    (:func:`matching.variable_chunks`), opened here, so a store that cannot
+    serve them raises ``NotImplementedError`` while the query is planned.
+    Returns the step's schema — the relation's, then the pattern's new
+    variables, as :func:`_join_columns` has it — and the pieces
+    (:func:`_gather_pieces`)."""
     varpos = pat.varpos
     schema = rel.schema
     key_var = next(v for v in varpos if v in schema)
@@ -125,18 +125,7 @@ def _streamed_step(
         if pattern is not None:
             fed = relation._slices(pattern, len(pattern[0]))
         else:
-            fed = boundary.native(store).match_code_chunks(
-                *pat.n3,
-                columns=[("s", "p", "o", "g")[varpos[v][0]] for v in pattern_schema],
-                batch_rows=SETTINGS.piece_rows,
-                **matching._narrowing(pat.nkeep),
-            )
-            if fed is None:
-                raise NotImplementedError
-            if pat.distinct:
-                # Every column a chunk holds is a variable's, and the rows of
-                # one triple differ only in the graph, which none is.
-                fed = union.distinct_chunks(fed, key=range(len(pattern_schema)))
+            fed = matching.variable_chunks(store, pat)
     groups = grouped[grouped_schema.index(key_var)].groups()
     gathered_schema = [v for v in fed_schema if v != key_var] + list(grouped_schema)
     order = [gathered_schema.index(v) for v in step_schema]
@@ -156,7 +145,5 @@ def _read_in_chunks(pat: Pattern, running: int) -> bool:
 
 def _chunkable(pat: Pattern) -> bool:
     """Whether a step can join ``pat`` from chunks of its match: nothing needs
-    its whole columns — no deferred restriction (:func:`_restrict_pattern`) —
-    and no repeated variable asks for a test across a row's columns, which a
-    chunk does not make (:func:`_materialize`)."""
-    return not pat.deferred and not pat.repeats
+    its whole columns — no deferred restriction (:func:`_restrict_pattern`)."""
+    return not pat.deferred
