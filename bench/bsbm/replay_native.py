@@ -52,16 +52,12 @@ def decode_value(value):
 
 def _predicate(value: dict):
     """A recorded ``TermPredicate`` built again, or ``value`` itself where the
-    installed vortex-rdf has no ``TermPredicate`` (before 0.17) or refuses
-    its arguments."""
-    import vortex_rdf
+    installed vortex-rdf refuses its arguments."""
+    from vortex_rdf import TermPredicate
 
-    build = getattr(vortex_rdf, "TermPredicate", None)
-    if build is None:
-        return value
     fields = value["predicate"]
     try:
-        return build(
+        return TermPredicate(
             fields["kind"],
             fields["arg"],
             flags=fields["flags"],

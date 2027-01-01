@@ -67,9 +67,9 @@ def test_limit_stops_a_single_pattern_match_behind_an_index(
     tmp_path, monkeypatch, capsys, index, in_memory
 ):
     """A secondary index leaves a match's window in the order the whole
-    match comes in, whether the index serves the pattern or not, so a
-    LIMIT over one pattern with no keep stops its match on an indexed store
-    too, and still answers rdflib's rows."""
+    match comes in, whether the index serves the pattern or not, and whether
+    a keep narrows it or not, so a LIMIT over one pattern stops its match on
+    an indexed store too, and still answers rdflib's rows."""
     store = VortexRdflibStore(reversed_labels_file(tmp_path, index), in_memory=in_memory)
     graph = Graph(store=store)
     register_sparql_pushdown()
@@ -81,6 +81,9 @@ def test_limit_stops_a_single_pattern_match_behind_an_index(
         (f"SELECT * WHERE {{ ?s {label} ?o }} LIMIT 5", 5),
         (f"SELECT * WHERE {{ ?s {label} ?o }} LIMIT 5 OFFSET 101", 106),
         (f"SELECT ?s WHERE {{ ?s ?p {t1} }} LIMIT 4 OFFSET 3", 7),
+        (f"SELECT * WHERE {{ ?s {label} ?o FILTER(isLiteral(?o)) }} LIMIT 5", 5),
+        ("SELECT * WHERE { ?s ?p ?o FILTER(isIRI(?o)) } LIMIT 5 OFFSET 101", 106),
+        (f"SELECT ?s ?p WHERE {{ ?s ?p ?o FILTER(?o = {t1}) }} LIMIT 4 OFFSET 3", 7),
     ]:
         capsys.readouterr()
         with_pushdown, without_pushdown = both_ways(graph, query)
@@ -91,24 +94,16 @@ def test_limit_stops_a_single_pattern_match_behind_an_index(
 
 
 def test_limit_is_not_pushed_where_rows_are_dropped_in_python(tmp_path, monkeypatch, capsys):
-    """A conjunct the native layer cannot decide, a repeated variable or a
-    keep on a store with a secondary index keep the match whole: the LIMIT
-    applies to the rows as before. vortex-rdf 0.16 can window a kept match
-    of an indexed store in another order than the whole kept match comes
-    in (a by-copy index, in memory)."""
+    """A conjunct the native layer cannot decide or a repeated variable keep
+    the match whole: the LIMIT applies to the rows as before."""
     register_sparql_pushdown()
     monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
-    stores = [
-        VortexRdflibStore(products_file(tmp_path)),
-        VortexRdflibStore(products_file(tmp_path / "indexed", indexes=["secondary-by-copy"])),
-    ]
-    for store in stores:
-        store._union_has_repeats()  # the file's one-time bookkeeping is not a query's cost
-    plain, indexed = (Graph(store=store) for store in stores)
-    for graph, query in [
-        (plain, 'SELECT ?s WHERE { ?s ?p ?o FILTER(regex(str(?o), "1")) } LIMIT 3'),
-        (plain, "SELECT ?s WHERE { ?s ?p ?s } LIMIT 3"),
-        (indexed, "SELECT ?s WHERE { ?s <http://ex.org/label> ?o FILTER(isLiteral(?o)) } LIMIT 3"),
+    store = VortexRdflibStore(products_file(tmp_path))
+    store._union_has_repeats()  # the file's one-time bookkeeping is not a query's cost
+    graph = Graph(store=store)
+    for query in [
+        'SELECT ?s WHERE { ?s ?p ?o FILTER(regex(str(?o), "1")) } LIMIT 3',
+        "SELECT ?s WHERE { ?s ?p ?s } LIMIT 3",
     ]:
         capsys.readouterr()
         with_pushdown, without_pushdown = both_ways(graph, query)

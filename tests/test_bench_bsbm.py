@@ -10,10 +10,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
 
 import pytest
-import vortex_rdf
 from bench.bsbm import cli, compare, execute, record_native, replay_native, run_stream, streams
 from tests.bsbm_tiny import tiny_streams, write_tiny_bsbm
 
@@ -643,15 +641,11 @@ def test_the_int_positions_of_a_keep_survive_the_json_trace():
     assert replay_native.decode_value(wire) == call
 
 
-#: vortex-rdf 0.17's TermPredicate (vortex-rdf/vortex-rdf#227), which this
-#: package's 0.16 types do not know.
-TermPredicate: Any = getattr(vortex_rdf, "TermPredicate", None)
-
-
-@pytest.mark.skipif(TermPredicate is None, reason="vortex-rdf 0.17's TermPredicate")
 def test_the_predicates_of_a_filter_codes_all_call_survive_the_json_trace():
     """filter_codes_all's predicates are recorded by the arguments they keep
     readable, and built again from them."""
+    from vortex_rdf import TermPredicate
+
     predicate = TermPredicate("regex", "^a", flags="i", case="lower", as_str=True)
     wire = json.loads(json.dumps(record_native.encode_value([(predicate,)])))
     fields = {"kind": "regex", "arg": "^a", "flags": "i", "case": "lower", "as_str": True}
@@ -660,18 +654,10 @@ def test_the_predicates_of_a_filter_codes_all_call_survive_the_json_trace():
     assert isinstance(built, TermPredicate) and repr(built) == repr(predicate)
 
 
-def test_a_predicate_the_installed_api_cannot_build_stays_json(monkeypatch):
-    """A recorded TermPredicate that the installed vortex-rdf lacks, or
-    refuses, is passed on as recorded: the call then fails and is counted."""
+def test_a_predicate_the_installed_api_refuses_stays_json():
+    """A recorded TermPredicate that the installed vortex-rdf refuses is
+    passed on as recorded: the call then fails and is counted."""
     wire = {"predicate": {"kind": "bogus", "arg": "x", "flags": "", "case": None, "as_str": False}}
-
-    class _Refusing:
-        def __init__(self, *args, **kwargs):
-            raise ValueError("refused")
-
-    monkeypatch.setattr(vortex_rdf, "TermPredicate", _Refusing, raising=False)
-    assert replay_native.decode_value(wire) == wire
-    monkeypatch.delattr(vortex_rdf, "TermPredicate")
     assert replay_native.decode_value(wire) == wire
 
 

@@ -498,13 +498,17 @@ QUERIES = [
 #: ORDER BY queries whose order is total (every tie broken by a unique variable),
 #: compared as sequences: the pushdown must sort exactly as rdflib does. The
 #: NaN score is kept out of sorted columns (`?o = ?o`): rdflib's comparator
-#: raises decimal.InvalidOperation on a NaN double against a decimal.
+#: raises decimal.InvalidOperation on a NaN double against a decimal. So is the
+#: dateTime where numbers are sorted: by the datatypes' IRIs rdflib puts it
+#: above every `xsd:byte` and below every `xsd:integer`, but an integer below a
+#: byte of a larger value, so what its sort returns depends on the rows' order.
 ORDER_QUERIES = [
     "SELECT ?x ?a WHERE { ?x <http://ex.org/age> ?a } ORDER BY ?a ?x",
     "SELECT ?x ?a WHERE { ?x <http://ex.org/age> ?a } ORDER BY DESC(?a) ?x",
     "SELECT ?x ?n WHERE { ?x <http://ex.org/name> ?n } ORDER BY ?n ?x",
     "SELECT ?x ?n WHERE { ?x <http://ex.org/name> ?n } ORDER BY DESC(?n) DESC(?x)",
-    "SELECT ?s ?p ?o WHERE { ?s ?p ?o FILTER(?o = ?o) } ORDER BY ?o ?s ?p",
+    """SELECT ?s ?p ?o WHERE { ?s ?p ?o FILTER(?o = ?o && ?p != <http://ex.org/born>) }
+        ORDER BY ?o ?s ?p""",
     "SELECT ?s ?p ?o WHERE { ?s ?p ?o FILTER(?o = ?o) } ORDER BY DESC(?s) ?p ?o",
     "SELECT ?s ?p ?o WHERE { ?s ?p ?o FILTER(?o = ?o) } ORDER BY ?p DESC(?o) ?s",
     """SELECT ?x ?a WHERE { ?x <http://ex.org/name> ?n OPTIONAL { ?x <http://ex.org/age> ?a } }

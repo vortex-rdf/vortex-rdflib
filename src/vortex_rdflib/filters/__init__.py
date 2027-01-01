@@ -36,8 +36,7 @@ and ``codes``, a predicate vortex-rdf answers over the distinct codes a
 query produced (:func:`.native.evaluate`, called from
 :func:`evaluate_column`), never over the whole dictionary, the codes it
 leaves undecided going down the two routes above. A variable's predicates
-that read the same codes are one native call where vortex-rdf decides them
-together (:class:`.native.AllOf`).
+that read the same codes are one native call (:class:`.native.AllOf`).
 
 The modules: :mod:`.exprs` walks expression trees, :mod:`.values` holds
 SPARQL's value semantics over term views, :mod:`.compiler` compiles the fast
@@ -284,12 +283,11 @@ def evaluate_column(store, conjuncts: list, codes) -> set:
     each code by its kind, none decoded; an IRI equality or inequality, or a
     ``filter_codes`` predicate, is answered by vortex-rdf), only the codes it
     leaves undecided going on to its Python routes (:func:`_python_routes`);
-    the conjuncts without a decision send every code there. ``filter_codes``
-    predicates that vortex-rdf decides together are one step
-    (:func:`_steps`)."""
+    the conjuncts without a decision send every code there. Predicates that
+    read the same codes are one step (:func:`_steps`)."""
     remaining = codes if isinstance(codes, set) else set(codes)
     views: dict = {}
-    for members, decision in _steps(store, conjuncts):
+    for members, decision in _steps(conjuncts):
         if not remaining:
             break
         passed: set = set()
@@ -302,12 +300,11 @@ def evaluate_column(store, conjuncts: list, codes) -> set:
     return remaining
 
 
-def _steps(store, conjuncts: list) -> list[tuple[list, Any]]:
+def _steps(conjuncts: list) -> list[tuple[list, Any]]:
     """``conjuncts`` as the steps :func:`evaluate_column` takes, in order:
     each a list of conjuncts and the decision that splits the codes for all
-    of them. A conjunct is a step with its own decision, but where the
-    dictionary decides predicates together (:func:`.native.decides_together`)
-    the ``filter_codes`` predicates that read the same codes
+    of them. A conjunct is a step with its own decision, but the
+    ``filter_codes`` predicates that read the same codes
     (:attr:`.native.FilterCodes.partition`), two or more, are one step at the
     first one's place, decided by one ``filter_codes_all`` call
     (:class:`.native.AllOf`). Moving a predicate up changes which codes it
@@ -315,9 +312,7 @@ def _steps(store, conjuncts: list) -> list[tuple[list, Any]]:
     predicate vortex-rdf refuses (:func:`.native.term_predicate`) stays a
     step of its own."""
     groups: dict = {}
-    if sum(isinstance(c.decision, FilterCodes) for c in conjuncts) > 1 and (
-        native.decides_together(store)
-    ):
+    if sum(isinstance(c.decision, FilterCodes) for c in conjuncts) > 1:
         for conjunct in conjuncts:
             if isinstance(conjunct.decision, FilterCodes):
                 predicate = native.term_predicate(conjunct.decision)

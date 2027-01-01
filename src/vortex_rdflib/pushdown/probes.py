@@ -136,10 +136,9 @@ def _reads_by_reference(opened, n3, count: bool) -> bool:
     sends it (:func:`_probe_counts`), it checks every row. Capped at one
     row, as ``FILTER EXISTS`` sends it (:func:`_probe_exists`), it stops at
     the first row that passes, a read from the base that a batch overlaps
-    with the others' while the file is not in the page cache; vortex-rdf
-    0.16 checks the run's first 4,096 rows, all of a shorter run, before
-    the cap can stop it (vortex-rdf/vortex-rdf#252). A count binding one of
-    them alone takes its run's length, reading rows only to test a keep."""
+    with the others' while the file is not in the page cache. A count binding
+    one of them alone takes its run's length, reading rows only to test a
+    keep."""
     if not opened.reads_by_reference(n3):
         return False
     if not count:
