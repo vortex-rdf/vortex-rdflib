@@ -277,8 +277,8 @@ def test_a_keep_scan_leaves_out_terms_outside_the_dictionary(
 def test_an_exists_keep_scans_a_pattern_a_count_cannot_test(tmp_path, monkeypatch):
     """An EXISTS whose pattern repeats a variable the block does not bind
     cannot be probed with counts, which do not test it: it is keep-scanned,
-    matched once narrowed to the block's codes, and the repeat tested on the
-    rows."""
+    read once, in chunks narrowed to the block's codes, for the rows where
+    the repeat agrees."""
     graph = _scan_graph(tmp_path)
     monkeypatch.setattr(SETTINGS, "probe_fanout", 0)
     spy = native_spy(graph)
@@ -287,8 +287,8 @@ def test_an_exists_keep_scans_a_pattern_a_count_cannot_test(tmp_path, monkeypatc
         FILTER EXISTS { ?s ?x ?x }
     }"""
     assert _pushdown_then_rdflib(graph, sparql) == [(URIRef("http://ex/s0"),)]
-    keyed = [kwargs for name, kwargs in spy.calls if name == "match_codes" and "keep" in kwargs]
-    assert [set(kwargs["keep"]) for kwargs in keyed] == [{0}]
+    [chunked] = [kwargs for name, kwargs in spy.calls if name == "match_code_chunks"]
+    assert set(chunked["keep"]) == {0}
     assert "count_quads_many" not in spy.names()
 
 

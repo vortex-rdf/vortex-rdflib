@@ -4,6 +4,9 @@ and matched natively, restricted by the conjuncts that are not keeps, and
 read as a relation.
 """
 
+from array import array
+from collections.abc import Generator, Iterable
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 
 from rdflib.term import BNode, URIRef, Variable
@@ -15,6 +18,13 @@ from ..settings import SETTINGS
 from . import relation
 from .relation import Relation
 
+#: vortex-rdf's names for a quad's four positions.
+_COLUMNS = ("s", "p", "o", "g")
+
+#: How many rows of a pattern that repeats a variable are read and compared
+#: for the cost of joining one row of another: 3 ns against 25.
+REPEATED_ROWS_PER_ROW = 8
+
 
 @dataclass(slots=True, eq=False)
 class Pattern:
@@ -25,13 +35,14 @@ class Pattern:
     native layer matches: each bound position's dictionary code where the
     store reads term codes — the form vortex-rdf answers without parsing a
     term — else its N-Triples spelling, ``None`` where it is open; the
-    fourth is the graph. ``varpos`` maps each variable-like
-    term to the position(s) it takes, ``positions`` lists those positions in
-    order, and ``repeats`` says some variable takes two (``?x :p ?x``, which
-    a match tests row by row, :func:`_materialize`). ``index`` is its place
-    in the BGP, ``None`` outside one. ``distinct`` says it is matched in the
-    union over every graph of a store where some triple is in several, so
-    its match is made a set of triples (:func:`union.distinct_rows`).
+    fourth is the graph. ``varpos`` maps each variable-like term to the
+    position(s) it takes, ``positions`` lists those positions in order, and
+    ``repeats`` says some variable takes two (``?x :p ?x``, whose match holds
+    only the rows where they agree, :func:`variable_chunks`). ``index`` is
+    its place in the BGP, ``None`` outside one. ``distinct`` says it is
+    matched in the union over every graph of a store where some triple is in
+    several, so its match is made a set of triples
+    (:func:`union.distinct_rows`).
     ``unsatisfiable`` says no quad can match (a literal in subject or
     predicate position, a term the dictionary lacks or the parser rejects, a
     keep left empty); one found so at resolution keeps ``n3`` spelled.
@@ -44,9 +55,10 @@ class Pattern:
     safely.
 
     Planning sets ``estimate``: its count, ``None`` while uncounted, a lower
-    bound when ``estimate_capped``. A match sets ``cols`` — the raw code
-    columns, ``None`` at a position nothing reads; ``None`` while unread —
-    and ``nrows`` (:meth:`set_match`).
+    bound when ``estimate_capped``, an upper bound for a pattern that repeats
+    a variable, whose every quad is counted. A match sets ``cols`` — the raw
+    code columns, ``None`` at a position nothing reads; ``None`` while unread
+    — and ``nrows`` (:meth:`set_match`).
 
     Identity is the pattern's: two patterns that read alike are still two.
     """
@@ -72,6 +84,13 @@ class Pattern:
         positions = [idx for pos in self.varpos.values() for idx in pos]
         self.repeats = len(positions) > len(self.varpos)
         self.positions = tuple(sorted(positions))
+
+    @property
+    def fanout(self) -> int:
+        """How many of the pattern's rows cost as much to read as one probe:
+        ``SETTINGS.probe_fanout``, and ``REPEATED_ROWS_PER_ROW`` times as many
+        of a pattern that repeats a variable."""
+        return SETTINGS.probe_fanout * (REPEATED_ROWS_PER_ROW if self.repeats else 1)
 
     def set_match(self, cols: tuple, nrows: int) -> None:
         """Hold a match: its columns and row count."""
@@ -99,17 +118,18 @@ def _pattern_static_rank(pat: Pattern) -> tuple:
 
 def _pattern_key(pat: Pattern) -> tuple:
     """What a pattern's native match is memoized by: the resolved quad
-    pattern and its native keep (two triples resolving to the same quad
-    share a match only when they are narrowed alike; the patterns of one
-    block share one scope, so a distinct match only ever meets another). A
-    code column stands in the key itself, compared by identity: the key
-    holds it, so no later column can take its place while the memo keeps
-    the entry."""
+    pattern, the positions its variables repeat and its native keep (two
+    triples resolving to the same quad share a match only when they repeat
+    alike and are narrowed alike; the patterns of one block share one scope,
+    so a distinct match only ever meets another). A code column stands in
+    the key itself, compared by identity: the key holds it, so no later
+    column can take its place while the memo keeps the entry."""
     nkeep = pat.nkeep
-    if not nkeep:
+    if not nkeep and not pat.repeats:
         return pat.n3
     narrowing = tuple(sorted((position, keeps.key(keep)) for position, keep in nkeep.items()))
-    return (*pat.n3, narrowing)
+    repeated = tuple(tuple(positions) for positions in pat.varpos.values() if len(positions) > 1)
+    return (*pat.n3, repeated, narrowing)
 
 
 def _count_pattern(store, pat: Pattern, counts: dict, limit: int | None = None) -> int:
@@ -200,10 +220,11 @@ def _match_resolved_pattern(store, pat: Pattern, memo=None, limit=None) -> tuple
     they took when tracing. ``limit`` takes only the first rows of the
     match, in the order an unlimited match returns them (see
     :func:`_limit_reaches_match`); a limited match neither reads nor fills
-    the memo. A ``distinct`` pattern's match is made a
-    set of triples, unless the limit cut it: a cut match keeps its rows, so
-    its caller can tell it was cut by its ``limit`` rows (:func:`_keep_scan`
-    drops one).
+    the memo. A ``distinct`` pattern's match is made a set of triples, unless
+    the limit cut it: a cut match keeps its rows, so its caller can tell it
+    was cut by its ``limit`` rows (:func:`_keep_scan` drops one). Of a
+    pattern that repeats a variable, match and limit are the rows where the
+    variable's positions agree (:func:`_match_repeated`).
 
     Only the columns are shared through the memo, as read-only views;
     ``varpos`` stays per pattern, since two triples matching the same rows
@@ -214,40 +235,114 @@ def _match_resolved_pattern(store, pat: Pattern, memo=None, limit=None) -> tuple
         pat.set_match((), 0)
         return 0, 0
     key = _pattern_key(pat)
-    nkeep = pat.nkeep
     cols = memo.get(key) if memo is not None and limit is None else None
     calls = 0
     if cols is None:
-        native = boundary.native(store)
-        if nkeep or limit is not None:
-            cols = native.match_codes(*pat.n3, **_narrowing(nkeep, limit))
-        else:
-            cols = native.match_codes(*pat.n3)
-        if cols is None:
-            raise NotImplementedError
-        cut = limit is not None and len(cols[0]) >= limit
-        if pat.distinct and not cut:
-            cols = union.distinct_rows(cols)
+        cols = (_match_repeated if pat.repeats else _match_whole)(store, pat, limit)
         if memo is not None and limit is None:
             memo[key] = cols
         calls = 1
-    pat.set_match(cols, len(cols[0]))
+    pat.set_match(cols, len(cols[pat.positions[0] if pat.repeats else 0]))
     return calls, then()
+
+
+def _match_whole(store, pat: Pattern, limit: int | None) -> tuple:
+    """:func:`_match_resolved_pattern`'s columns from one ``match_codes``."""
+    native = boundary.native(store)
+    if pat.nkeep or limit is not None:
+        cols = native.match_codes(*pat.n3, **_narrowing(pat.nkeep, limit))
+    else:
+        cols = native.match_codes(*pat.n3)
+    if cols is None:
+        raise NotImplementedError
+    cut = limit is not None and len(cols[0]) >= limit
+    return union.distinct_rows(cols) if pat.distinct and not cut else cols
+
+
+def _match_repeated(store, pat: Pattern, limit: int | None) -> tuple:
+    """:func:`_match_resolved_pattern`'s columns of a pattern that repeats a
+    variable: the rows of its chunks (:func:`variable_chunks`), usually few
+    of those its predicate has, gathered up to ``limit``. Every position a
+    variable takes holds the variable's column; a constant's holds
+    ``None``."""
+    gathered = [array("Q") for _ in pat.varpos]
+    with closing(variable_chunks(store, pat)) as chunks:
+        for chunk in chunks:
+            for codes, col in zip(gathered, chunk, strict=True):
+                codes.frombytes(memoryview(col))
+            if limit is not None and len(gathered[0]) >= limit:
+                break
+    cols: list = [None] * len(_COLUMNS)
+    for positions, codes in zip(pat.varpos.values(), gathered, strict=True):
+        column = U64Column(memoryview(codes)[:limit])
+        for position in positions:
+            cols[position] = column
+    return tuple(cols)
+
+
+def variable_chunks(store, pat: Pattern) -> Generator[tuple[U64Column, ...], None, None]:
+    """A resolved pattern's match, narrowed by its native keep, in chunks of
+    at most ``SETTINGS.piece_rows`` rows: one column a variable, in the order
+    of ``varpos``. The read is opened here, so a store that cannot serve it
+    raises ``NotImplementedError`` while the query is planned.
+
+    Of a pattern that repeats a variable, a chunk keeps the rows that hold
+    one code at every position the variable takes (:func:`_agreeing`). A
+    ``distinct`` pattern's chunks are made a set of triples: every column is
+    a variable's, and the rows of one triple, which come together, differ
+    only in the graph, which no variable is."""
+    positions = [position for taken in pat.varpos.values() for position in taken]
+    chunks = boundary.native(store).match_code_chunks(
+        *pat.n3,
+        columns=[_COLUMNS[position] for position in positions],
+        batch_rows=SETTINGS.piece_rows,
+        **_narrowing(pat.nkeep),
+    )
+    if chunks is None:
+        raise NotImplementedError
+    agreeing = _agreeing(chunks, pat.varpos)
+    return union.distinct_chunks(agreeing, range(len(pat.varpos))) if pat.distinct else agreeing
+
+
+def _agreeing(chunks: Iterable[tuple], varpos: dict) -> Generator[tuple, None, None]:
+    """The rows of each chunk that hold one code at every position of each
+    variable — all of them where no variable repeats — as one column a
+    variable: vortex-rdf compares the columns, so no row that differs becomes
+    a Python object. A chunk has a column for every position of ``varpos``,
+    variable by variable. The chunks are closed however these end: exhausted,
+    failed or closed."""
+    firsts: list[int] = []
+    pairs: list[tuple[int, int]] = []
+    for positions in varpos.values():
+        first = len(firsts) + len(pairs)
+        firsts.append(first)
+        pairs += [(first, first + later) for later in range(1, len(positions))]
+    try:
+        for cols in chunks:
+            for first, later in pairs:
+                rows = cols[first].equal_rows(cols[later])
+                cols = tuple(col.take(rows) for col in cols)
+            yield tuple(cols[first] for first in firsts)
+    finally:
+        close = getattr(chunks, "close", None)
+        if close is not None:
+            close()
 
 
 def _limit_reaches_match(pat: Pattern) -> bool:
     """Whether a single pattern's rows are its native match's rows one for
     one, in the match's own order — so a LIMIT may stop the match itself.
 
-    Nothing may be left to drop in Python (a deferred conjunct, a repeated
-    variable's equality). The native layer windows a match, a kept one too,
-    in the order the whole match comes in, which is the order rdflib sees
-    through ``triples()``: a secondary index's own order for a pattern a
-    by-copy index serves, else base order. A ``distinct`` pattern's rows are
-    its match's made a set, so a limit on the match would cut short the rows
-    it keeps.
+    Nothing may be left to drop in Python: a deferred conjunct. The native
+    layer windows a match, a kept one too, in the order the whole match comes
+    in, which is the order rdflib sees through ``triples()``: a secondary
+    index's own order for a pattern a by-copy index serves, else base order.
+    A ``distinct`` pattern's rows are its match's made a set, so a limit on
+    the match would cut short the rows it keeps. A pattern that repeats a
+    variable is no native match: its chunks are read until the rows they
+    keep, each triple once, reach the limit (:func:`_match_repeated`).
     """
-    return not (pat.deferred or pat.distinct or pat.repeats)
+    return not pat.deferred and (pat.repeats or not pat.distinct)
 
 
 def _pattern_terms(ctx, store, s, p, o, scope, index: int | None = None) -> Pattern:
@@ -487,7 +582,7 @@ def _compact_pattern(pat: Pattern, keep: dict[Variable, set[int]]) -> None:
     unique codes, so a row appears at most once and the rows come in the
     nested-loop order of the join, which is row order; ``take`` then gathers
     every column a variable reads by those rows. A repeated variable is tested
-    at its first position, as ``_materialize`` reads it. The columns of
+    at its first position: its others hold the same column. The columns of
     constant positions are dropped (``None``): nothing reads them."""
     varpos = pat.varpos
     positions = pat.positions
@@ -526,45 +621,18 @@ def restricted(store, pat: Pattern, bound, stats=None) -> Relation:
 
 
 def _rel_from_pattern(pat: Pattern) -> Relation:
-    """A matched pattern as a relation — columnar when it can be.
+    """A matched pattern as a relation — columnar, its zero-copy views the
+    body; nothing is copied into Python objects until rows are consumed.
 
-    The zero-copy views are kept as the body; nothing is copied into Python
-    objects until rows are consumed. Repeated variables (``?x :p ?x``) and
-    ground patterns go through ``_materialize`` instead.
+    An empty match still names its variables, so the operators above can pad
+    or project by schema. A ground pattern has no bindings: one (empty) row
+    per match, so a ground pattern that matches nothing still eliminates all
+    solutions.
     """
-    varpos = pat.varpos
-    if pat.nrows == 0 or not varpos or pat.repeats:
-        return Relation.from_rows(*_materialize(pat))
-    schema = tuple(varpos)
+    schema = tuple(pat.varpos)
+    if pat.nrows == 0 or not schema:
+        return Relation.from_rows(schema, [()] * pat.nrows)
     matched = pat.cols
     assert matched is not None, "a pattern becomes a relation once matched"
-    cols = tuple(memoryview(matched[pos[0]]).cast("Q") for pos in varpos.values())
+    cols = tuple(memoryview(matched[pos[0]]).cast("Q") for pos in pat.varpos.values())
     return Relation(schema, cols, None, pat.nrows)
-
-
-def _materialize(pat: Pattern):
-    """A matched pattern as ``(schema, rows)`` of u64 code tuples.
-
-    Same-variable repeats (e.g. ``?x :p ?x``) become a row filter; a repeated
-    variable keeps its first position. An empty match still names its
-    variables, so the operators above can pad or project by schema.
-    """
-    varpos = pat.varpos
-    schema = tuple(varpos)
-    if pat.nrows == 0:
-        return schema, []
-    if not schema:
-        # Fully ground pattern: no bindings, one (empty) row per match, so a
-        # non-matching ground pattern still eliminates all solutions.
-        return (), [()] * pat.nrows
-
-    matched = pat.cols
-    assert matched is not None, "a pattern is materialized once matched"
-    views = {idx: memoryview(matched[idx]).cast("Q").tolist() for idx in pat.positions}
-    eq_checks = [(pos[0], later) for pos in varpos.values() for later in pos[1:]]
-    if eq_checks:
-        keep = [
-            i for i in range(pat.nrows) if all(views[a][i] == views[b][i] for a, b in eq_checks)
-        ]
-        views = {idx: [column[i] for i in keep] for idx, column in views.items()}
-    return schema, list(zip(*(views[pos[0]] for pos in varpos.values()), strict=True))

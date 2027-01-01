@@ -120,6 +120,7 @@ _SURFACE_0_17 = {
         "join_indices",
         "groups",
         "group_ids",
+        "equal_rows",
     ),
     "CodeGroups": ("__len__", "count", "join", "gather"),
     "SelectionSums": ("sums", "nulls"),
@@ -437,6 +438,13 @@ def test_join_too_large_carries_the_pair_count():
         with pytest.raises(vortex_rdf.JoinTooLarge) as caught:
             join()
         assert caught.value.pairs == caught.value.args[1] == 9
+
+
+def test_equal_rows_are_those_where_two_columns_agree():
+    left, right = U64Column([5, 6, 7, 5]), U64Column([5, 7, 7, 5])
+    assert _codes(left.equal_rows(right)) == [0, 2, 3]
+    with pytest.raises(ValueError, match="length"):
+        left.equal_rows(right.slice(0, 3))
 
 
 def test_groups_gather_equals_join_and_take():
