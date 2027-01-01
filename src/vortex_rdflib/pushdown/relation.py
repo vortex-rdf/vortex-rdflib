@@ -12,7 +12,7 @@ from vortex_rdf import JoinTooLarge, U64Column
 
 from .. import boundary
 from ..cancel import check_cancelled
-from ..code_columns import code_column, equal_rows
+from ..code_columns import code_column
 from ..settings import SETTINGS
 
 
@@ -500,7 +500,7 @@ def _matching_rows(left: dict, right: dict) -> tuple[U64Column, U64Column, int |
             raise OverBudget(refused.pairs) from None
         pairs = len(a_idx)
     for var in others:
-        agreeing = equal_rows(left[var].take(a_idx), right[var].take(b_idx))
+        agreeing = left[var].take(a_idx).equal_rows(right[var].take(b_idx))
         a_idx, b_idx = a_idx.take(agreeing), b_idx.take(agreeing)
     return a_idx, b_idx, pairs
 

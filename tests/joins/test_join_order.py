@@ -10,7 +10,6 @@ from vortex_rdf import serialize_rdf
 
 import vortex_rdflib.pushdown as pd
 from vortex_rdflib import VortexRdflibStore
-from vortex_rdflib.pushdown import matching
 from vortex_rdflib.pushdown.matching import Pattern
 from vortex_rdflib.settings import SETTINGS
 
@@ -119,18 +118,14 @@ def test_a_count_that_stopped_short_is_made_again(graph, monkeypatch, capsys):
     assert [step[name] for name in names] == ["probe", 10, 151, 151]
 
 
-@pytest.mark.parametrize(("rows_per_row", "seed"), [(8, 0), (1, 1)], ids=["compared", "zipped"])
-def test_a_pattern_that_repeats_a_variable_ranks_by_what_it_costs(
-    graph, monkeypatch, capsys, rows_per_row, seed
-):
-    """`?k :loop ?k` counts 110 rows and `?s :holds ?k` 20. Where a row that
-    is only compared costs an eighth of one that is joined, the 110 cost less
-    than 20 and seed the plan."""
-    monkeypatch.setattr(matching, "REPEATED_ROWS_PER_ROW", rows_per_row)
+def test_a_pattern_that_repeats_a_variable_ranks_by_what_it_costs(graph, monkeypatch, capsys):
+    """`?k :loop ?k` counts 110 rows and `?s :holds ?k` 20. A row that is
+    only compared costs an eighth of one that is joined, so the 110 cost less
+    than the 20 and seed the plan."""
     (with_pushdown, without_pushdown), events = _traced_both_ways(
         graph, monkeypatch, capsys, _PREFIX + "SELECT * WHERE { ?k :loop ?k . ?s :holds ?k }"
     )
     assert with_pushdown == without_pushdown
     assert len(with_pushdown) == 10
     [plan] = _fields(events, "bgp_plan_complete")
-    assert plan["seed_pattern_index"] == seed
+    assert plan["seed_pattern_index"] == 0

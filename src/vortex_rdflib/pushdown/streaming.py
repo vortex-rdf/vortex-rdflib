@@ -11,7 +11,6 @@ from vortex_rdf import CodeGroups, U64Column
 
 from .. import trace
 from ..cancel import check_cancelled
-from ..code_columns import equal_rows
 from ..settings import SETTINGS
 from . import matching, relation
 from .matching import Pattern
@@ -67,7 +66,7 @@ def _gather_pieces(
                     column, [col for i, col in enumerate(part) if i != key], grouped
                 )
                 for a, b in agree:
-                    agreeing = equal_rows(gathered[a], gathered[b])
+                    agreeing = gathered[a].equal_rows(gathered[b])
                     gathered = [col.take(agreeing) for col in gathered]
                 rows = len(gathered[0])
                 if not rows:
