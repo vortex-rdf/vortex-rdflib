@@ -9,7 +9,7 @@ from functools import cached_property
 
 from rdflib.graph import DATASET_DEFAULT_GRAPH_ID, Graph
 from rdflib.term import IdentifiedNode
-from vortex_rdf import VortexRdfStore
+from vortex_rdf import TypeSections, VortexRdfStore
 
 from . import boundary
 from .terms import KindRanges, _term_builder
@@ -33,8 +33,8 @@ class UnionFacts:
 
 class Codes:
     """An open file's term codes: its term dictionary, and what the
-    dictionary answers once — each term kind's code range and the default
-    graph's code. Its decode is checked (:meth:`spelling`,
+    dictionary answers once — each term kind's code range, its sections and
+    the default graph's code. Its decode is checked (:meth:`spelling`,
     :meth:`spellings`): a code read from the file's own columns is in its
     dictionary, so one that decodes to nothing is an error, never a missing
     term. Decodes go through the native boundary
@@ -48,6 +48,12 @@ class Codes:
     def kind_ranges(self) -> KindRanges:
         """Each term kind's code range."""
         return KindRanges.from_dictionary(self.term_dict)
+
+    @cached_property
+    def sections(self) -> TypeSections:
+        """The dictionary's sections, the terms of one type each: which value
+        column holds their values (``filters.columns``)."""
+        return self.term_dict.sections()
 
     @cached_property
     def default_graph_code(self) -> int | None:

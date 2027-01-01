@@ -9,14 +9,14 @@ import math
 import random
 import struct
 import sys
-from decimal import Decimal, localcontext
+from decimal import Decimal
 from fractions import Fraction
 
 import pytest
 import rdflib
 from rdflib import Graph
 from rdflib.term import Literal, URIRef, Variable
-from tests.corpus import SPELLINGS
+from tests.corpus import CAST_SPELLINGS, FLOAT_NUMERALS, SPELLINGS
 from tests.oracle import bound_value, departs, spec_answer
 from tests.support import V, W, file_codes, filter_expr, store_file, typed
 
@@ -705,65 +705,6 @@ def _nearest_float(text: str) -> float:
     return math.inf if nearest >= 2**128 else float(nearest)
 
 
-def _plain(number: Fraction) -> str:
-    """The decimal numeral, digits and a point, of a number whose decimal
-    expansion ends."""
-    with localcontext(prec=4000):
-        return format(Decimal(number.numerator) / Decimal(number.denominator), "f")
-
-
-def _float_at(bits: int) -> float:
-    return struct.unpack("<f", struct.pack("<I", bits))[0]
-
-
-def _halfway_numerals() -> list[str]:
-    """Plain numerals at each halfway point between two neighbouring floats
-    of several magnitudes, and a hair above and below it: so near that their
-    nearest double is the halfway point, which rounding to single again
-    would round to even, the wrong way for one of the two."""
-    numerals = []
-    for bits in (
-        0x3F800000,  # 1
-        0x41A1C28F,  # 20.22, a price
-        0x449A51EC,  # 1234.56
-        0x4B7FFFFF,  # 16777215, the last float of its binade
-        0x4B800000,  # 2**24
-        0x00800000,  # the smallest normal float
-        0x007FFFFF,  # the largest subnormal one
-        0x00000001,  # the smallest
-        0x7F7FFFFE,  # next to the largest float
-    ):
-        low, high = Fraction(_float_at(bits)), Fraction(_float_at(bits + 1))
-        half = (low + high) / 2
-        hair = half / 10**60
-        numerals += [_plain(half), _plain(half + hair), _plain(half - hair)]
-    return numerals
-
-
-_LARGEST = Fraction(2**24 - 1) * 2**104
-#: Plain numerals read as xsd:float: halfway points, the edges of the float
-#: range, zeros, long numerals and prices. The general lexical forms ride
-#: along.
-FLOAT_NUMERALS = [
-    *_halfway_numerals(),
-    _plain(_LARGEST),
-    _plain(_LARGEST + 2**103 - 1),  # below the half step past it: the largest
-    _plain(_LARGEST + 2**103),  # the half step: infinite
-    _plain(Fraction(2) ** 128),
-    "0",
-    "0.0",
-    "000.000",
-    "0.",
-    ".5",
-    "1.",
-    "16777217",
-    "0." + "0" * 44 + "7",  # a subnormal float
-    "0." + "0" * 46 + "1",  # under half the smallest float: zero
-    "123456789012345678901234567890.123456789012345678901234567890",
-    *(f"{n // 100}.{n % 100:02d}" for n in random.Random(103).sample(range(10**7), 2000)),
-]
-
-
 @pytest.mark.parametrize("dt", [XSD + "float", XSD + "double"])
 def test_float_numerals_read_as_their_nearest_float(dt):
     """Every plain numeral, digits with a point or without, reads as the
@@ -965,33 +906,6 @@ SPELLED_CASTS = [
     f"xsd:{target}({string}(?v))"
     for target in ("integer", "decimal", "float", "double", "boolean", "dateTime")
     for string in ("xsd:string", "STR")
-]
-
-#: Spellings a cast of a string reads besides the corpus's: XML Schema's
-#: whitespace around a value, the edges of the lexical spaces, values past
-#: a float's range, an unknown datatype as BSBM writes prices, a tag, dates,
-#: IRIs whose string is or is not a number, and a tab the spelling escapes.
-CAST_SPELLINGS = [
-    '" 12 "',
-    '"1."',
-    '".5"',
-    '"-.5e-3"',
-    '"1e"',
-    '"+INF"',
-    '"inf"',
-    '"-0"',
-    '"0001"',
-    '"3.4028235e38"',
-    '"1e400"',
-    '"10.11"^^<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/USD>',
-    '"1"@en',
-    '"true"',
-    '"2008-04-26T00:00:00Z"',
-    '"2008-04-26"',
-    "<1>",
-    "<http://ex.org/1>",
-    "<urn:x:2>",
-    '"\\t5"',
 ]
 
 
