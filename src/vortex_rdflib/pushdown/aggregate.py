@@ -870,6 +870,12 @@ class _Matches:
                     where[i] = (g, position)
             self._where = where
 
+    def part(self, member: int) -> Any:
+        """The key part of the key row ``member``, ``None`` without a
+        spanning conjunct: key rows of one part are matched with the same
+        value rows."""
+        return None if self.matched is None else self._key_parts[member]
+
     def rows(self, member: int, group: int | None) -> Any:
         """The positions among value group ``group``'s rows (``None``: all
         the value rows) of those matched with the key row ``member``."""
@@ -927,6 +933,11 @@ class _Kept:
         self._columns: dict = {}
         self._classes: dict = {}
         self._ones = b"\x01" * self.size
+
+    def part(self, member: int) -> Any:
+        """What key rows that keep the same value rows share
+        (:meth:`_Matches.part`)."""
+        return self._matches.part(member)
 
     def picked(self, member: int) -> Any:
         """The value rows, in order, the value parts matched with the key
@@ -1115,37 +1126,53 @@ def _fold_kept(ctx, store, folds, columns, value_rows, slices: list, aliases) ->
 def _sum_kept(fold: _Fold, entries: list, kept: _Kept, groups: list, answers: list) -> None:
     """Answer the SUM or AVG ``fold`` in each group of a product's value
     group, over the value rows' ``entries`` (as :func:`_arguments` reads
-    them). Where a group's values are all numbers of one type, integers and
-    decimals add up exactly, so their sum is the value group's total less
-    the numbers of the rows a NOT EXISTS skips, or the numbers an EXISTS
-    keeps (:class:`~vortex_rdflib.filters.values.ExactSums`); floats and
-    doubles are summed a key row's kept numbers after another, in order.
-    Otherwise as :func:`_sum` sums a group's values."""
+    them): a group whose values are all numbers of one type by
+    :func:`_uniform_totals`, any other as :func:`_sum` sums a group's
+    values."""
     average = fold.agg.name == "Aggregate_Avg"
     rank = next((entry[0] for entry in entries if type(entry) is tuple), None)
     other = [i for i, entry in enumerate(entries) if type(entry) is not tuple or entry[0] != rank]
-    numbers = sums = None
-    for answer, group in zip(answers, groups, strict=True):
-        members = group.members
-        if rank is not None and kept.avoids(other, members):
-            if numbers is None:
-                numbers = [
-                    entry[1] if type(entry) is tuple and entry[0] == rank else None
-                    for entry in entries
-                ]
-                if values.sums_exactly(rank):
-                    sums = values.ExactSums(rank, numbers)
-            if sums is not None:
-                total = sums.join([kept.total(sums, m) for m in members])
-            else:
-                total = values.uniform_sum(rank, [kept.select(numbers, m) for m in members])
+    uniform = [rank is not None and kept.avoids(other, group.members) for group in groups]
+    totals: Iterator[tuple] = iter(())
+    if rank is not None:
+        totals = iter(_uniform_totals(rank, entries, kept, list(compress(groups, uniform))))
+    for answer, group, alike in zip(answers, groups, uniform, strict=True):
+        if alike:
+            total = next(totals)
             if average:
                 total = values.numeric_average(total, group.rows)
             term = values.number_term(total)
         else:
-            term = _sum(kept.gather(entries, members), average)
+            term = _sum(kept.gather(entries, group.members), average)
         if term is not None:
             answer[fold.res] = term
+
+
+def _uniform_totals(rank: int, entries: list, kept: _Kept, groups: list) -> list[tuple]:
+    """The sum of each of ``groups``, whose values are all numbers of the
+    rank ``rank``. Integers and decimals add up exactly, so their sum is the
+    value group's total less the numbers of the rows a NOT EXISTS skips, or
+    the numbers an EXISTS keeps (:class:`~vortex_rdflib.filters.values.ExactSums`).
+    Floats and doubles are summed in order, a key row's kept numbers after
+    another: the groups of one key row each in one native call, those whose
+    key rows keep the same value rows once
+    (:func:`~vortex_rdflib.filters.values.selected_sums`), and a group of
+    several in Python, as its sum runs on from one key row to the next."""
+    numbers = [entry[1] if type(entry) is tuple and entry[0] == rank else None for entry in entries]
+    if values.sums_exactly(rank):
+        sums = values.ExactSums(rank, numbers)
+        return [sums.join([kept.total(sums, m) for m in group.members]) for group in groups]
+    alone = {kept.part(g.members[0]): g.members[0] for g in groups if len(g.members) == 1}
+    selections = [kept.picked(m) or () for m in alone.values()]
+    all_but = kept.negate or kept.matched is None
+    found = values.selected_sums(rank, numbers, selections, all_but)
+    of_part = dict(zip(alone, found, strict=True))
+    return [
+        of_part[kept.part(group.members[0])]
+        if len(group.members) == 1
+        else values.uniform_sum(rank, [kept.select(numbers, m) for m in group.members])
+        for group in groups
+    ]
 
 
 def _weighted_groups(rel: Relation, key_cols, cases: _Counts, new_group) -> dict:

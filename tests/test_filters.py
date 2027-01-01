@@ -8,6 +8,7 @@ row predicate applied to joined rows). No value is left to rdflib."""
 import math
 import random
 import struct
+import sys
 from decimal import Decimal, localcontext
 from fractions import Fraction
 
@@ -642,6 +643,51 @@ def test_float_sums_round_at_each_addition(numbers):
     middle = len(numbers) // 2
     segments = [numbers[:middle], [], numbers[middle:]]
     assert values.uniform_sum(rank, segments) == (rank, expected)
+
+
+#: Numbers whose sum depends on what it adds, and in which order: signed
+#: zeros, the special values, each rank's largest number, and magnitudes so
+#: far apart that most additions round.
+_SPECIAL = [-0.0, 0.0, math.inf, -math.inf, math.nan, 1.0, -1.0]
+SELECTED_SUMS = {
+    "zeros": [-0.0, -0.0, 0.0],
+    "infinities": [1.0, math.inf, 2.0, -math.inf],
+    "a-nan": [1.0, math.nan, 2.0],
+    "special": _SPECIAL,
+    "largest-floats": [_LARGEST_FLOAT, _LARGEST_FLOAT, -_LARGEST_FLOAT],
+    "largest-doubles": [sys.float_info.max, sys.float_info.max, -sys.float_info.max],
+    "magnitudes": [random.Random(69).uniform(-1, 1) * 10.0 ** (i % 13 - 6) for i in range(200)],
+}
+
+
+@pytest.mark.parametrize("datatype", ["float", "double"])
+@pytest.mark.parametrize("numbers", SELECTED_SUMS.values(), ids=SELECTED_SUMS.keys())
+def test_selected_sums_add_as_one_sum_each(numbers, datatype):
+    """``selected_sums`` adds the floats or doubles of each selection, or all
+    but those, as ``uniform_sum`` adds those numbers in order: the same bits,
+    a NaN's sum NaN."""
+    values = filters.values
+    rank = values.numeric_operand(parse_spelling(typed("1", datatype)))[0]
+    if datatype == "float":
+        numbers = [values._single(number) for number in numbers]
+    rng = random.Random(len(numbers))
+    size = len(numbers)
+    selections = [[], list(range(size)), [0], [size - 1]]
+    selections += [sorted(rng.sample(range(size), rng.randrange(size))) for _ in range(20)]
+
+    def bits(totals):
+        return ["NaN" if math.isnan(n) else struct.pack("<d", n) for _, n in totals]
+
+    for all_but in (False, True):
+        kept = [
+            [n for i, n in enumerate(numbers) if (i in selected) is not all_but]
+            for selected in selections
+        ]
+        expected = [values.uniform_sum(rank, [segment]) for segment in kept]
+        found = values.selected_sums(rank, numbers, selections, all_but)
+        assert [r for r, _ in found] == [rank] * len(selections)
+        assert bits(found) == bits(expected)
+    assert values.selected_sums(rank, numbers, [], True) == []
 
 
 def _nearest_float(text: str) -> float:

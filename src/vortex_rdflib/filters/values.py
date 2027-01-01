@@ -16,6 +16,7 @@ import struct
 from array import array
 from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Context, Decimal, InvalidOperation, localcontext
 from fractions import Fraction
+from itertools import accumulate, chain
 from typing import NamedTuple
 
 import rdflib
@@ -23,6 +24,7 @@ from rdflib.plugins.sparql.datatypes import XSD_DTs
 from rdflib.plugins.sparql.parserutils import CompValue
 from rdflib.plugins.sparql.sparql import SPARQLError
 from rdflib.term import Literal, URIRef
+from vortex_rdf import sum_selections
 
 from ..nodes import field, term_class, var_like
 from ..terms import IRI, LITERAL, UNREAD, TermView, view_of
@@ -403,6 +405,29 @@ def _single_sum(segments: list) -> float:
         for number in segment:
             total = _single(total + number)
     return total
+
+
+def selected_sums(rank: int, numbers: list, selections: list, all_but: bool) -> list[tuple]:
+    """:func:`uniform_sum` of the numbers at each of ``selections``, or with
+    ``all_but`` of all the others: one native call
+    (``vortex_rdf.sum_selections``) over ``numbers``, floats or doubles of
+    the rank ``rank``. A selection is a sequence of ascending positions;
+    ``None`` among the numbers is a position no sum reads."""
+    held = array(
+        "f" if rank == _FLOAT_RANK else "d",
+        [0.0 if number is None else number for number in numbers],
+    )
+    rows = array("Q", chain.from_iterable(selections))
+    offsets = array("Q", accumulate(map(len, selections), initial=0))
+    found = sum_selections(held, rows, offsets, all_but=all_but)
+    sums = found.sums
+    assert sums is not None, "floats and doubles have sums"
+    # vortex-rdf takes a NaN for a null, and adds it nowhere.
+    skipped = memoryview(found.nulls).cast("Q")
+    return [
+        (rank, math.nan if nans else total)
+        for total, nans in zip(sums.to_list(), skipped, strict=True)
+    ]
 
 
 def sums_exactly(rank: int) -> bool:

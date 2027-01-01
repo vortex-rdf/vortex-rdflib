@@ -8,6 +8,8 @@ that side. Group keys may come from both sides, or there may be none, and
 the aggregates may be DISTINCT. The answers are checked against
 Oxigraph's."""
 
+import random
+
 import pytest
 from rdflib import Dataset
 from tests import oracle
@@ -15,6 +17,7 @@ from tests.support import both_ways, captured_trace, left_to_rdflib, store_file
 from vortex_rdf import serialize_rdf
 
 from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
+from vortex_rdflib.filters import values
 from vortex_rdflib.pushdown import aggregate, planner
 from vortex_rdflib.settings import SETTINGS
 
@@ -570,14 +573,86 @@ def test_an_exact_sum_reads_the_matched_rows_alone(quads_file, monkeypatch):
     assert reads == []
 
 
-def test_a_float_sum_keeps_its_order(quads_file, monkeypatch):
-    """A float sum depends on the order of its additions: each key row's
-    kept values are summed in order, as before."""
-    reads = _kept_reads(monkeypatch)
-    sparql = f"""SELECT ?f (SUM(?w) AS ?s) WHERE {{ {_FEATURES}
+def _native_sums(monkeypatch) -> list:
+    """The batches of native sums made: for each, how many sums it holds."""
+    batches: list = []
+    selected = values.selected_sums
+
+    def spy(rank, numbers, selections, all_but):
+        batches.append(len(selections))
+        return selected(rank, numbers, selections, all_but)
+
+    monkeypatch.setattr(values, "selected_sums", spy)
+    return batches
+
+
+def test_float_sums_are_one_native_call(quads_file, monkeypatch):
+    """The sums of floats of every group of one key row are one native call:
+    no key row's kept values are read in Python (vortex-rdflib#69). Key rows
+    that keep the same value rows, every one here without the NOT EXISTS,
+    share one sum."""
+    reads, batches = _kept_reads(monkeypatch), _native_sums(monkeypatch)
+    dataset = _dataset(quads_file)
+    for filtered, sums in ((_LACKS, 3), ("", 1)):
+        sparql = f"""SELECT ?f (SUM(?w) AS ?s) WHERE {{ {_FEATURES}
+            ?o <http://ex/product> ?q ; <http://ex/weight> ?w . {filtered} }} GROUP BY ?f"""
+        assert _rows(dataset, sparql) == oracle.query_rows(DATA, sparql)
+        assert (reads, batches) == ([], [sums])
+        batches.clear()
+
+
+def test_a_float_sum_over_several_key_rows_runs_on(quads_file, monkeypatch):
+    """A group of several key rows has one sum, whose additions run on from
+    one key row's kept values to the next one's: f2 is the feature of two
+    products, each a key row."""
+    reads, batches = _kept_reads(monkeypatch), _native_sums(monkeypatch)
+    sparql = f"""SELECT ?f (SUM(?w) AS ?s) WHERE {{
+        {{ SELECT ?f WHERE {{ ?p <http://ex/feature> ?f }} }}
         ?o <http://ex/product> ?q ; <http://ex/weight> ?w . {_LACKS} }} GROUP BY ?f"""
     assert _rows(_dataset(quads_file), sparql) == oracle.query_rows(DATA, sparql)
-    assert len(reads) == 3
+    assert (len(reads), batches) == (2, [2])
+
+
+@pytest.fixture(scope="module")
+def weighed_file(tmp_path_factory):
+    """Offers whose weights are of many magnitudes, so that a sum depends on
+    the order of its additions: floats, doubles, and floats among which one
+    offer's is NaN and another's no number. 60 products have some of 12
+    features each, and up to five offers."""
+    rng = random.Random(69)
+    lines = []
+    for p in range(60):
+        for f in rng.sample(range(12), rng.randrange(5)):
+            lines.append(f"<http://ex/p{p}> <http://ex/feature> <http://ex/f{f}> .\n")
+        for o in range(rng.randrange(6)):
+            offer = f"<http://ex/o{p}-{o}>"
+            lines.append(f"{offer} <http://ex/product> <http://ex/p{p}> .\n")
+            single, double = (rng.uniform(-1, 1) * 10.0 ** rng.randrange(-6, 7) for _ in "12")
+            odd = {7: f'"NaN"^^{_FLOAT}', 11: '"n/a"'}.get(p, f'"{single:.5e}"^^{_FLOAT}')
+            lines.append(f'{offer} <http://ex/single> "{single:.5e}"^^{_FLOAT} .\n')
+            lines.append(f'{offer} <http://ex/double> "{double!r}"^^<{_XSD}double> .\n')
+            lines.append(f"{offer} <http://ex/odd> {odd} .\n")
+    return _serialized(tmp_path_factory, "weighed", "".join(lines))
+
+
+@pytest.mark.parametrize("weight", ["single", "double", "odd"])
+@pytest.mark.parametrize(
+    "filtered",
+    ["", _LACKS, _LACKS.replace("NOT ", "")],
+    ids=["no-filter", "not-exists", "exists"],
+)
+def test_float_sums_add_as_over_the_made_product(weighed_file, monkeypatch, weight, filtered):
+    """Each sum and average is, to the last bit, what the made product's rows
+    add up to in order; one that meets a NaN is NaN, and one that meets a
+    term that is no number is unbound."""
+    sparql = f"""SELECT ?f (SUM(?w) AS ?s) (AVG(?w) AS ?a) WHERE {{ {_FEATURES}
+        ?o <http://ex/product> ?q ; <http://ex/{weight}> ?w . {filtered} }} GROUP BY ?f"""
+    batches = _native_sums(monkeypatch)
+    folded = _rows(_dataset(weighed_file), sparql)
+    assert batches
+    monkeypatch.setattr(aggregate, "_product_fold", lambda *args: None)
+    assert folded == _rows(_dataset(weighed_file), sparql)
+    assert len(folded) == 12
 
 
 def test_a_decimal_sum_is_written_as_a_sum_in_order(tmp_path, monkeypatch, capsys):

@@ -856,20 +856,20 @@ except for an `xsd:dateTime`, which keeps its operand's (rdflib writes Python's
 A term view keeps the number its lexical form reads as, and the value it
 compares as, a date's and a dateTime's among them, once something has read
 them (`TermView.operand`,
-[`numeric_operand`](../src/vortex_rdflib/filters/values.py#L249), and
+[`numeric_operand`](../src/vortex_rdflib/filters/values.py#L251), and
 `TermView.compared`,
-[`literal_value`](../src/vortex_rdflib/filters/values.py#L743),
+[`literal_value`](../src/vortex_rdflib/filters/values.py#L768),
 vortex-rdflib#112). A stored literal a conjunct compares on many rows, whose
 view is parsed once per code, and the conjunct's own constant, are parsed
 once: BSBM BI Q3's date range compares each date twice and parses it once.
 A plain numeral, digits with
 at most one point, is in every float lexical space, so it is read without
 the lexical pattern
-([`_parsed_number`](../src/vortex_rdflib/filters/values.py#L221)). Its double
+([`_parsed_number`](../src/vortex_rdflib/filters/values.py#L223)). Its double
 rounds to the nearest float unless it lies exactly halfway between two
 floats, which in the normal float range its low bits tell; there, and
 outside that range, the exact value decides
-([`_nearest_single`](../src/vortex_rdflib/filters/values.py#L189),
+([`_nearest_single`](../src/vortex_rdflib/filters/values.py#L191),
 vortex-rdflib#103).
 
 ### Operands of one variable
@@ -894,7 +894,7 @@ a price, is computed from the code's spelling instead, without its view
 depends only on a literal's lexical form, whatever the literal's datatype or
 tag, or on an IRI's string: the cast reads that text in the target's lexical
 space, as it reads the simple literal `STR` makes
-([`spelled_cast`](../src/vortex_rdflib/filters/values.py#L1007)), and a blank
+([`spelled_cast`](../src/vortex_rdflib/filters/values.py#L1032)), and a blank
 node has none, an error. A spelling that escapes a character is read from its
 view, which unescapes it. The codes a table lacks are decoded in one batch,
 as spellings ([`operand_values`](../src/vortex_rdflib/filters/__init__.py#L465)).
@@ -904,7 +904,7 @@ A FILTER comparison over rows held in full and a `SUM` or `AVG` that is not
 `xsd:double`, the codes whose string is a plain numeral, digits with at most
 one point, are read to numbers in one batch, with no term view
 ([`operand_numbers`](../src/vortex_rdflib/filters/__init__.py#L487),
-[`SpelledCast.numbers`](../src/vortex_rdflib/filters/values.py#L1064),
+[`SpelledCast.numbers`](../src/vortex_rdflib/filters/values.py#L1089),
 vortex-rdflib#110). Their doubles are parsed together and rounded to single
 precision together. A number is read alone, as one numeral is, only where it
 lies halfway between two floats or past the normal float range. The query
@@ -946,7 +946,7 @@ and an average being new:
   every row's are, as BSBM BI Q8's are, the rows are decided by that
   comparison alone, with no test of kinds per row. Promotion within a kind
   is exact: an integer is the decimal it equals, a float the double it
-  equals ([`BINARY_RANKS`](../src/vortex_rdflib/filters/values.py#L149)).
+  equals ([`BINARY_RANKS`](../src/vortex_rdflib/filters/values.py#L151)).
   Python then compares the values SPARQL compares after promotion; in both,
   a NaN is less than, equal to and greater than nothing.
 - The conjunct's predicate decides every other row: one whose operand is no
@@ -1193,7 +1193,7 @@ SELECT ?p (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p
 - **Otherwise** the block is solved and counted on codes
   ([`_aggregate_rows`](../src/vortex_rdflib/pushdown/aggregate.py#L394)). A columnar body
   grouped by at most one variable is counted one column at a time
-  ([`_columnar_groups`](../src/vortex_rdflib/pushdown/aggregate.py#L1174)): the native
+  ([`_columnar_groups`](../src/vortex_rdflib/pushdown/aggregate.py#L1201)): the native
   `value_counts` of the key column gives every group and its size. For
   `COUNT(DISTINCT ?v)`, each group's rows are gathered natively
   (`join_indices`, `take`, `distinct`) when there are few groups
@@ -1224,7 +1224,7 @@ compiles ([`compile_value`](../src/vortex_rdflib/filters/compiler.py#L559)).
 The block is solved and grouped as for `COUNT`, each group keeping its codes
 of that variable in row order. The argument is then evaluated once per
 distinct code, the codes decoded in one batch
-([`_arguments`](../src/vortex_rdflib/pushdown/aggregate.py#L1297)): a
+([`_arguments`](../src/vortex_rdflib/pushdown/aggregate.py#L1324)): a
 variable's value is its term, and an expression's is what the fast route
 gives, or rdflib's evaluator where the fast route leaves the value open. The
 fast route's values of an expression go in the query's table of that
@@ -1235,13 +1235,13 @@ group is folded as SPARQL 1.1 defines its set function (§18.5.1), so a value
 that is an error leaves the aggregate unbound:
 
 - `SUM` adds the values with `op:numeric-add`, from `0`
-  ([`numeric_sum`](../src/vortex_rdflib/filters/values.py#L352)). The sum
+  ([`numeric_sum`](../src/vortex_rdflib/filters/values.py#L354)). The sum
   has the widest type among them (integer, decimal, float, double); integers
   and decimals are added exactly, floats at single precision. A value that
   is not a number, or an error, makes the sum an error. An unbound variable
   is an error (§18.5).
 - `AVG` divides that sum by the count of values
-  ([`numeric_average`](../src/vortex_rdflib/filters/values.py#L493)). An
+  ([`numeric_average`](../src/vortex_rdflib/filters/values.py#L518)). An
   integer or decimal sum gives a decimal, to 28 digits as rdflib divides; a
   float sum gives a float. Over no value that is not an error, the average is
   `0`.
@@ -1253,7 +1253,7 @@ that is an error leaves the aggregate unbound:
   and the block is not solved again. But where an expression is an error on
   a row of the group (`xsd:integer("x")`, or its variable unbound), the
   aggregate is an error, so unbound, as Oxigraph has it
-  ([`_extremum`](../src/vortex_rdflib/pushdown/aggregate.py#L1422)): rdflib's
+  ([`_extremum`](../src/vortex_rdflib/pushdown/aggregate.py#L1449)): rdflib's
   fold cannot order the error, and raises, or binds the error's message. A
   variable's unbound rows are still rdflib's fold's, which skips them.
 - `SAMPLE` of a variable is its first bound value.
@@ -1282,7 +1282,7 @@ batch, and otherwise the query's own, which the query's constant of that
 literal has too
 ([`_number_code`](../src/vortex_rdflib/store.py#L630)). Its term view is that
 literal's, built without it
-([`written_number`](../src/vortex_rdflib/filters/values.py#L568)): rdflib
+([`written_number`](../src/vortex_rdflib/filters/values.py#L593)): rdflib
 writes a float's or a double's lexical form as Python spells the double it
 reads as, `"9250.0"` for `"9.25e+03"`, and an infinite sum as `"inf"`, which
 no XML Schema float spells, so that literal is no number. A `FILTER`, a
@@ -1396,17 +1396,23 @@ feature over the offers
 - A sum of integers or decimals of one type is exact, so it is the value
   group's total less the values of the rows a `NOT EXISTS` skips, or the
   values of the rows an `EXISTS` keeps
-  ([`ExactSums`](../src/vortex_rdflib/filters/values.py#L415)): the work is
+  ([`ExactSums`](../src/vortex_rdflib/filters/values.py#L440)): the work is
   the value rows and the matched pairs, not every pair. A decimal is written
   as a sum in order writes it: `1.10` plus `2.5` is `3.60`, where the total
   `3.601` less `0.001` is `3.600`. Values of several types, errors and
   non-numbers go through the same fold as a group's codes.
 
 Float and double sums keep their order: they are added at single (double)
-precision, one addition after another, each key row's kept values in turn
-([`uniform_sum`](../src/vortex_rdflib/filters/values.py#L369)), so the value
-group is read once per key row. vortex-rdf/vortex-rdf#373 would fold them
-natively. The query trace records each fold as a `product_fold_complete`
+precision, one addition after another, each key row's kept values in turn.
+One native call (`vortex_rdf.sum_selections`) makes the sums of every group
+of one key row, each group a selection of the value rows: all but those its
+`NOT EXISTS` skips, or those its `EXISTS` keeps
+([`selected_sums`](../src/vortex_rdflib/filters/values.py#L410)). In BI Q4 a
+group is a feature, so 1,308 sums over 21,781 prices, 28 million additions,
+take 34 ms instead of 1,470 ms (vortex-rdflib#69). The sum of a group of
+several key rows runs on from one to the next, and stays in Python
+([`uniform_sum`](../src/vortex_rdflib/filters/values.py#L371)). The query
+trace records each fold as a `product_fold_complete`
 event, with the rows of both sides, the pairs the spanning conjunct
 matched among the codes it was read for, the groups and the rows folded.
 A body of one pattern is traced as a lazy join's side, as a
@@ -2423,10 +2429,10 @@ vortex-rdf opens a file-backed store memory-mapped.
 | `TermDict.encode_many` | `VALUES` constants ([`_constant_codes`](../src/vortex_rdflib/pushdown/blocks.py#L218)), the IRIs of an IRI equality or inequality ([`_iri_codes`](../src/vortex_rdflib/filters/native.py#L246)) and the canonical spellings of the typed literals `DISTINCT` and `COUNT` alias ([`_canonical_twins`](../src/vortex_rdflib/pushdown/aliasing.py#L122)). |
 | `TermDict.decode_many` | Decoding results ([`_prime_decode_cache`](../src/vortex_rdflib/store.py#L578)) and the IRIs `ORDER BY` ranks ([`_rank_codes`](../src/vortex_rdflib/pushdown/head.py#L322)). |
 | `TermDict.prefix_range` | The code range of each term kind ([`KindRanges`](../src/vortex_rdflib/terms.py#L325)). |
-| `U64Column.distinct`, `value_counts` | `DISTINCT` over one variable and a variable's candidate codes ([`_distinct_codes`](../src/vortex_rdflib/pushdown/relation.py#L371)), the keys of an `EXISTS` or `MINUS` body sharing one variable ([`_key_set`](../src/vortex_rdflib/pushdown/relation.py#L625)), `GROUP BY` counts ([`_columnar_groups`](../src/vortex_rdflib/pushdown/aggregate.py#L1174)). |
+| `U64Column.distinct`, `value_counts` | `DISTINCT` over one variable and a variable's candidate codes ([`_distinct_codes`](../src/vortex_rdflib/pushdown/relation.py#L371)), the keys of an `EXISTS` or `MINUS` body sharing one variable ([`_key_set`](../src/vortex_rdflib/pushdown/relation.py#L625)), `GROUP BY` counts ([`_columnar_groups`](../src/vortex_rdflib/pushdown/aggregate.py#L1201)). |
 | `U64Column.join_indices`, `take` | The columnar join ([`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L462)), which passes the pair budget as `max_pairs=` past the product bound, so the kernel counts the pairs before it builds any; compacting a match to the rows a FILTER keeps ([`_compact_pattern`](../src/vortex_rdflib/pushdown/matching.py#L496)), a group's rows for `COUNT(DISTINCT)`, intersecting keeps ([`intersect_keeps`](../src/vortex_rdflib/filters/native.py#L597)). |
 | `U64Column.join_count` | The pairs of a join of Python rows, counted before it is built ([`_hash_join`](../src/vortex_rdflib/pushdown/relation.py#L432)), and whether a pattern fits when a step is reordered ([`_fits`](../src/vortex_rdflib/pushdown/planner.py#L519)). |
-| `U64Column.groups`, `CodeGroups.count` and `gather`, `U64Column.slice` | A streamed join step: the grouped side, the pairs and the columns of each slice or chunk, and the slices of the fed side ([`_streamed_step`](../src/vortex_rdflib/pushdown/streaming.py#L90), [`_gather_pieces`](../src/vortex_rdflib/pushdown/streaming.py#L20), [`_slices`](../src/vortex_rdflib/pushdown/relation.py#L552)); each group's codes of the columns an aggregate folds ([`_columnar_groups`](../src/vortex_rdflib/pushdown/aggregate.py#L1174)). |
+| `U64Column.groups`, `CodeGroups.count` and `gather`, `U64Column.slice` | A streamed join step: the grouped side, the pairs and the columns of each slice or chunk, and the slices of the fed side ([`_streamed_step`](../src/vortex_rdflib/pushdown/streaming.py#L90), [`_gather_pieces`](../src/vortex_rdflib/pushdown/streaming.py#L20), [`_slices`](../src/vortex_rdflib/pushdown/relation.py#L552)); each group's codes of the columns an aggregate folds ([`_columnar_groups`](../src/vortex_rdflib/pushdown/aggregate.py#L1201)). |
 
 ## Switches
 

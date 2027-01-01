@@ -2,6 +2,9 @@
 it. A failure here means the installed vortex-rdf differs from that API."""
 
 import ctypes
+import math
+from array import array
+from itertools import accumulate, chain
 from typing import Any
 
 import pytest
@@ -103,6 +106,8 @@ _SURFACE_0_17 = {
     "CancelToken": ("cancel", "cancelled"),
     "U64Column": ("slice", "take", "run_starts", "join_count", "join_indices", "groups"),
     "CodeGroups": ("__len__", "count", "join", "gather"),
+    "SelectionSums": ("sums", "nulls"),
+    "sum_selections": (),
     "JoinTooLarge": ("pairs",),
     "Cancelled": (),
 }
@@ -411,3 +416,38 @@ def test_slice_shares_memory():
         column.slice(20, 10)
     with pytest.raises(IndexError):
         column.slice(0, 101)
+
+
+@pytest.mark.parametrize("code", ["f", "d"])
+@pytest.mark.parametrize("all_but", [False, True], ids=["listed", "all_but"])
+def test_sum_selections_adds_in_order_at_the_values_precision(code, all_but):
+    """Each selection's sum starts at 0 and takes one value after another, in
+    the order listed (in row order under ``all_but``), rounded to the values'
+    own type at each addition; a NaN is counted as a null and added nowhere."""
+    rounded = array(code, [0.0])
+
+    def added(numbers) -> float:
+        rounded[0] = 0.0
+        for number in numbers:
+            rounded[0] += number
+        return rounded[0]
+
+    values = array(code, [1e8, 0.1, -1e8, 3.3, 0.7, math.nan, 1e-3])
+    selections = [[0, 1, 2, 3], [], [5], [1, 2, 4]]
+    if not all_but:
+        selections += [[3, 2, 1, 0], [4, 4, 4]]  # any order, and a row twice
+    rows = array("Q", chain.from_iterable(selections))
+    offsets = array("Q", accumulate(map(len, selections), initial=0))
+    found = vortex_rdf.sum_selections(values, rows, offsets, all_but=all_but)
+    assert isinstance(found, vortex_rdf.SelectionSums) and found.sums is not None
+    taken = [
+        [n for row, n in enumerate(values) if row not in selection]
+        if all_but
+        else [values[row] for row in selection]
+        for selection in selections
+    ]
+    nans = [sum(map(math.isnan, numbers)) for numbers in taken]
+    assert memoryview(found.nulls).cast("Q").tolist() == nans
+    wanted = [added([n for n in numbers if not math.isnan(n)]) for numbers in taken]
+    assert found.sums.to_list() == wanted
+    assert added(values[:4]) != added(reversed(values[:4]))  # the order shows in the sums
