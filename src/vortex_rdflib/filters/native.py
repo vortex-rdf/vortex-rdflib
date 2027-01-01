@@ -41,8 +41,7 @@ native match takes, :func:`native_restriction`.
 """
 
 import re
-from bisect import bisect_left
-from collections.abc import Callable, Collection
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import ClassVar, NamedTuple
 
@@ -50,7 +49,7 @@ from rdflib.plugins.sparql.parserutils import CompValue
 from rdflib.term import Literal, URIRef
 from vortex_rdf import TermPredicate, U64Column
 
-from .. import boundary, trace
+from .. import boundary, keeps, trace
 from ..nodes import field, term_class, var_like
 from ..terms import (
     BLANK,
@@ -58,7 +57,6 @@ from ..terms import (
     LITERAL,
     KindRanges,
     canonical_spelling,
-    is_range,
     unparseable_iri,
     view_of,
 )
@@ -166,9 +164,12 @@ class IriIn:
     kind: ClassVar[str] = "iri_in"
 
     def split(self, store, codes: Collection[int]) -> tuple[set, list]:
-        """The codes it passes and the codes it leaves undecided
-        (:func:`keep_decides`)."""
-        return keep_decides(store, self, codes)
+        """The codes of its IRIs (:func:`_iri_codes`), and the codes of no
+        term, left undecided (:func:`_not_terms`)."""
+        if not codes:
+            return set(), []
+        undecided = _not_terms(codes, store._opened().codes.kind_ranges)
+        return _iri_codes(store, self.spellings).intersection(codes), undecided
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,17 +250,6 @@ def _iri_codes(store, spellings: tuple[str, ...]) -> set[int]:
     parser refuses has none, as it can be no stored term."""
     found = boundary.codes_of(store, list(spellings)) if spellings else []
     return {code for code in found if code is not None}
-
-
-def keep_decides(store, keep: IriIn, codes: Collection[int]) -> tuple[set, list]:
-    """Of ``codes``, the set ``keep`` admits and the codes of no term (the
-    empty graph name, a code past the dictionary's end, a negative one),
-    left undecided for the Python routes; every other code fails."""
-    if not codes:
-        return set(), []
-    member = keep_member(keep_of(store, keep))
-    ranges = store._opened().codes.kind_ranges
-    return {code for code in codes if member(code)}, _not_terms(codes, ranges)
 
 
 def _not_terms(codes: Collection[int], ranges: KindRanges) -> list:
@@ -574,56 +564,16 @@ def native_shape(expr, var, consts: dict) -> IriIn | IriNotIn | FilterCodes | No
     return FilterCodes(kind, canonical_spelling(constant))
 
 
-def _sorted_contains(view, code: int) -> bool:
-    index = bisect_left(view, code)
-    return index < len(view) and view[index] == code
-
-
 def native_restriction(store, conjuncts: list) -> tuple:
     """``(keep, residual)`` for one variable's conjuncts. ``keep`` admits
     exactly the codes passing every conjunct with a keep
     (``Conjunct.keep``, :func:`keep_of`) — ``None`` when there is none — and
     ``residual`` are the other conjuncts, evaluated over the codes the query
     produces (:func:`evaluate_column`)."""
-    keeps, residual = [], []
+    parts, residual = [], []
     for conjunct in conjuncts:
         if conjunct.keep is None:
             residual.append(conjunct)
         else:
-            keeps.append(keep_of(store, conjunct.keep))
-    return (intersect_keeps(keeps) if keeps else None), residual
-
-
-def intersect_keeps(keeps: list):
-    """The intersection of native keeps: ranges intersect as ranges, code
-    columns (ascending, unique) through the native merge join, and a range
-    over a column slices it."""
-    ranges = [keep for keep in keeps if is_range(keep)]
-    columns = sorted((keep for keep in keeps if not is_range(keep)), key=len)
-    if ranges:
-        lo = max(lo for lo, _ in ranges)
-        hi = max(lo, min(hi for _, hi in ranges))
-    if not columns:
-        return (lo, hi)
-    result = columns[0]
-    for other in columns[1:]:
-        if not len(result):
-            break
-        left, _ = result.join_indices(other)
-        result = result.take(left)
-    if ranges:
-        view = memoryview(result).cast("Q")
-        start, stop = bisect_left(view, lo), bisect_left(view, hi)
-        if (start, stop) != (0, len(view)):
-            result = U64Column(view[start:stop])
-    return result
-
-
-def keep_member(keep) -> Callable[[int], bool]:
-    """A native keep as a test of one code, for rows that did not come
-    through a keep-narrowed native match."""
-    if is_range(keep):
-        lo, hi = keep
-        return lambda code: lo <= code < hi
-    view = memoryview(keep).cast("Q")
-    return lambda code: _sorted_contains(view, code)
+            parts.append(keep_of(store, conjunct.keep))
+    return (keeps.intersect(parts) if parts else None), residual

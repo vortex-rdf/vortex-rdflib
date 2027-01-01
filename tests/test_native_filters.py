@@ -337,7 +337,7 @@ def test_a_kind_decision_is_one_range_keep(spelling_store):
     assert conjunct.keep is conjunct.decision
     ranges = kind_ranges(spelling_store)
     keep = native.keep_of(spelling_store, conjunct.keep)
-    assert native.is_range(keep) and keep == (ranges.range(IRI)[0], ranges.range(BLANK)[1])
+    assert keep == (ranges.range(IRI)[0], ranges.range(BLANK)[1])
     apart = filters._compile_conjunct(filter_expr("isLiteral(?v) || isBlank(?v)"), (V,), {}, CTX)
     assert apart.decision == native.Kinds(frozenset({LITERAL, BLANK}))
     assert apart.keep is None
@@ -588,7 +588,7 @@ def test_an_iri_the_parser_refuses_names_no_term(spelling_store, refused):
     urn = file_codes(spelling_store).term_dict.encode("<urn:x>")
     keep = native.IriIn((refused, "<urn:x>"))
     assert memoryview(native.keep_of(spelling_store, keep)).cast("Q").tolist() == [urn]
-    assert native.keep_decides(spelling_store, keep, codes) == ({urn}, [])
+    assert keep.split(spelling_store, codes) == ({urn}, [])
     restriction, residual = native.native_restriction(spelling_store, [SimpleNamespace(keep=keep)])
     assert memoryview(restriction).cast("Q").tolist() == [urn]
     assert not residual

@@ -8,9 +8,10 @@ join they make (:func:`_probe_join`), the rows it would make, counted
 from collections.abc import Generator, Iterable, Iterator, Sequence
 from itertools import islice
 
-from .. import boundary, filters, trace, union
+from vortex_rdf import U64Column
+
+from .. import boundary, filters, keeps, trace, union
 from ..settings import SETTINGS
-from ..terms import is_range
 from . import matching
 from .matching import Pattern
 
@@ -71,7 +72,7 @@ def _probe_counts(store, schema, rows, pat: Pattern) -> list | None:
     keep = {}
     for position, spec in pat.nkeep.items():
         if position in needed:
-            if not is_range(spec):
+            if isinstance(spec, U64Column):
                 return None
             keep[position] = spec
     pat.deferred = {}
@@ -367,10 +368,10 @@ def _probe_join(
     probe_keep, tests = {}, []
     for position, spec in pat.nkeep.items():
         if position in needed:
-            if is_range(spec):
-                probe_keep[position] = spec
+            if isinstance(spec, U64Column):
+                tests.append((position, keeps.holds(spec)))
             else:
-                tests.append((position, filters.native.keep_member(spec)))
+                probe_keep[position] = spec
     narrowing = matching._narrowing(probe_keep, limit=None if free else 1)
     patterns = _substituted_patterns(rows, pat, bound)
 

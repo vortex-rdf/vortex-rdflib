@@ -16,8 +16,7 @@ import sys
 import time
 from collections.abc import Callable
 
-from . import query_scope
-from .terms import is_range
+from . import keeps, query_scope
 
 PREFIX = "VORTEX_RDF_QUERY_TRACE "
 
@@ -108,14 +107,11 @@ def stopwatch() -> Callable[[], int]:
 
 
 def keep_summary(keep) -> dict | None:
-    """A native keep as an event's JSON: per position, a code range or a code
-    set's size."""
+    """A native call's keeps as an event's JSON, per position
+    (:func:`.keeps.summary`)."""
     if not keep:
         return None
-    return {
-        str(position): ({"range": list(spec)} if is_range(spec) else {"codes": len(spec)})
-        for position, spec in keep.items()
-    }
+    return {str(position): keeps.summary(spec) for position, spec in keep.items()}
 
 
 def probe_pattern(probe) -> list:

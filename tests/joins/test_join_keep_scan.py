@@ -376,9 +376,8 @@ def test_a_memo_key_holds_its_keep_column():
     assert key != pd.matching._pattern_key(
         pd.matching.Pattern(n3, {}, nkeep={2: U64Column([1, 2])})
     )
-    [(position, (kind, held))] = key[-1]
-    assert (position, kind) == (2, "codes")
-    assert held is keep
+    [(position, held)] = key[-1]
+    assert position == 2 and held is keep
 
 
 def test_a_keep_column_at_a_reused_address_is_no_memo_hit(graph, monkeypatch):

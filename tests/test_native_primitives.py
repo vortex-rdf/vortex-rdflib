@@ -117,7 +117,8 @@ def test_limit_is_not_pushed_where_rows_are_dropped_in_python(tmp_path, monkeypa
 def test_ask_and_count_over_a_native_filter_only_count(tmp_path, in_memory):
     """ASK and COUNT(*) over one pattern whose FILTER the native layer
     decides are counts of the keep-narrowed match — capped at one row for
-    the ASK — and no row is ever matched."""
+    the ASK — and no row is ever matched. A kind the store has no term of
+    takes no call at all."""
     graph = Graph(store=VortexRdflibStore(products_file(tmp_path), in_memory=in_memory))
     register_sparql_pushdown()
     spy = native_spy(graph)
@@ -127,7 +128,7 @@ def test_ask_and_count_over_a_native_filter_only_count(tmp_path, in_memory):
     assert run(graph, "ASK { ?s ?p ?o FILTER(isBlank(?o)) }") is False
     assert "match_codes" not in spy.names()
     counts = [kwargs for name, kwargs in spy.calls if name == "count_quads"]
-    assert [kwargs.get("limit") for kwargs in counts] == [None, 1, 1]
+    assert [kwargs.get("limit") for kwargs in counts] == [None, 1]
     assert all(set(kwargs["keep"]) == {2} for kwargs in counts)
 
 

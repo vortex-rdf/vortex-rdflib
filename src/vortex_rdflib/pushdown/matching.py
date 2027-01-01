@@ -9,10 +9,9 @@ from dataclasses import dataclass, field, replace
 from rdflib.term import BNode, URIRef, Variable
 from vortex_rdf import U64Column
 
-from .. import boundary, filters, trace, union
+from .. import boundary, filters, keeps, trace, union
 from ..nodes import term_class
 from ..settings import SETTINGS
-from ..terms import is_range
 from . import relation
 from .relation import Relation
 
@@ -109,12 +108,7 @@ def _pattern_key(pat: Pattern) -> tuple:
     nkeep = pat.nkeep
     if not nkeep:
         return pat.n3
-    narrowing = tuple(
-        sorted(
-            (position, ("range", *keep) if is_range(keep) else ("codes", keep))
-            for position, keep in nkeep.items()
-        )
-    )
+    narrowing = tuple(sorted((position, keeps.key(keep)) for position, keep in nkeep.items()))
     return (*pat.n3, narrowing)
 
 
@@ -161,7 +155,7 @@ def _counts_keep(store, pat: Pattern) -> bool:
     reference in 50 µs and a scan in 1–1.6 ms only up to the planner's
     small/large split, a lower bound that changed no plan."""
     opened = store._opened()
-    if pat.n3[0] is None and 0 in pat.nkeep and is_range(pat.nkeep[0]):
+    if pat.n3[0] is None and 0 in pat.nkeep and not isinstance(pat.nkeep[0], U64Column):
         return False
     return opened.point_lookup(pat.n3) and not opened.reads_by_reference(pat.n3)
 
@@ -372,7 +366,7 @@ def _set_native_keep(pat: Pattern, position: int, keep) -> None:
     The pattern gets a new keep mapping, so one taken before stays whole."""
     nkeep = dict(pat.nkeep)
     if position in nkeep:
-        keep = filters.native.intersect_keeps([nkeep[position], keep])
+        keep = keeps.intersect([nkeep[position], keep])
     nkeep[position] = keep
     pat.nkeep = nkeep
 
@@ -441,7 +435,7 @@ def _push_native_restrictions(store, pat: Pattern, var_preds) -> dict:
                 )
         if rest:
             residual[var] = rest
-    if any(not is_range(k) and not len(k) for k in pat.nkeep.values()):
+    if any(keeps.is_empty(keep) for keep in pat.nkeep.values()):
         pat.unsatisfiable = True
     return residual
 

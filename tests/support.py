@@ -9,7 +9,7 @@ from rdflib import Dataset, Graph, Variable
 from rdflib.plugins.sparql.algebra import translateQuery
 from rdflib.plugins.sparql.parser import parseQuery
 from rdflib.plugins.sparql.sparql import QueryContext
-from vortex_rdf import serialize_rdf
+from vortex_rdf import U64Column, serialize_rdf
 
 from vortex_rdflib import (
     VortexRdflibStore,
@@ -80,6 +80,15 @@ def spelled(graph, term):
 def kind_ranges(store) -> KindRanges:
     """The term kinds' code ranges of the file ``store`` has open."""
     return file_codes(store).kind_ranges
+
+
+def kept_codes(keep) -> list[int]:
+    """The codes a native keep admits (``vortex_rdflib.keeps``), as vortex-rdf
+    reads it."""
+    if isinstance(keep, U64Column):
+        return memoryview(keep).cast("Q").tolist()
+    ranges = [keep] if isinstance(keep, tuple) else keep
+    return [code for lo, hi in ranges for code in range(lo, hi)]
 
 
 def is_graph_name_check(args) -> bool:
@@ -315,15 +324,17 @@ def _predicate_call(predicate) -> tuple:
 
 class RecordingTermDict:
     """A TermDict that records every filter_codes call as ``(kind, arg,
-    options, candidate codes)`` and every filter_codes_all call in
-    ``batches``, as ``(predicates, candidate codes)``, each predicate
-    ``(kind, arg, options)`` (or refuses every argument, with ``refuse``)."""
+    options, candidate codes)``, every filter_codes_all call in ``batches``,
+    as ``(predicates, candidate codes)``, and every filter_ranges_all call's
+    predicates in ``ranged``, each predicate ``(kind, arg, options)`` (or
+    refuses every argument, with ``refuse``)."""
 
     def __init__(self, inner, refuse: bool = False):
         self._inner = inner
         self.refuse = refuse
         self.calls: list[tuple] = []
         self.batches: list[tuple] = []
+        self.ranged: list[list[tuple]] = []
 
     @property
     def sent(self) -> list[list[int]]:
@@ -343,6 +354,11 @@ class RecordingTermDict:
         if self.refuse:
             raise ValueError(f"refused: {calls}")
         return self._inner.filter_codes_all(predicates, codes)
+
+    def filter_ranges_all(self, predicates):
+        predicates = list(predicates)
+        self.ranged.append([_predicate_call(predicate) for predicate in predicates])
+        return self._inner.filter_ranges_all(predicates)
 
     def __getattr__(self, name):
         return getattr(self._inner, name)

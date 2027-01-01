@@ -292,10 +292,10 @@ def test_iri_keep_paths_agree_with_rdflib(file_graph, monkeypatch, fanout, sparq
     the path breaks, hash-joined (``SETTINGS.probe_fanout`` 100) and probed (0):
 
     - a probed pattern's free variable tests the keep's codes on the rows each
-      probe returns (``keep_member``);
+      probe returns (``keeps.holds``);
     - two patterns narrowed by different code sets at one position are two
       matches, not one (``_pattern_key``);
-    - code sets on one variable intersect (``intersect_keeps``);
+    - code sets on one variable intersect (``keeps.intersect``);
     - an IRI that is no N-Triples IRIREF makes no keep (``_SPELLABLE_IRI``):
       a bound variable's here, which ``encode_many`` would read as another
       IRI."""
