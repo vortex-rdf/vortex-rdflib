@@ -9,13 +9,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
-from rdflib.plugins.sparql.sparql import FrozenBindings
-from rdflib.term import Literal
 from vortex_rdf import U64Column
 
 from ..settings import SETTINGS
-from ..terms import LITERAL, TermView
-from . import aliasing, blocks, folding, relation
+from . import aliasing, folding, relation
+from .answers import Answer
 from .relation import Relation
 
 
@@ -210,7 +208,7 @@ def _aggregate_rows(ctx, store, rel: Relation, group_vars, counts, samples, fold
                     codes.append(row[i])
 
     if not groups:
-        return _no_groups(counts, folds, implicit_group)
+        return _no_groups(counts, samples, folds, implicit_group)
 
     # Merge groups whose decoded keys are equal terms; distinct counts and
     # DISTINCT folds likewise count equal terms once (see `_alias_codes`).
@@ -222,22 +220,32 @@ def _aggregate_rows(ctx, store, rel: Relation, group_vars, counts, samples, fold
         if var in distinct_vars:
             codes.update(c for group in groups.values() for c in group.folded[j])
     merged, aliases = _merged_groups(store, groups, tallied, codes)
-    folded = folding._fold_groups(
-        ctx, store, folds, fold_vars, [group for _, group in merged], aliases
-    )
-    key_vars = [v for v in group_vars if v in col]
-    return _Groups(merged, folded, cases, samples, key_vars, aliases)
+    found = [group for _, group in merged]
+    answer = Answer(len(found), samples=samples)
+    for case in cases.constants:
+        answer.counts[case.res] = [case.value] * len(found)
+    for case in cases.row_counts:
+        answer.counts[case.res] = [group.rows for group in found]
+    for k, case in enumerate(tallied):
+        answer.counts[case.res] = [case.count(group.tallies[k], aliases) for group in found]
+    for i, var in enumerate([v for v in group_vars if v in col]):
+        answer.keys[var] = [key[i] for key, _ in merged]
+    answer.folded = folding._fold_groups(ctx, store, folds, fold_vars, found, aliases)
+    return answer
 
 
-def _no_groups(counts, folds, implicit_group: bool) -> list[dict]:
+def _no_groups(counts, samples, folds, implicit_group: bool) -> Answer:
     """The aggregate over no rows: without a GROUP BY, the one group of no
     rows — each COUNT, SUM and AVG ``0`` — and with one no group, as
     :func:`aggregate._grouped` has it."""
-    if not implicit_group:
-        return []
-    row = {res: Literal(0) for res, _, _ in counts}
-    row |= {fold.res: folding._ZERO for fold in folds if fold.agg.name in folding._SUMS}
-    return [row]
+    size = int(implicit_group)
+    zeros = {fold.res: fold.agg.name in folding._SUMS for fold in folds}
+    return Answer(
+        size,
+        {res: [0] * size for res, _, _ in counts},
+        {res: [folding._ZERO if zero else None] * size for res, zero in zeros.items()},
+        samples=samples,
+    )
 
 
 def _merged_groups(store, groups: dict, tallied: list, codes: set) -> tuple[list, dict]:
@@ -265,174 +273,6 @@ def _merged_groups(store, groups: dict, tallied: list, codes: set) -> tuple[list
         # implementation's (§18.5).
         base.folded = [a + b for a, b in zip(base.folded, group.folded, strict=True)]
     return list(merged.values()), aliases
-
-
-@dataclass(frozen=True, slots=True)
-class _Groups:
-    """An aggregate's groups, answered: each of ``merged`` — ``(key, group)``,
-    the key's codes of ``key_vars`` in order — with its folded aggregates
-    (``folded``, one dict per group, ``res`` to its term, an unbound one left
-    out; a SUM's or an AVG's term the number's term view, whose literal
-    :func:`_solutions` makes, vortex-rdflib#111), the counts its ``cases``
-    take of it, and the ``samples`` — ``(res,
-    var)`` — of its keys; ``aliases`` the codes of equal terms. A product's
-    groups (:class:`product_folds._Pairs`) come with every count but the constant ones
-    among their folded aggregates. :func:`_solutions` makes rdflib's
-    solutions of them, :meth:`codes` the codes they bind."""
-
-    merged: list
-    folded: list
-    cases: _Counts
-    samples: list
-    key_vars: list
-    aliases: dict
-
-    def codes(self, ctx, store, results) -> dict:
-        """Per variable of ``results``, an aggregate's ``res``, the code it
-        binds in each group, in order, ``None`` unbound: the code its term
-        has once encoded again, as a sub-SELECT's solutions were encoded
-        (:class:`_TermCodes`). A SAMPLE of a key binds the key's code, as
-        decoding and encoding it again leaves it (:func:`_encoded_again`),
-        and one of a variable the block does not bind the context's term.
-        Only the aggregates of ``results`` are coded: a ``HAVING`` reads
-        some (vortex-rdflib#117)."""
-        merged, cases, aliases = self.merged, self.cases, self.aliases
-        wanted = set(results)
-        coded = _TermCodes(store)
-        columns: dict = {}
-        for case in cases.constants:
-            if case.res in wanted:
-                columns[case.res] = coded.numbers([case.value]) * len(merged)
-        row_counts = [case.res for case in cases.row_counts if case.res in wanted]
-        if row_counts:
-            column = coded.numbers([group.rows for _, group in merged])
-            for res in row_counts:
-                columns[res] = column
-        for k, case in enumerate(cases.tallied):
-            if case.res not in wanted:
-                continue
-            tallies = [group.tallies[k] for _, group in merged]
-            columns[case.res] = coded.numbers([case.count(tally, aliases) for tally in tallies])
-        key_index = {v: i for i, v in enumerate(self.key_vars)}
-        keys = [key for key, _ in merged]
-        samples = [(res, var) for res, var in self.samples if res in wanted]
-        sampled = {key_index[var] for _, var in samples if var in key_index}
-        moved = _encoded_again(store, {key[i] for key in keys for i in sampled})
-        for res, var in samples:
-            if var not in key_index:
-                columns[res] = coded.terms([ctx[var]] * len(merged))
-                continue
-            i = key_index[var]
-            columns[res] = [moved.get(key[i], key[i]) for key in keys]
-        for res in results:
-            if res not in columns:
-                columns[res] = coded.terms([answer.get(res) for answer in self.folded])
-        return columns
-
-
-class _TermCodes:
-    """The codes of an aggregate's terms, each term's looked up once
-    (``blocks._constant_codes``): a term the dictionary does not hold gets a
-    negative code, and one rdflib would not carry as the dictionary's term
-    refuses (``NotImplementedError``). A computed number, a SUM's or an
-    AVG's term view, is looked up by its literal's spelling without the
-    literal being made (``blocks._number_codes``, vortex-rdflib#111)."""
-
-    __slots__ = ("_store", "_codes", "_numbers")
-
-    def __init__(self, store) -> None:
-        self._store = store
-        self._codes: dict = {}
-        self._numbers: dict[int, int] = {}
-
-    def terms(self, terms: list) -> list:
-        """The code of each of ``terms``, ``None`` for ``None``."""
-        codes = self._codes
-        missing = [t for t in dict.fromkeys(terms) if t is not None and t not in codes]
-        if missing:
-            numbers = [t for t in missing if isinstance(t, TermView)]
-            others = [t for t in missing if not isinstance(t, TermView)]
-            store = self._store
-            codes.update(zip(numbers, blocks._number_codes(store, numbers), strict=True))
-            codes.update(zip(others, blocks._constant_codes(store, others), strict=True))
-        return [None if t is None else codes[t] for t in terms]
-
-    def numbers(self, counts: list[int]) -> list:
-        """The code of each of ``counts``, as an ``xsd:integer``."""
-        numbers = self._numbers
-        missing = [n for n in dict.fromkeys(counts) if n not in numbers]
-        if missing:
-            found = blocks._constant_codes(self._store, [Literal(n) for n in missing])
-            numbers.update(zip(missing, found, strict=True))
-        return [numbers[n] for n in counts]
-
-
-def _encoded_again(store, codes: set) -> dict:
-    """The code each of ``codes`` that a decode and an encode may move has
-    once its term is encoded again (``blocks._constant_codes``): a
-    literal's, whose lexical form rdflib normalizes as it decodes it
-    (``"01"^^xsd:integer`` reads as ``"1"``), and a negative one's, whose
-    term the dictionary may hold. An IRI's and a blank node's are their
-    own: the dictionary holds each spelling once, as the term spells it."""
-    low, high = store._opened().codes.kind_ranges.range(LITERAL)
-    moved = [c for c in codes if c is not None and (c < 0 or low <= c < high)]
-    if not moved:
-        return {}
-    cached = store._prime_decode_cache([c for c in moved if c >= 0])
-    foreign = store._terms().foreign
-    terms = [cached[c] if c >= 0 else foreign[c] for c in moved]
-    return dict(zip(moved, blocks._constant_codes(store, terms), strict=True))
-
-
-def _solutions(ctx, store, groups: _Groups):
-    """A solution per group of ``groups``, binding its counts, its folded
-    aggregates and the SAMPLEs of its keys. Each computed number among the
-    folded terms becomes the literal rdflib makes of it, in place and before
-    rdflib reads a solution: in one pass over the groups, the literals cost
-    less than made one per solution, between rdflib's steps over it. Equal
-    numbers share one literal, as an aggregate folded once for two names
-    binds (vortex-rdflib#117)."""
-    merged, folded, cases = groups.merged, groups.folded, groups.cases
-    literals: dict[TermView, Literal] = {}
-    for fold_row in folded:
-        for res, term in fold_row.items():
-            if isinstance(term, TermView):
-                literal = literals.get(term)
-                if literal is None:
-                    literal = literals[term] = folding._number_literal(term)
-                fold_row[res] = literal
-    samples, key_vars, aliases = groups.samples, groups.key_vars, groups.aliases
-    foreign = store._terms().foreign
-    key_index = {v: i for i, v in enumerate(key_vars)}
-    cached = store._prime_decode_cache(
-        [c for key, _ in merged for c in key if c is not None and c >= 0]
-    )
-    tallied = cases.tallied
-    constants = {case.res: Literal(case.value) for case in cases.constants}
-    row_counts = [case.res for case in cases.row_counts]
-
-    def solutions():
-        for (key, group), fold_row in zip(merged, folded, strict=True):
-            row: dict = dict(constants)
-            row.update(fold_row)
-            if row_counts:
-                n = Literal(group.rows)
-                for res in row_counts:
-                    row[res] = n
-            if tallied:
-                for case, tally in zip(tallied, group.tallies, strict=True):
-                    row[case.res] = Literal(case.count(tally, aliases))
-            for res, var in samples:
-                if var in key_index:
-                    code = key[key_index[var]]
-                    row[res] = (
-                        None if code is None else (cached[code] if code >= 0 else foreign[code])
-                    )
-                else:
-                    row[res] = ctx[var]
-            yield FrozenBindings(ctx, row)
-
-    return solutions()
 
 
 def _weighted_groups(rel: Relation, key_cols, cases: _Counts, new_group) -> dict:

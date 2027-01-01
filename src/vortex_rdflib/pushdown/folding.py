@@ -118,34 +118,32 @@ _NOT_NUMBER = _Marker("NOT_NUMBER")
 _NONE = _Marker("NONE")
 
 
-def _fold_groups(ctx, store, folds, fold_vars, groups, aliases) -> list[dict]:
-    """Each group's folded aggregates (:class:`_Fold`), ``res`` to its term,
-    an unbound one left out. A fold's argument is evaluated once per
-    distinct code of its variable (:func:`_arguments`); the codes are
+def _fold_groups(ctx, store, folds, fold_vars, groups, aliases) -> dict[Variable, list]:
+    """Each fold's aggregate (:class:`_Fold`) in each group, ``res`` to its
+    terms, ``None`` where it is unbound. A fold's argument is evaluated once
+    per distinct code of its variable (:func:`_arguments`); the codes are
     decoded in batches, the terms rdflib's folds and the answers need last."""
-    answers: list[dict] = [{} for _ in groups]
+    answers: dict[Variable, list] = {}
     column = {var: j for j, var in enumerate(fold_vars)}
     for fold in folds:
         j = column.get(fold.var)
         seqs = [group.folded[j] if j is not None else [None] * group.rows for group in groups]
         table, results = _arguments(ctx, store, fold, {c for seq in seqs for c in seq})
+        answer = answers[fold.res] = [None] * len(groups)
         name = fold.agg.name
         # MIN, MAX and SAMPLE answer a code, whose term is decoded below.
         picked: list = []
-        for answer, seq in zip(answers, seqs, strict=True):
+        for i, seq in enumerate(seqs):
             if name in _SUMS:
                 if fold.distinct:
                     seq = _distinct(seq, fold, aliases, results)
-                term = _sum([table[code] for code in seq], name == "Aggregate_Avg")
-                if term is not None:
-                    answer[fold.res] = term
+                answer[i] = _sum([table[code] for code in seq], name == "Aggregate_Avg")
             elif name == "Aggregate_Sample":
                 code = next((code for code in seq if code is not None), _NONE)
-                picked.append((answer, code, None))
+                picked.append((i, code, None))
             else:
-                code = _extremum(seq, table, fold)
-                picked.append((answer, code, seq))
-        _answer_picked(ctx, store, fold, picked, results)
+                picked.append((i, _extremum(seq, table, fold), seq))
+        _answer_picked(ctx, store, fold, picked, results, answer)
     return answers
 
 
@@ -300,11 +298,12 @@ def _extremum(seq: list, table: dict, fold: _Fold):
     return best if numbers else _NOT_NUMBER
 
 
-def _answer_picked(ctx, store, fold: _Fold, picked: list, results: dict) -> None:
+def _answer_picked(ctx, store, fold: _Fold, picked: list, results: dict, answer: list) -> None:
     """Answer the MIN, MAX or SAMPLE ``fold`` in each group of ``picked`` —
-    ``(answer, code, rows)``: the code of the value picked, ``_NONE`` for
+    ``(group, code, rows)``: the code of the value picked, ``_NONE`` for
     none, or ``_NOT_NUMBER`` for rdflib's fold over the group's ``rows`` —
-    with the variable's decoded term, or what the expression evaluated to."""
+    into ``answer``, a term a group: the variable's decoded term, or what the
+    expression evaluated to."""
     codes: set = set()
     for _, code, rows in picked:
         if code is _NOT_NUMBER:
@@ -314,18 +313,16 @@ def _answer_picked(ctx, store, fold: _Fold, picked: list, results: dict) -> None
     codes.discard(None)
     terms = _terms(store, list(codes))
     bindings: dict = {}
-    for answer, code, rows in picked:
+    for i, code, rows in picked:
         if code is _NONE:
             continue
         if code is _NOT_NUMBER:
-            term = _rdflib_fold(ctx, fold, rows, terms, bindings)
+            answer[i] = _rdflib_fold(ctx, fold, rows, terms, bindings)
         elif fold.value is None:
-            term = terms[code]
+            answer[i] = terms[code]
         else:
             result = results[code]
-            term = _number_literal(result) if isinstance(result, TermView) else result
-        if term is not None:
-            answer[fold.res] = term
+            answer[i] = _number_literal(result) if isinstance(result, TermView) else result
 
 
 def _rdflib_fold(ctx, fold: _Fold, rows: list, terms: dict, bindings: dict):

@@ -166,7 +166,7 @@ def _coded(ctx, store, inner) -> Relation | None:
     solutions renamed and filtered by its ``HAVING``: rdflib's ``Project``
     over chains of renames (:func:`renames._chain`) and the ``Filter`` of the
     ``HAVING`` between them (:func:`_layers`), over an ``AggregateJoin`` the
-    hook answers (``aggregate._answer_codes``). A rename's target binds its
+    hook answers (``aggregate._answer``). A rename's target binds its
     source's codes; one whose source no aggregate binds, and a projected
     variable nothing binds, is unbound. The ``HAVING`` keeps the solutions
     the FILTER route over codes holds for (:func:`_having`). ``None`` for any
@@ -204,7 +204,8 @@ def _coded(ctx, store, inner) -> Relation | None:
             return None
         targets.add(target)
     try:
-        size, columns = aggregate._answer_codes(ctx, store, below)
+        answer = aggregate._answer(ctx, store, below)
+        size, columns = answer.size, answer.codes(ctx, store, results)
     except NotImplementedError:
         return None
     having = iter(plans)

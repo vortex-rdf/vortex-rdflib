@@ -9,11 +9,10 @@ from dataclasses import dataclass
 from itertools import compress
 from typing import Any
 
-from rdflib.term import Literal
-
 from .. import trace
 from ..filters import values
 from . import aliasing, folding, grouping, products
+from .answers import Answer
 
 
 def _product_fold(ctx, store, block, scope, group_vars, counts, samples, folds, implicit_group):
@@ -85,41 +84,49 @@ def _fold_product(ctx, store, solved, group_vars, counts, samples, folds, starte
     key_groups = _by_terms(key_rows, key_cols, aliases)
     value_groups = _by_terms(value_rows, value_cols, aliases) if value_cols else None
     matches = _Matches(solved, None if value_groups is None else [r for _, r in value_groups])
-    merged: list = []
-    answers: list = []
+    keys: list = []  # each group's key codes
+    tallies: list = []  # and its counts
+    folded_rows = 0
     slices: list = []
     for g, (value_key, rows) in enumerate(value_groups or [((), None)]):
         kept = _Kept(solved, matches, None if value_groups is None else g, rows)
         groups: list = []
-        found: list = []
+        at: list = []
         for key, members in key_groups:
             members = [m for m in members if kept.count(m)]
             if not members:
                 continue
             pairs = _Pairs(members, kept, sum([kept.count(m) for m in members]))
-            answer = _product_counts(cases, pairs, key_rows, width, aliases)
-            merged.append((key + value_key, pairs))
-            answers.append(answer)
+            folded_rows += pairs.rows
             groups.append(pairs)
-            found.append(answer)
+            at.append(len(keys))
+            keys.append(key + value_key)
+            tallies.append(_product_counts(cases, pairs, key_rows, width, aliases))
         if groups:
-            slices.append((kept, groups, found))
+            slices.append((kept, groups, at))
+    size = len(keys)
+    folded = {fold.res: [None] * size for fold in folds}
     if slices:
         values_of = [col[fold.var] - width for fold in folds]
-        _fold_kept(ctx, store, folds, values_of, value_rows, slices, aliases)
+        _fold_kept(ctx, store, folds, values_of, value_rows, slices, aliases, folded)
     trace.event(
         "product_fold_complete",
         key_rows=len(key_rows),
         value_rows=len(value_rows),
         matched_pairs=solved.pairs,
-        groups=len(merged),
-        folded_rows=sum(pairs.rows for _, pairs in merged),
+        groups=size,
+        folded_rows=folded_rows,
         elapsed_ns=started(),
     )
-    if not merged:
-        return grouping._no_groups(counts, folds, implicit_group)
-    constants = grouping._Counts(constants=cases.constants)
-    return grouping._Groups(merged, answers, constants, samples, key_vars, aliases)
+    if not size:
+        return grouping._no_groups(counts, samples, folds, implicit_group)
+    return Answer(
+        size,
+        {res: [tally[res] for tally in tallies] for res, _, _ in counts},
+        folded,
+        dict(zip(key_vars, map(list, zip(*keys, strict=True)), strict=True)),
+        samples,
+    )
 
 
 def _product_aliases(store, solved, key_cols: list, value_cols: list) -> dict:
@@ -154,13 +161,13 @@ def _by_terms(rows: list, cols: list, aliases: dict) -> list[tuple[tuple, list]]
 def _product_counts(
     cases: grouping._Counts, pairs: "_Pairs", key_rows, width: int, aliases
 ) -> dict:
-    """A product group's COUNTs (:func:`grouping._count_cases`) but the constant
-    ones, ``res`` to its term: COUNT(*) its rows; COUNT(?v) of a key-side
-    variable the rows of the key rows that bind it, of a value-side one the
-    rows that bind it; COUNT(DISTINCT ?v) the terms among them, equal terms
-    once."""
+    """A product group's COUNTs (:func:`grouping._count_cases`) by ``res``:
+    COUNT(*) its rows; COUNT(?v) of a key-side variable the rows of the key
+    rows that bind it, of a value-side one the rows that bind it;
+    COUNT(DISTINCT ?v) the terms among them, equal terms once."""
     kept, members = pairs.kept, pairs.members
-    answer: dict = {case.res: Literal(pairs.rows) for case in cases.row_counts}
+    answer: dict = {case.res: pairs.rows for case in cases.row_counts}
+    answer.update({case.res: case.value for case in cases.constants})
     for case in cases.tallied:
         assert isinstance(case, grouping._ColumnCount), "COUNT(DISTINCT *) makes the product"
         i = case.col
@@ -174,7 +181,7 @@ def _product_counts(
             n = len({aliases.get(c, c) for c in codes if c is not None})
         else:
             n = sum([kept.count(m) for m in members if key_rows[m][i] is not None])
-        answer[case.res] = Literal(n)
+        answer[case.res] = n
     return answer
 
 
@@ -420,48 +427,46 @@ class _Classes:
         return sorted([self.first[key] for key in found])
 
 
-def _fold_kept(ctx, store, folds, columns, value_rows, slices: list, aliases) -> None:
+def _fold_kept(ctx, store, folds, columns, value_rows, slices: list, aliases, folded: dict) -> None:
     """Each group's folded aggregates over a product (:func:`_fold_product`),
-    into its answer — the groups of each value group, ``(kept, groups,
-    answers)`` of ``slices`` — as :func:`folding._fold_groups` folds a group's codes:
-    a fold's argument is evaluated once per distinct code of its value
-    column (``columns``, by fold). A SUM or AVG over a group whose values
-    are numbers of one type adds up each key row's kept numbers
-    (:func:`_sum_kept`); a DISTINCT one sums each class of equal values the
-    group keeps once."""
+    into ``folded``, ``res`` to a term a group — the groups of each value
+    group, ``(kept, groups, at)`` of ``slices``, ``at`` the groups' numbers —
+    as :func:`folding._fold_groups` folds a group's codes: a fold's argument
+    is evaluated once per distinct code of its value column (``columns``, by
+    fold). A SUM or AVG over a group whose values are numbers of one type
+    adds up each key row's kept numbers (:func:`_sum_kept`); a DISTINCT one
+    sums each class of equal values the group keeps once."""
     for fold, j in zip(folds, columns, strict=True):
         table, results = folding._arguments(ctx, store, fold, {row[j] for row in value_rows})
-        name = fold.agg.name
+        name, answer = fold.agg.name, folded[fold.res]
         # MIN, MAX and SAMPLE answer a code, whose term is decoded below.
         picked: list = []
-        for kept, groups, answers in slices:
+        for kept, groups, at in slices:
             column = kept.column(j)
             if name in folding._SUMS and fold.distinct:
                 classes = _Classes(folding._distinct_keys(column, fold, aliases, results))
-                for answer, group in zip(answers, groups, strict=True):
+                for i, group in zip(at, groups, strict=True):
                     entries = [table[column[p]] for p in classes.firsts(kept, group.members)]
-                    term = folding._sum(entries, name == "Aggregate_Avg")
-                    if term is not None:
-                        answer[fold.res] = term
+                    answer[i] = folding._sum(entries, name == "Aggregate_Avg")
             elif name in folding._SUMS:
-                _sum_kept(fold, [table[code] for code in column], kept, groups, answers)
+                terms = _sum_kept(fold, [table[code] for code in column], kept, groups)
+                for i, term in zip(at, terms, strict=True):
+                    answer[i] = term
             else:
-                for answer, group in zip(answers, groups, strict=True):
+                for i, group in zip(at, groups, strict=True):
                     seq = kept.gather(column, group.members)
                     if name == "Aggregate_Sample":
                         code = next((code for code in seq if code is not None), folding._NONE)
-                        picked.append((answer, code, None))
+                        picked.append((i, code, None))
                     else:
-                        code = folding._extremum(seq, table, fold)
-                        picked.append((answer, code, seq))
-        if picked:
-            folding._answer_picked(ctx, store, fold, picked, results)
+                        picked.append((i, folding._extremum(seq, table, fold), seq))
+        folding._answer_picked(ctx, store, fold, picked, results, answer)
 
 
-def _sum_kept(fold: folding._Fold, entries: list, kept: _Kept, groups: list, answers: list) -> None:
-    """Answer the SUM or AVG ``fold`` in each group of a product's value
-    group, over the value rows' ``entries`` (as :func:`folding._arguments` reads
-    them): a group whose values are all numbers of one type by
+def _sum_kept(fold: folding._Fold, entries: list, kept: _Kept, groups: list) -> list:
+    """The SUM or AVG ``fold`` in each group of a product's value group, over
+    the value rows' ``entries`` (as :func:`folding._arguments` reads them): a
+    group whose values are all numbers of one type by
     :func:`_uniform_totals`, any other as :func:`folding._sum` sums a group's
     values."""
     average = fold.agg.name == "Aggregate_Avg"
@@ -471,16 +476,16 @@ def _sum_kept(fold: folding._Fold, entries: list, kept: _Kept, groups: list, ans
     totals: Iterator[tuple] = iter(())
     if rank is not None:
         totals = iter(_uniform_totals(rank, entries, kept, list(compress(groups, uniform))))
-    for answer, group, alike in zip(answers, groups, uniform, strict=True):
+    terms: list = []
+    for group, alike in zip(groups, uniform, strict=True):
         if alike:
             total = next(totals)
             if average:
                 total = values.numeric_average(total, group.rows)
-            term = values.number_term(total)
+            terms.append(values.number_term(total))
         else:
-            term = folding._sum(kept.gather(entries, group.members), average)
-        if term is not None:
-            answer[fold.res] = term
+            terms.append(folding._sum(kept.gather(entries, group.members), average))
+    return terms
 
 
 def _uniform_totals(rank: int, entries: list, kept: _Kept, groups: list) -> list[tuple]:

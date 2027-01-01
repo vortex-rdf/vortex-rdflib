@@ -8,17 +8,17 @@ and the pairs are never made (:mod:`.product_folds`).
 """
 
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
-from dataclasses import replace
+from collections.abc import Iterator
 
 from rdflib.plugins.sparql.aggregates import Aggregator
 from rdflib.plugins.sparql.evaluate import evalPart
 from rdflib.plugins.sparql.evalutils import _eval
 from rdflib.plugins.sparql.sparql import FrozenBindings
-from rdflib.term import Literal, Variable
+from rdflib.term import Variable
 
 from .. import nodes, trace
 from . import algebra, blocks, folding, grouping, head, matching, product_folds
+from .answers import Answer
 
 
 def _eval_aggregate(ctx, store, part):
@@ -34,7 +34,7 @@ def _eval_aggregate(ctx, store, part):
             raise
         trace.event("groups_over_rdflib_rows", algebra_node=nodes.field(group, "p").name)
         return _grouped(ctx, group, nodes.field(part, "A"))
-    return _solutions_of(ctx, store, answer)
+    return answer.solutions(ctx, store)
 
 
 def _grouped(ctx, group, aggregates) -> Iterator[FrozenBindings]:
@@ -51,27 +51,9 @@ def _grouped(ctx, group, aggregates) -> Iterator[FrozenBindings]:
         yield FrozenBindings(ctx, folded.get_bindings())
 
 
-def _solutions_of(ctx, store, answer, picks: Sequence[int] | None = None):
-    """rdflib's solutions of an aggregate's ``answer`` (:func:`_answer`): of
-    every group, or of those at ``picks``, in order, whose SUMs' and AVGs'
-    literals alone are made (:func:`grouping._solutions`), as for the groups a
-    ``HAVING`` keeps (vortex-rdflib#117)."""
-    if isinstance(answer, grouping._Groups):
-        if picks is not None:
-            merged, folded = answer.merged, answer.folded
-            answer = replace(
-                answer, merged=[merged[i] for i in picks], folded=[folded[i] for i in picks]
-            )
-        return grouping._solutions(ctx, store, answer)
-    rows = answer if picks is None else [answer[i] for i in picks]
-    return iter([FrozenBindings(ctx, row) for row in rows])
-
-
-def _answer(ctx, store, part) -> "grouping._Groups | list[dict]":
-    """The answer of an ``AggregateJoin`` over a ``Group`` of a block: its
-    groups (:class:`grouping._Groups`), or the rows of terms of an answer that reads
-    no group — the count of one pattern's match, or the group of no rows —
-    each ``res`` to its term.
+def _answer(ctx, store, part) -> Answer:
+    """The answer of an ``AggregateJoin`` over a ``Group`` of a block
+    (:class:`.answers.Answer`).
 
     Counts are taken over the code columns; only the group keys are decoded.
     Groups whose decoded keys are equal terms are merged, as rdflib groups by
@@ -133,8 +115,8 @@ def _answer(ctx, store, part) -> "grouping._Groups | list[dict]":
     if pat is not None and not pat.repeats:
         cases = grouping._count_cases(ctx, {v: i for i, v in enumerate(pat.varpos)}, counts)
         if cases.of_rows:
-            n = Literal(matching._exact_count(store, pat))
-            return [{res: n for res, _, _ in counts}]
+            n = matching._exact_count(store, pat)
+            return Answer(1, {res: [n] for res, _, _ in counts})
 
     answer = product_folds._product_fold(
         ctx, store, block, scope, group_vars or [], counts, samples, folds, keys is None
@@ -147,39 +129,6 @@ def _answer(ctx, store, part) -> "grouping._Groups | list[dict]":
         answer = grouping._aggregate_rows(
             ctx, store, rel, group_vars or [], counts, samples, folds, keys is None
         )
-    return _copied(answer, copies)
-
-
-def _copied(answer, copies: list):
-    """``answer`` (:func:`_answer`) with each aggregate of ``copies`` —
-    ``(res, the res of an equal aggregate)`` — bound where its equal one is,
-    to its term."""
-    if copies:
-        for row in answer.folded if isinstance(answer, grouping._Groups) else answer:
-            for res, first in copies:
-                if first in row:
-                    row[res] = row[first]
+    for res, first in copies:
+        answer.folded[res] = answer.folded[first]
     return answer
-
-
-def _answer_codes(ctx, store, part) -> tuple[int, dict]:
-    """The answer of an ``AggregateJoin`` (:func:`_answer`) as codes: how
-    many solutions it has and, per variable an aggregate of it binds, the
-    code it binds in each, in order, ``None`` unbound — the code its term
-    has once encoded again (:meth:`grouping._Groups.codes`). ``NotImplementedError``
-    where rdflib answers the aggregate, or would carry a term other than
-    the one its code decodes to."""
-    answer = _answer(ctx, store, part)
-    results = [nodes.field(agg, "res") for agg in nodes.field(part, "A")]
-    return _result_codes(ctx, store, answer, results)
-
-
-def _result_codes(ctx, store, answer, results) -> tuple[int, dict]:
-    """How many solutions an aggregate's ``answer`` (:func:`_answer`) has
-    and, per variable of ``results``, the code it binds in each, in order,
-    ``None`` unbound (:meth:`grouping._Groups.codes`). ``NotImplementedError`` where
-    a term's code would not be the one rdflib carries (:class:`grouping._TermCodes`)."""
-    if isinstance(answer, grouping._Groups):
-        return len(answer.merged), answer.codes(ctx, store, results)
-    coded = grouping._TermCodes(store)
-    return len(answer), {res: coded.terms([row.get(res) for row in answer]) for res in results}
