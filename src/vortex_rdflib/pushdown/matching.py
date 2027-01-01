@@ -4,6 +4,7 @@ and matched natively, restricted by the conjuncts that are not keeps, and
 read as a relation.
 """
 
+import math
 from array import array
 from collections.abc import Generator, Iterable
 from contextlib import closing
@@ -57,8 +58,9 @@ class Pattern:
     safely.
 
     Planning sets ``estimate``: its count, ``None`` while uncounted, a lower
-    bound when ``estimate_capped``, an upper bound for a pattern that repeats
-    a variable, whose every quad is counted. A match sets ``cols`` — the raw
+    bound when it stopped at ``estimate_limit`` (``estimate_capped``), an
+    upper bound for a pattern that repeats a variable, whose every quad is
+    counted. A match sets ``cols`` — the raw
     code columns, ``None`` at a position nothing reads; ``None`` while unread
     — and ``nrows`` (:meth:`set_match`).
 
@@ -73,7 +75,7 @@ class Pattern:
     nkeep: dict = field(default_factory=dict)
     deferred: dict = field(default_factory=dict)
     estimate: int | None = None
-    estimate_capped: bool = False
+    estimate_limit: int | None = None
     cols: tuple | None = None
     nrows: int = 0
     repeats: bool = field(init=False)
@@ -93,6 +95,21 @@ class Pattern:
         ``SETTINGS.probe_fanout``, and ``REPEATED_ROWS_PER_ROW`` times as many
         of a pattern that repeats a variable."""
         return SETTINGS.probe_fanout * (REPEATED_ROWS_PER_ROW if self.repeats else 1)
+
+    @property
+    def size(self) -> float:
+        """What reading the pattern whole costs, in rows of a pattern that
+        repeats no variable: its count, a ``REPEATED_ROWS_PER_ROW``-th of it
+        where it repeats one, and no end of them while it is uncounted."""
+        if self.estimate is None:
+            return math.inf
+        return self.estimate / REPEATED_ROWS_PER_ROW if self.repeats else self.estimate
+
+    @property
+    def estimate_capped(self) -> bool:
+        """Whether the count stopped at its limit, and is a lower bound."""
+        limit = self.estimate_limit
+        return limit is not None and self.estimate is not None and self.estimate >= limit
 
     def set_match(self, cols: tuple, nrows: int) -> None:
         """Hold a match: its columns and row count."""

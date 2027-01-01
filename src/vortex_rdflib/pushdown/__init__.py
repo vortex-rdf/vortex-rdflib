@@ -17,7 +17,8 @@ What runs in code space:
   ``SETTINGS.probe_fanout`` rows is not counted until its join step, and then only as
   far as the probe-or-match decision needs; the smallest counted pattern is
   matched and seeds the relation, and each further pattern — smallest first
-  among those sharing a variable with the relation — is joined per row of
+  among those sharing a variable with the relation, or ahead of it one that
+  only drops rows, its variables all bound — is joined per row of
   the relation when the relation is far smaller than the pattern's count
   (re-probed natively where each probe is a point lookup, ``_probe_join``;
   matched once, narrowed to the codes the relation binds, where each would
@@ -28,7 +29,7 @@ What runs in code space:
   (``VORTEX_RDF_PAIR_BUDGET``) is not built whole: a hash step has its pairs
   counted natively once its sides' product passes the budget, a probe step
   stops once its rows pass a quarter of it, and a keep-scan once its match
-  passes it. When it is the last step and shares one variable it streams
+  passes it. When it is the last step and shares a variable it streams
   instead (tier 1): the smaller side is grouped, the other is fed through the
   groups, and the pairs are gathered a piece at a time as the rows are read,
   so a consumer that reads the rows as they come holds one piece of the join

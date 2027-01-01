@@ -11,7 +11,9 @@ from tests.join_corpus import (
     _PREFIX,
     _TIER_BODY,
     ANCHORED_SCAN,
+    APART,
     CHAIN,
+    CHAIN_APART,
     EX,
     FAN,
     FANNED,
@@ -45,21 +47,20 @@ from vortex_rdflib.settings import SETTINGS
 @pytest.mark.parametrize(
     ("sparql", "budget", "over", "steps"),
     [
-        (TWIN + " ORDER BY ?s ?x", 19, (1, 1, "hash_rows", 20, 10, 20), []),
-        (LOOP + " ORDER BY ?s ?k", 10, (2, 1, "hash_rows", 20, 2, 170), [("probe", 2, None)]),
+        (APART + " ORDER BY ?h ?s", 29, (1, 1, "hash_rows", 30, 3, 10), []),
+        (CHAIN_APART + " ORDER BY ?k ?y", 19, (2, 2, "hash_rows", 20, 2, 10), [("probe", 2, None)]),
     ],
     ids=["column", "row"],
 )
 def test_tier3_needs_the_emitter(graph, monkeypatch, capsys, sparql, budget, over, steps):
-    """A last step sharing two variables, which no tier streams, over the
+    """A last step that shares no variable, which no tier streams, over the
     budget with no other pattern left to join first: under ORDER BY the
     relation does not go straight to the emitter, so the head goes back to
     rdflib, which offers the BGP alone, and there rdflib finishes that
-    pattern per row (tier 3). Each attempt traces the step with the count of
-    its first shared variable: the star's seed columns against the 20 `pq`
-    rows, or the chain's two probed rows (2 of the 10 // 4 the probe step may
-    make) against the 170 `owner` rows, their first variable's codes copied
-    into native columns."""
+    pattern per row (tier 3). Each attempt traces the step with the product
+    of its sides: the three `u` rows of the seed's columns, or the chain's
+    two probed rows (2 of the 19 // 4 the probe step may make), by the ten
+    `p` rows."""
     monkeypatch.setattr(SETTINGS, "pair_budget", budget)
     (with_pushdown, without_pushdown), events = _traced_both_ways(
         graph, monkeypatch, capsys, sparql, run_ordered
@@ -76,7 +77,7 @@ def test_tier3_needs_the_emitter(graph, monkeypatch, capsys, sparql, budget, ove
     assert _fields(events, "bgp_over_budget") == [dict(zip(names, over, strict=True))] * 3
     fallbacks = [event["algebra_node"] for event in _fields(events, "eval_part_fallback")]
     assert fallbacks == ["Project", "OrderBy"]
-    assert _plans(events) == [[1]]
+    assert _plans(events) == [[over[1]]]
     completed = _fields(events, "bgp_join_step_complete")
     assert [(s["strategy"], s["output_rows"], s["pair_count"]) for s in completed] == steps * 3
 
@@ -128,7 +129,7 @@ def test_tier2_does_not_trust_a_capped_estimate(graph, monkeypatch):
     monkeypatch.setattr(SETTINGS, "pair_budget", 202)
     relation = pd.relation.Relation.from_rows((x,), [(1,), (2,)])
     assert not pd.planner._fits(relation, linked, {})
-    linked.estimate_capped = False
+    linked.estimate_limit = None
     assert pd.planner._fits(relation, linked, {})
 
 

@@ -307,7 +307,7 @@ def test_bgp_that_runs_empty_before_its_last_pattern(
 
 def test_columnar_join_matches_row_join():
     """The columnar kernel produces the row join's exact rows, in its exact
-    order, and declines the shapes the row join handles."""
+    order."""
     import random
     from array import array
 
@@ -322,14 +322,10 @@ def test_columnar_join_matches_row_join():
     )[1]
     cols_a = (array("Q", ka), array("Q", va))
     cols_b = (array("Q", kb), array("Q", vb))
-    joined = pd.relation._join_columns(schema_a, cols_a, schema_b, cols_b)
-    assert joined is not None
-    schema, cols, pairs = joined
+    schema, cols, pairs = pd.relation._join_columns(schema_a, cols_a, schema_b, cols_b)
     assert schema == ("k", "x", "y")
     assert pd.relation._cols_to_rows(cols) == expected
     assert pairs is None  # within the product bound: built uncounted
-    # Several shared variables decline: the row join handles them.
-    assert pd.relation._join_columns(("k", "x"), cols_a, ("k", "x"), cols_a) is None
 
 
 @pytest.mark.parametrize("tail_width", [0, 1, 2], ids=["no-tail", "one-tail", "two-tails"])
@@ -357,9 +353,8 @@ def test_hash_join_kernels_join_like_a_nested_loop(tail_width):
     )
     cols_a = tuple(array("Q", column) for column in zip(*rows_a, strict=True))
     cols_b = tuple(array("Q", column) for column in zip(*rows_b, strict=True))
-    joined = pd.relation._join_columns(schema_a, cols_a, schema_b, cols_b)
-    assert joined is not None
-    assert pd.relation._cols_to_rows(joined[1]) == expected
+    _, cols, _ = pd.relation._join_columns(schema_a, cols_a, schema_b, cols_b)
+    assert pd.relation._cols_to_rows(cols) == expected
 
 
 @pytest.mark.parametrize("tail_width", [0, 1, 2], ids=["no-tail", "one-tail", "two-tails"])

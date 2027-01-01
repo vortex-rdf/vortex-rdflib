@@ -5,7 +5,6 @@ or a hash join within the pair budget, a last step over it streamed
 (:mod:`.streaming`), and the patterns no step fits left to rdflib.
 """
 
-import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -112,7 +111,8 @@ def _join_incremental_bgp(
     large, and probes. The smallest counted pattern is matched and is the
     seed. Each further step takes the smallest pattern sharing a variable
     with the relation so far (the smallest of all for a cross product; an
-    uncounted pattern ranks last). When the relation is more than
+    uncounted pattern ranks last), or ahead of it one whose variables the
+    relation all binds (:func:`_next_pattern`). When the relation is more than
     ``SETTINGS.probe_fanout`` times smaller than the pattern's count
     (:attr:`Pattern.fanout`), the step joins the pattern per row of the
     relation: it re-probes it natively per row (``_probe_join``) where each
@@ -135,8 +135,8 @@ def _join_incremental_bgp(
     keep-scan whose match passes the budget, or a probe step whose rows pass
     a quarter of it — is traced as ``bgp_over_budget`` and is not built. A
     probe step over its tally is planned again, as a keep-scan. When a step
-    over the budget is the last, a hash step or keep-scan sharing one
-    variable, it streams instead (:func:`_streamed_step`): the relation
+    over the budget is the last and shares a variable, it streams instead
+    (:func:`_streamed_step`): the relation
     returned is its pieces, gathered as they are pulled. Such a step whose
     pattern counts more rows than the budget and than the relation, or
     whose keep-scan came back over the budget, streams without reading the
@@ -182,13 +182,7 @@ def _join_incremental_bgp(
     stats.native_ns += clock()
     # A pattern left uncounted (next to a small one, or past a zero count)
     # ranks last.
-    remaining = sorted(
-        patterns,
-        key=lambda pat: (
-            math.inf if pat.estimate is None else pat.estimate,
-            matching._pattern_static_rank(pat),
-        ),
-    )
+    remaining = sorted(patterns, key=lambda pat: (pat.size, matching._pattern_static_rank(pat)))
     # An empty block still names every variable of the patterns.
     if not remaining or remaining[0].estimate == 0:
         schema: tuple = ()
@@ -222,26 +216,24 @@ def _join_incremental_bgp(
     put_back: list[Pattern] = []
     while remaining and rel.nrows:
         running = rel.nrows
-        # The first pattern sharing a variable with the relation — after a
-        # step over the budget, the first of the others that provably fits.
-        # With none sharing one, the first that an equality conjunct links to
-        # the relation (:func:`_equality_link`), else the first: a cross
-        # product. A pattern leaves ``remaining`` only once its step
-        # completes.
-        pat = next(
-            (
-                pat
-                for pat in remaining
-                if pat not in put_back
-                and any(v in rel.schema for v in pat.varpos)
-                and (not put_back or _fits(rel, pat, memo))
-            ),
-            None,
-        )
+        # One of the patterns sharing a variable with the relation — after a
+        # step over the budget, of the others that provably fit. With none
+        # sharing one, the first that an equality conjunct links to the
+        # relation (:func:`_equality_link`), else the first: a cross product.
+        # A pattern leaves ``remaining`` only once its step completes.
+        linked = [
+            pat
+            for pat in remaining
+            if pat not in put_back
+            and any(v in rel.schema for v in pat.varpos)
+            and (not put_back or _fits(rel, pat, memo))
+        ]
         link = None
-        if pat is None:
-            if put_back:
-                break
+        if linked:
+            pat = _next_pattern(store, rel, linked, counts, stats)
+        elif put_back:
+            break
+        else:
             pat, link = _equality_link(store, rel, remaining, tuples)
         # What the step joins the pattern to: the relation, which, over an
         # equality link, binds the pattern's variable to the codes it binds
@@ -249,11 +241,7 @@ def _join_incremental_bgp(
         left = rel if link is None else relation._with_copy(rel, link.bound, link.var)
         shared = [v for v in pat.varpos if v in left.schema]
         elapsed = trace.stopwatch()
-        count_limit = None
-        if pat.estimate is None:
-            # Next to a pattern of at most SETTINGS.probe_fanout rows, so not
-            # counted when planned: counted here.
-            count_limit = count_at_step(store, pat, running, counts, stats)
+        _count_for_step(store, pat, running, counts, stats)
         # The step works on a copy and keeps it only once it completes: a
         # step over the budget leaves the pattern as it was planned — unread,
         # its keep and deferred restrictions its own — for a later step.
@@ -263,10 +251,8 @@ def _join_incremental_bgp(
             work.unsatisfiable or matching._counts_keep(store, work)
         ):
             # A band narrowed what the step reads: planned at those rows.
-            count_limit = count_at_step(store, work, running, counts, stats)
-        estimate = work.estimate
-        assert estimate is not None, "a step counts its pattern before it plans the join"
-        step = _JoinStep(execution_index, work, running, estimate, count_limit, len(shared))
+            count_at_step(store, work, running, counts, stats)
+        step = _JoinStep(execution_index, work, running, len(shared))
         if link is not None:
             step.equated = [str(link.bound), str(link.var)]
         joined = None
@@ -552,25 +538,63 @@ def _fits(rel: Relation, pat: Pattern, memo: dict) -> bool:
     return key.join_count(match[pat.varpos[var][0]]) <= SETTINGS.pair_budget
 
 
+def _next_pattern(store, rel: Relation, linked, counts: dict, stats: _BgpStats) -> Pattern:
+    """Which of the patterns ``linked`` to the relation by a variable, the
+    smallest first, the next step joins: the smallest, or ahead of it the
+    first whose variables the relation all binds, once reading that one costs
+    no more than the smallest's step. Joined, it adds no variable and no row:
+    it only drops rows, which no later step then carries. Left to its size it
+    would wait behind patterns that make more rows for it to drop.
+
+    A step reads its pattern (:func:`_rows_read`), and one that adds a
+    variable gathers the relation's rows again."""
+    running = rel.nrows
+    first, *later = linked
+    if all(v in rel.schema for v in first.varpos):
+        return first
+    later = [pat for pat in later if all(v in rel.schema for v in pat.varpos)]
+    if later:
+        cost = _rows_read(store, first, running, counts, stats) + running
+        for pat in later:
+            if _rows_read(store, pat, running, counts, stats) <= cost:
+                return pat
+    return first
+
+
+def _rows_read(store, pat: Pattern, running: int, counts: dict, stats: _BgpStats) -> float:
+    """What a step that joins ``pat`` to ``running`` rows reads, in rows: the
+    pattern whole (:attr:`Pattern.size`), or a probe a row, each at the cost
+    of ``SETTINGS.probe_fanout`` rows, whichever is less (:func:`step_rule`)."""
+    _count_for_step(store, pat, running, counts, stats)
+    return min(pat.size, running * SETTINGS.probe_fanout)
+
+
+def _count_for_step(store, pat: Pattern, running: int, counts: dict, stats: _BgpStats) -> None:
+    """Count ``pat`` as far as a step that joins it to ``running`` rows needs
+    (:func:`count_at_step`), where its count does not say as much: the plan
+    left it uncounted, next to a pattern of at most ``SETTINGS.probe_fanout``
+    rows, or the count stopped short, made for fewer rows than these."""
+    if pat.estimate is None or (pat.estimate_capped and pat.estimate <= running * pat.fanout):
+        count_at_step(store, pat, running, counts, stats)
+
+
 def count_at_step(
     store, pat: Pattern, running: int, counts: dict, stats: _BgpStats | None = None
-) -> int:
+) -> None:
     """Count ``pat`` at the step that joins it to a relation of ``running``
     rows — a pattern the plan left uncounted, a step's copy that a tuple
     conjunct narrowed, or a block's one-pattern side — only as far as the
     probe-or-match decision (:func:`step_rule`) needs: up to ``running *
     pat.fanout + 1``, an answer at that cap a lower bound
-    (``estimate_capped``, :func:`_fits`). The count is the pattern's, kept
-    whether or not the step completes, and is booked on ``stats`` when given.
-    Returns the cap."""
+    (:attr:`Pattern.estimate_capped`, :func:`_fits`). The count is the
+    pattern's, kept whether or not the step completes, and is booked on
+    ``stats`` when given."""
     clock = trace.stopwatch()
-    count_limit = running * pat.fanout + 1
-    pat.estimate = matching._count_pattern(store, pat, counts, limit=count_limit)
-    pat.estimate_capped = pat.estimate >= count_limit
+    pat.estimate_limit = running * pat.fanout + 1
+    pat.estimate = matching._count_pattern(store, pat, counts, limit=pat.estimate_limit)
     if stats is not None:
         stats.native_ns += clock()
         stats.estimate_calls += 1
-    return count_limit
 
 
 def step_rule(store, running: int, pat: Pattern, shared: Sequence) -> str:
@@ -604,11 +628,11 @@ def _tiers(
     followed by a keep-scan, and led, in the last step of a BGP whose rows
     are only counted (``counted``) where the pattern binds none of the
     variables read, by its probes counted (:func:`_probe_count_step`). The
-    last step sharing one variable streams
+    last step sharing a variable streams
     (tier 1, :func:`_stream_step`): from the start when its pattern is too
     large to read whole (:func:`streaming._read_in_chunks`), else once the
     others are over the budget."""
-    streams = last and len(shared) == 1
+    streams = last and bool(shared)
     rule = step_rule(store, rel.nrows, work, shared)
     if rule == "probe":
         tiers: tuple[Callable, ...] = (_probe_step, _keep_scan_step)
@@ -644,7 +668,7 @@ def _probe_step(store, rel: Relation, work: Pattern, memo, step, stats) -> Relat
         _trace_over_budget(step, None)
         return None
     joined = Relation.from_rows(schema, rows)
-    step.match_rows, step.restricted_rows = step.estimate, joined.nrows
+    step.match_rows, step.restricted_rows = work.estimate, joined.nrows
     return joined
 
 
@@ -670,7 +694,7 @@ def _probe_count_step(store, rel: Relation, work: Pattern, memo, step, stats) ->
         len(kept),
         weights=[weights[i] for i in kept],
     )
-    step.match_rows, step.restricted_rows = step.estimate, sum(weights)
+    step.match_rows, step.restricted_rows = work.estimate, sum(weights)
     return joined
 
 
@@ -707,7 +731,7 @@ def _hash_step(store, rel: Relation, work: Pattern, memo, step, stats) -> Relati
 
 
 def _stream_step(store, rel: Relation, work: Pattern, memo, step, stats) -> Relation | None:
-    """Tier 1: the last step, sharing one variable, as pieces gathered while
+    """Tier 1: the last step, sharing a variable, as pieces gathered while
     they are pulled (:func:`streaming._streamed_step`) — fed from chunks of
     the pattern narrowed by its native keep while it is unread, from slices
     once its match is held (read by an earlier strategy, or held by the

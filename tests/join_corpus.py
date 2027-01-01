@@ -23,6 +23,12 @@ TWIN = _PREFIX + "SELECT ?s ?x WHERE { ?s :p ?x . ?s :pq ?x }"
 #: rows, more than `r`'s 122, so joined after it) on both shared variables:
 #: ten `owner` rows per key, counted on `?k` as 20 pairs.
 LOOP = _PREFIX + 'SELECT ?s ?k WHERE { ?s :anchor "yes" . ?s :r ?k . ?k :owner ?s }'
+#: Patterns that share no variable: the three `u` rows by the ten `p` rows, a
+#: product of 30.
+APART = _PREFIX + "SELECT ?s ?x ?h WHERE { ?h :u ?k . ?s :p ?x }"
+#: The chain's anchor probed into its two keys, then the ten `p` rows, which
+#: share no variable with them: a product of 20.
+CHAIN_APART = _PREFIX + 'SELECT ?k ?y ?z WHERE { ?s :anchor "yes" . ?s :r ?k . ?y :p ?z }'
 #: Ten `ga` rows, two per key, against the 20 `gb` rows, four per key: 40
 #: pairs, the relation the smaller side.
 WIDE = _PREFIX + "SELECT ?g ?k ?z WHERE { ?g :ga ?k . ?k :gb ?z }"
