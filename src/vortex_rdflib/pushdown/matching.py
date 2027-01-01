@@ -13,7 +13,6 @@ from rdflib.term import BNode, URIRef, Variable
 from vortex_rdf import U64Column
 
 from .. import boundary, filters, keeps, trace, union
-from ..code_columns import equal_rows
 from ..nodes import term_class
 from ..settings import SETTINGS
 from . import relation
@@ -23,9 +22,8 @@ from .relation import Relation
 _COLUMNS = ("s", "p", "o", "g")
 
 #: How many rows of a pattern that repeats a variable are read and compared
-#: for the cost of joining one row of another: 3 ns against 25 where the
-#: comparison is native.
-REPEATED_ROWS_PER_ROW = 8 if hasattr(U64Column, "equal_rows") else 1
+#: for the cost of joining one row of another: 3 ns against 25.
+REPEATED_ROWS_PER_ROW = 8
 
 
 @dataclass(slots=True, eq=False)
@@ -322,7 +320,7 @@ def _agreeing(chunks: Iterable[tuple], varpos: dict) -> Generator[tuple, None, N
     try:
         for cols in chunks:
             for first, later in pairs:
-                rows = equal_rows(cols[first], cols[later])
+                rows = cols[first].equal_rows(cols[later])
                 cols = tuple(col.take(rows) for col in cols)
             yield tuple(cols[first] for first in firsts)
     finally:

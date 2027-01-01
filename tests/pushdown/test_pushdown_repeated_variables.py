@@ -8,8 +8,7 @@ from rdflib import Dataset, Graph, URIRef
 from tests.support import both_ways, captured_trace, native_spy, run, run_ordered, store_file
 from vortex_rdf import serialize_rdf
 
-from vortex_rdflib import VortexRdflibStore, code_columns, register_sparql_pushdown
-from vortex_rdflib.pushdown import matching
+from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
 from vortex_rdflib.settings import SETTINGS
 
 EX = "http://ex.org/"
@@ -182,7 +181,6 @@ def test_it_is_read_where_another_pattern_is_probed(graph, monkeypatch, capsys, 
     an eighth of one that is joined, so the three probe `?x ex:knows ?y` at
     either fanout, and `?x ex:knows ?x` only up to 166 / 3 / 8."""
     register_sparql_pushdown()
-    monkeypatch.setattr(matching, "REPEATED_ROWS_PER_ROW", 8)
     monkeypatch.setattr(SETTINGS, "probe_fanout", fanout)
     monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
     for object_, strategy in strategies.items():
@@ -225,15 +223,3 @@ def test_two_patterns_that_read_alike_share_a_match_only_when_they_repeat_alike(
     run(graph, query)
     reads = [name for name in spy.names() if name.startswith("match_code")]
     assert sorted(reads) == ["match_code_chunks", "match_codes"]
-
-
-@pytest.mark.parametrize("chunk_rows", [1, 7, 8_192])
-def test_python_compares_where_vortex_rdf_cannot(graph, monkeypatch, chunk_rows):
-    """On a vortex-rdf without ``U64Column.equal_rows`` the codes are compared
-    in Python, over the same chunks."""
-    monkeypatch.setattr(SETTINGS, "piece_rows", chunk_rows)
-    monkeypatch.setattr(matching, "equal_rows", code_columns._equal_rows_in_python)
-    for query in ("SELECT * WHERE { ?x ?p ?x }", "SELECT * WHERE { ?x ?x ?x }"):
-        with_pushdown, without_pushdown = both_ways(graph, PREFIX + query, run_ordered)
-        assert with_pushdown == without_pushdown
-        assert with_pushdown
