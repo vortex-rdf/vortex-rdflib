@@ -104,19 +104,18 @@ dropped from a variable's match, which is what makes ``GRAPH`` range over the
 named graphs only.
 
 Cancellation: ``cancel_scope(token)`` gives the queries started inside it a
-``vortex_rdf.CancelToken``. A query keeps it in its scope
+``CancelToken``. A query keeps it in its scope
 (:mod:`vortex_rdflib.query_scope`), so every step of its lazy result runs under it, the
-steps after the block included. A native call the token can stop — a batch,
-a chunked match, a one-shot call that scans a file-backed store — is given
-it (``cancel=``) and races it; the other one-shot calls — a point lookup, a
-call capped at one row, any call on an in-memory store — check it as they
-are made (a join's probes are calls of either kind), as do the loops between
-calls: a streamed join's pieces, the rows rdflib finishes, and the slices
-and decode chunks a result's rows are read in. ``token.cancel()``, from any
-thread, stops the query at the next of these with ``vortex_rdf.Cancelled``,
-which reaches the caller and is never a hand-back; a result whose rows are
-decoded as they are read stops within one decode chunk. A query started
-outside a block has no token, and without one no native call gains a keyword.
+steps after the block included. The native boundary
+(:mod:`vortex_rdflib.boundary`) checks the token before every native call, a
+join's probes among them, and before every answer of a batch and every chunk
+of a match it pulls; the loops between calls check it too: a streamed join's
+pieces, the rows rdflib finishes, and the slices and decode chunks a result's
+rows are read in. ``token.cancel()``, from any thread, stops the query at the
+next of these with ``Cancelled``, which reaches the caller and is never a
+hand-back; a native call that has begun runs to its end, and a result whose
+rows are decoded as they are read stops within one decode chunk. A query
+started outside a block has no token, and its native calls no check.
 
 rdflib only catches ``NotImplementedError`` at hook-call time, so every
 capability check and every native call that can decline happens before a

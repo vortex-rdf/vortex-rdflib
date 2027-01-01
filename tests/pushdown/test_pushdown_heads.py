@@ -6,7 +6,7 @@ import pytest
 from rdflib import Graph, Literal, URIRef
 from rdflib.plugins.sparql.sparql import QueryContext
 from tests.support import both_ways, counting_native, counting_term_dict, row_key, run, run_ordered
-from vortex_rdf import CancelToken, serialize_rdf
+from vortex_rdf import serialize_rdf
 
 import vortex_rdflib.pushdown as pd
 from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown, unregister_sparql_pushdown
@@ -80,13 +80,12 @@ def test_batch_stand_ins_accept_keywords(graph):
     """The counting stand-in passes the native batch keywords on, as the real
     store takes them."""
     native = counting_native(graph)
-    token = CancelToken()
     probes = [
         (None, "<http://ex.org/name>", None, None),
         ("<http://ex.org/alice>", None, None, None),
     ]
-    counts = native.count_quads_many(probes, lookahead=2, cancel=token)
-    answers = native.match_codes_many(probes, lookahead=2, cancel=token)
+    counts = native.count_quads_many(probes, lookahead=2)
+    answers = native.match_codes_many(probes, lookahead=2)
     assert counts == [len(answer[0]) for answer in answers]
     assert (native.counts, native.matches, native.batches) == (2, 2, 2)
 
