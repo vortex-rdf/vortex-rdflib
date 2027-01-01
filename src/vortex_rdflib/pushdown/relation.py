@@ -671,7 +671,9 @@ def _column_batches(
     one a batch a piece, each let go before the next is pulled. Row
     predicates still to apply read a body row by row, and the rows that pass
     come ``SETTINGS.chunk_max`` at a time. The query's cancel token is
-    checked between two batches (:func:`check_cancelled`)."""
+    checked between two batches (:func:`check_cancelled`). A weighted body's
+    rows come as it holds them, for the aggregate, which reads its
+    weights."""
     assert not rel.rest, "rdflib finishes this relation's rows: only the emitter reads them"
     if rel.preds:
         rows = _body_rows(rel)
@@ -682,8 +684,8 @@ def _column_batches(
     elif rel.cols is not None:
         yield rel.nrows, [_native_column(rel.cols[i]) for i in positions]
     else:
-        rows = rel.row_list()
-        yield len(rows), [code_column([row[i] for row in rows]) for i in positions]
+        assert rel.rows is not None, "a body is columns, rows or pieces"
+        yield len(rel.rows), [code_column([row[i] for row in rel.rows]) for i in positions]
 
 
 def _piece_batches(pieces, positions) -> Generator[tuple[int, list[U64Column]]]:

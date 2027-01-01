@@ -61,6 +61,12 @@ class Partition:
         ids = None if self.ids is None else self.ids.take(firsts)
         return Partition(rows.size, self.size, ids), firsts
 
+    def merged(self, into: "Partition") -> "Partition":
+        """The same rows, its groups made one where ``into``, a partition of
+        the groups, has them in one group."""
+        ids = None if self.ids is None else into.row_groups().take(self.ids)
+        return Partition(self.rows, into.size, ids, self.weights)
+
     def gather(self, column: U64Column, groups: Sequence[int]) -> list[list]:
         """The codes of ``column`` in each of ``groups``, in row order,
         ``None`` unbound."""
@@ -76,40 +82,45 @@ class Partition:
         return held
 
 
-def joined(columns: Sequence[U64Column]) -> U64Column:
-    """The rows of ``columns``, one after another, as one column."""
-    return columns[0] if len(columns) == 1 else U64Column(b"".join(columns))
-
-
-def weighed(
-    batches: Iterable[tuple[int, list[U64Column]]],
+def held_rows(
+    batches: Iterable[tuple[int, list[U64Column]]], *, every: bool
 ) -> tuple[int, list[U64Column], U64Column | None]:
-    """The distinct rows of ``batches``, each a number of rows and their
-    columns, in the order they are first seen: how many, their columns, and
-    how many rows each stands for (``Partition.weights``). Each batch is
-    weighed as it comes, and the distinct rows so far again once they have
-    doubled, so a stream holds about as many rows as it has distinct ones."""
-    held: list[tuple[int, list[U64Column], U64Column]] = []
-    rows, bound = 0, SETTINGS.chunk_max
+    """The rows of ``batches``, each a number of rows and their columns, as
+    one batch: how many, their columns, and how many rows each stands for
+    (``Partition.weights``), ``None`` where that is itself alone. With
+    ``every`` each row is held; else the rows that hold the same codes are
+    made one, in the place of the first, once they come to twice the
+    distinct ones, so a long stream holds about as many rows as it has
+    distinct ones."""
+    held: list[tuple[int, list[U64Column], U64Column | None]] = []
+    rows, bound = 0, SETTINGS.held_rows
     for size, columns in batches:
-        held.append(_weighed(size, columns, None))
-        rows += held[-1][0]
-        if len(held) > 1 and rows > bound:
-            held = [_weighed(*_together(held))]
+        held.append((size, columns, None))
+        rows += size
+        if rows > bound and len(held) > 1 and not every:
+            held = [_distinct_weighed(*_together(held))]
             rows = held[0][0]
-            bound = max(2 * rows, SETTINGS.chunk_max)
-    if not held:
-        return 0, [], None
-    return held[0] if len(held) == 1 else _weighed(*_together(held))
+            bound = max(2 * rows, SETTINGS.held_rows)
+    return _together(held) if held else (0, [], None)
 
 
-def _together(held: list[tuple]) -> tuple:
-    """Weighed rows, one batch after another, as one batch."""
+def _together(held: list[tuple]) -> tuple[int, list[U64Column], U64Column | None]:
+    """Batches of rows, one after another, as one."""
+    if len(held) == 1:
+        return held[0]
     sizes, columns, weights = zip(*held, strict=True)
-    return sum(sizes), [joined(column) for column in zip(*columns, strict=True)], joined(weights)
+    joined = [U64Column(b"".join(column)) for column in zip(*columns, strict=True)]
+    if all(weight is None for weight in weights):
+        return sum(sizes), joined, None
+    ones = array("q", [1])
+    each = [
+        ones * size if weight is None else weight
+        for size, weight in zip(sizes, weights, strict=True)
+    ]
+    return sum(sizes), joined, U64Column(b"".join(each))
 
 
-def _weighed(
+def _distinct_weighed(
     rows: int, columns: list[U64Column], weights: U64Column | None
 ) -> tuple[int, list[U64Column], U64Column]:
     """The distinct rows among ``rows`` rows, and the weight of each."""

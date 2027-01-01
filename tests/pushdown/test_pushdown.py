@@ -151,9 +151,11 @@ FORCINGS = {
     "batched_points": Forcing(
         {"probe_fanout": 0, "probe_batch": 3, "batch_every_probe": True}, _FILE, point=True
     ),
-    # COUNT(DISTINCT) groups from the distinct (key, value) pairs rather than
-    # one native gather per group.
-    "group_pairs": Forcing({"native_groups_max": 0}, (("counts", _DATASET),)),
+    # Every last hash step streams as below, and an aggregate that only counts
+    # makes the rows it holds distinct after every piece.
+    "held_rows1": Forcing(
+        {"pair_budget": 0, "piece_rows": 1, "held_rows": 1}, (("counts", _DATASET),)
+    ),
     # A pair budget of 0: every BGP join step that makes a row is over it.
     "budget0": Forcing({"pair_budget": 0}, _EVERY),
     # Every last hash step that shares one variable and makes a row streams,

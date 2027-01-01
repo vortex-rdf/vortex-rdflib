@@ -16,7 +16,12 @@ feature, and where in the code each step happens.
 | [`pushdown/`](../src/vortex_rdflib/pushdown/__init__.py) | The hook and the planner, one module per concern: |
 | &nbsp;&nbsp;[`hook.py`](../src/vortex_rdflib/pushdown/hook.py) | registering the hook, the query's scope, and dispatching each algebra node to its handler; |
 | &nbsp;&nbsp;[`head.py`](../src/vortex_rdflib/pushdown/head.py) | `Project`, `DISTINCT`, `ORDER BY` and `LIMIT`/`OFFSET` above a block, with the computed numbers a sort reads or makes; |
-| &nbsp;&nbsp;[`aggregate.py`](../src/vortex_rdflib/pushdown/aggregate.py) | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `SAMPLE` aggregates; |
+| &nbsp;&nbsp;[`aggregate.py`](../src/vortex_rdflib/pushdown/aggregate.py) | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `SAMPLE` aggregates: the block below a `Group` solved and answered; |
+| &nbsp;&nbsp;[`grouping.py`](../src/vortex_rdflib/pushdown/grouping.py) | the groups of an aggregate's rows, and their counts; |
+| &nbsp;&nbsp;[`partition.py`](../src/vortex_rdflib/pushdown/partition.py) | rows in groups as native columns: made, counted, made distinct and gathered by vortex-rdf's kernels; |
+| &nbsp;&nbsp;[`folding.py`](../src/vortex_rdflib/pushdown/folding.py) | `SUM`, `AVG`, `MIN`, `MAX` and `SAMPLE` folded over each group; |
+| &nbsp;&nbsp;[`products.py`](../src/vortex_rdflib/pushdown/products.py), [`product_folds.py`](../src/vortex_rdflib/pushdown/product_folds.py) | an aggregate over a cross product: its two sides, and the fold that never makes the pairs; |
+| &nbsp;&nbsp;[`answers.py`](../src/vortex_rdflib/pushdown/answers.py) | an aggregate's answer, a column a variable, as rdflib's solutions or as codes; |
 | &nbsp;&nbsp;[`renames.py`](../src/vortex_rdflib/pushdown/renames.py) | a chain of `Extend` renames and computed numbers, such as the names rdflib gives an aggregate's results, applied in one step; |
 | &nbsp;&nbsp;[`computed.py`](../src/vortex_rdflib/pushdown/computed.py) | a computed number: a `BIND` or `SELECT` expression whose value is a number, on the value layer; |
 | &nbsp;&nbsp;[`blocks.py`](../src/vortex_rdflib/pushdown/blocks.py) | `FILTER`, group joins, `OPTIONAL`, `MINUS`, `EXISTS`, `VALUES`, `GRAPH`; |
@@ -38,10 +43,12 @@ feature, and where in the code each step happens.
 | &nbsp;&nbsp;[`exprs.py`](../src/vortex_rdflib/filters/exprs.py) | walking expression trees: their variables, MINUS and EXISTS, the `&&` chain; |
 | &nbsp;&nbsp;[`values.py`](../src/vortex_rdflib/filters/values.py) | SPARQL 1.1's value semantics over parsed spellings: numbers and their arithmetic, equality, order, truth, `REGEX`; |
 | &nbsp;&nbsp;[`compiler.py`](../src/vortex_rdflib/filters/compiler.py) | the fast route, a whitelist of shapes compiled to a predicate over parsed spellings; |
-| &nbsp;&nbsp;[`native.py`](../src/vortex_rdflib/filters/native.py) | the shapes vortex-rdf decides: recognized, pushed into a match as keeps, or evaluated over the codes a query produced. |
+| &nbsp;&nbsp;[`native.py`](../src/vortex_rdflib/filters/native.py) | the shapes vortex-rdf decides: recognized, pushed into a match as keeps, or evaluated over the codes a query produced; |
+| &nbsp;&nbsp;[`columns.py`](../src/vortex_rdflib/filters/columns.py) | the numbers of a column of codes, read from the dictionary's value columns with no term decoded. |
 | [`query_scope.py`](../src/vortex_rdflib/query_scope.py) | What a query learns about terms — decoded terms, alias classes, the codes of constants outside the dictionary — kept for that query alone, with its cancel token and its trace; a query run during another's evaluation has a scope of its own. |
 | [`trace.py`](../src/vortex_rdflib/trace.py) | The query trace (`VORTEX_RDF_TRACE_QUERY=1`): one per query, kept on its scope, and a native keep and a batch probe as its JSON. |
 | [`boundary.py`](../src/vortex_rdflib/boundary.py) | Every call into vortex-rdf's store and term dictionary: the check of the query's cancel token, the trace's native events and the work counters, and the bare handles when nothing observes. |
+| [`code_columns.py`](../src/vortex_rdflib/code_columns.py) | Native columns of a query's term codes, unbound values and terms outside the dictionary among them. |
 | [`nodes.py`](../src/vortex_rdflib/nodes.py) | rdflib's query nodes and terms, read as rdflib answers them without its slow paths: a node's field as the dict item it is, a term told by its exact class. |
 | [`terms.py`](../src/vortex_rdflib/terms.py) | Term spellings: parsing the dictionary's N-Triples strings, building the rdflib terms they stand for, and spelling rdflib terms the way the dictionary stores them. |
 | [`store.py`](../src/vortex_rdflib/store.py) | The rdflib store: opening the file (memory-mapped, or loaded in memory), decoding codes to terms, and choosing which graph a query reads. |
@@ -112,7 +119,7 @@ token before each call, and before each answer of a batch and each chunk of a
 match it pulls. The loops between calls check it too
 ([`check_cancelled`](../src/vortex_rdflib/cancel.py#L71)): the pieces of a
 streamed join, the rows rdflib finishes, and the slices
-([`_column_rows`](../src/vortex_rdflib/pushdown/relation.py#L695)) and decode chunks
+([`_column_rows`](../src/vortex_rdflib/pushdown/relation.py#L739)) and decode chunks
 ([`_yield_rows`](../src/vortex_rdflib/pushdown/solutions.py#L131)) the rows of a result
 are read in. `token.cancel()` then raises `Cancelled` at the next of these, so
 a result whose rows are decoded as they are read stops within one decode chunk,
@@ -192,7 +199,7 @@ typed block before any work starts: the conversion is the check against this
 grammar, and each block knows the variables it mentions, binds and may leave
 unbound. [`_solve_block`](../src/vortex_rdflib/pushdown/blocks.py#L79) then solves it by its kind's solver
 ([`_SOLVERS`](../src/vortex_rdflib/pushdown/blocks.py#L1119)). The result is a
-[`Relation`](../src/vortex_rdflib/pushdown/relation.py#L35): the variables it binds
+[`Relation`](../src/vortex_rdflib/pushdown/relation.py#L36): the variables it binds
 (its schema) and a body of codes, which is either
 
 - **columns**: zero-copy views of a native match or a native join, or
@@ -225,7 +232,7 @@ A consumer that stops early, such as a `LIMIT` or an `EXISTS` that found a
 match, never decodes the rows it did not read. Columns are turned into Python
 tuples one slice at a time, for the same reason, each slice followed by a check
 of the cancel token
-([`_column_rows`](../src/vortex_rdflib/pushdown/relation.py#L695)).
+([`_column_rows`](../src/vortex_rdflib/pushdown/relation.py#L739)).
 [`Store.triples`](../src/vortex_rdflib/store.py#L277), which rdflib's own
 evaluator calls for the nodes the hook leaves to it, reads and decodes its
 match in the same chunks.
@@ -271,7 +278,7 @@ call:
    matched separately.
 5. The two sides are about the same size, so they are joined in one go rather
    than row by row: a native join on `?m`
-   ([`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L462)). The block's
+   ([`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L463)). The block's
    relation has the schema `(?m, ?o, ?s)`.
 6. The head works on codes: `Project` keeps the `?o` column, `Distinct` drops
    duplicate codes natively, and `Slice` takes the first five rows.
@@ -387,18 +394,18 @@ the join from the pattern sizes:
      store: the pattern is matched once, narrowed to the codes the relation
      binds (see [Keep-scans](#keep-scans)).
    - **Hash join** otherwise: the pattern is matched once and joined
-     ([`_hash_join`](../src/vortex_rdflib/pushdown/relation.py#L432)). When
+     ([`_hash_join`](../src/vortex_rdflib/pushdown/relation.py#L433)). When
      the two sides share exactly one variable,
-     [`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L462) pairs the rows
+     [`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L463) pairs the rows
      with the native `join_indices` and gathers the columns with `take`, so
      the result stays columnar. A side held as rows — a probe step's rows, or
      a pattern that repeats a variable, as in `?x <p> ?x` — first becomes
      native columns
-     ([`_columnar_sides`](../src/vortex_rdflib/pushdown/relation.py#L393)),
+     ([`_columnar_sides`](../src/vortex_rdflib/pushdown/relation.py#L394)),
      unless its rows hold a code outside the dictionary or an unbound
      variable, which a `u64` column cannot. The other cases (several shared
      variables, a cross product, rows that stay rows) use the Python hash join
-     [`_join`](../src/vortex_rdflib/pushdown/relation.py#L560).
+     [`_join`](../src/vortex_rdflib/pushdown/relation.py#L561).
 
    A step tries its ways in order, one function each
    ([`_tiers`](../src/vortex_rdflib/pushdown/planner.py#L586)), until one joins
@@ -436,13 +443,13 @@ built:
 - **Hash join.** A step whose sides' rows multiply to no more than the budget
   cannot pass it, and is built uncounted. Past that product bound, the
   columnar join gives `join_indices` the budget as its `max_pairs`
-  ([`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L462)), so the kernel
+  ([`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L463)), so the kernel
   counts the pairs natively before it builds any. A step that counts more
   than the budget is refused (`JoinTooLarge`) and raises
-  [`OverBudget`](../src/vortex_rdflib/pushdown/relation.py#L347) with that count
+  [`OverBudget`](../src/vortex_rdflib/pushdown/relation.py#L348) with that count
   before any pair exists; one within it is built in the same call. A join of
   Python rows counts the pairs of its first shared variable natively first
-  ([`_hash_join`](../src/vortex_rdflib/pushdown/relation.py#L432):
+  ([`_hash_join`](../src/vortex_rdflib/pushdown/relation.py#L433):
   `U64Column.join_count`, no pair built), which is an upper bound when it
   shares several.
 - **Probe join.** It has no pairs to count, so it stops once its rows pass a
@@ -464,7 +471,7 @@ goes to the first of three tiers that takes it.
    at a time. The side with fewer rows is grouped on the shared variable
    (`U64Column.groups`), and the other side is fed through the groups in slices
    of at most [`SETTINGS.piece_rows`](../src/vortex_rdflib/settings.py#L187) rows
-   ([`_slices`](../src/vortex_rdflib/pushdown/relation.py#L552), `U64Column.slice`). A
+   ([`_slices`](../src/vortex_rdflib/pushdown/relation.py#L553), `U64Column.slice`). A
    pattern that is not read yet and counts more rows than both the budget and
    the relation, or whose keep-scan came back over the budget, is not matched
    whole. The first of these is chosen on the pattern's size alone, before any
@@ -500,23 +507,23 @@ goes to the first of three tiers that takes it.
    fewest unbound terms first
    ([`_most_bound_first`](../src/vortex_rdflib/pushdown/solutions.py#L97)). It reads
    them through `Store.triples`, which reads a pattern of more than
-   [`SETTINGS.triples_chunk_rows`](../src/vortex_rdflib/settings.py#L245) (16,384) rows
+   [`SETTINGS.triples_chunk_rows`](../src/vortex_rdflib/settings.py#L247) (16,384) rows
    from vortex-rdf in chunks of that many. Tier 3 has conditions, below.
 
 ### Streamed rows
 
 The relation of a streamed step has neither columns nor rows. Its body is
-**pieces** ([`Relation`](../src/vortex_rdflib/pushdown/relation.py#L35)): an iterator
+**pieces** ([`Relation`](../src/vortex_rdflib/pushdown/relation.py#L36)): an iterator
 of column tuples, consumed once. A consumer that reads its rows as they come
 (the emitter, `DISTINCT`, `COUNT`, `ASK`) pulls a piece at a time and lets each
 go before the next is gathered
-([`_piece_rows`](../src/vortex_rdflib/pushdown/relation.py#L680)), so a streamed join
+([`_piece_rows`](../src/vortex_rdflib/pushdown/relation.py#L724)), so a streamed join
 holds one piece, besides its grouped side and the side it feeds through the
 groups, which is held too unless it is a pattern fed in chunks. A `LIMIT` or an
 `ASK` stops pulling after the piece it needs, and closing the rows closes the
 pieces, which releases what feeds them. A consumer that holds rows (`ORDER BY`,
 group joins, `OPTIONAL`, `MINUS`, `EXISTS`) drains the pieces into rows first
-([`_rows_of`](../src/vortex_rdflib/pushdown/relation.py#L129)), and the relation keeps
+([`_rows_of`](../src/vortex_rdflib/pushdown/relation.py#L130)), and the relation keeps
 them as its body.
 
 ### Keep-scans
@@ -705,7 +712,7 @@ are grouped by how many of the block's variables they use
   remembered per distinct tuple of codes
   ([`tuple_predicate`](../src/vortex_rdflib/filters/__init__.py#L511)). Over columns,
   the test runs while the rows stream out
-  ([`_filter_relation`](../src/vortex_rdflib/pushdown/relation.py#L320)), so a `LIMIT`
+  ([`_filter_relation`](../src/vortex_rdflib/pushdown/relation.py#L321)), so a `LIMIT`
   above stops it early. Each operand of one variable is computed once per
   code, not once per tuple (see [Operands of one variable](#operands-of-one-variable)),
   and over rows held in full a comparison of two such operands is decided by
@@ -762,7 +769,7 @@ takes the first that such a conjunct links to it, the relation binding `?a`
 and the pattern `?b`
 ([`_equality_link`](../src/vortex_rdflib/pushdown/planner.py#L330)). The step
 joins the pattern on `?b` as if the relation bound it to the codes it binds
-`?a` to ([`_with_copy`](../src/vortex_rdflib/pushdown/relation.py#L330)): by
+`?a` to ([`_with_copy`](../src/vortex_rdflib/pushdown/relation.py#L331)): by
 probes, a keep-scan or a hash join, as a step on a shared variable does, and
 streamed as one when it is the last over the budget. Every row it makes has
 `?a` and `?b` the same term, which passes the conjunct, so the relation
@@ -1121,15 +1128,15 @@ two passes, and decodes only what survives:
 2. **By term** ([`_term_distinct`](../src/vortex_rdflib/pushdown/head.py#L467)):
    rdflib compares terms, and two spellings can be the same typed literal
    (`"042"^^xsd:integer` and `"42"^^xsd:integer` are both 42).
-   [`_alias_codes`](../src/vortex_rdflib/pushdown/aliasing.py#L18) maps each such code
+   [`_alias_codes`](../src/vortex_rdflib/pushdown/aliasing.py#L62) maps each such code
    to one code of the same term: its canonical spelling's when the dictionary
    holds it, else the first one seen. Only typed literals rdflib rewrites can
    alias. A canonical `xsd:integer` and a literal of a datatype rdflib cannot
    convert are kept as written, so they are classified by their spelling
-   ([`_rewritable`](../src/vortex_rdflib/pushdown/aliasing.py#L95)); the other typed
+   ([`_rewritable`](../src/vortex_rdflib/pushdown/aliasing.py#L139)); the other typed
    literals are turned into terms, and look their canonical spellings up in
    one `TermDict.encode_many` call
-   ([`_canonical_twins`](../src/vortex_rdflib/pushdown/aliasing.py#L122)). Each
+   ([`_canonical_twins`](../src/vortex_rdflib/pushdown/aliasing.py#L166)). Each
    literal code is checked once per query, and the result lives in the
    query's scope; in most stores no code aliases another.
 
@@ -1190,23 +1197,28 @@ SELECT ?p (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p
   variable, one binding every group key and the other every variable an
   aggregate folds, each row of the first side folds the other side into its
   group, and the pairs are never made ([below](#cross-products)).
-- **Otherwise** the block is solved and counted on codes
-  ([`_aggregate_rows`](../src/vortex_rdflib/pushdown/grouping.py#L165)). A columnar body
-  grouped by at most one variable is counted one column at a time
-  ([`_columnar_groups`](../src/vortex_rdflib/pushdown/grouping.py#L301)): the native
-  `value_counts` of the key column gives every group and its size. For
-  `COUNT(DISTINCT ?v)`, each group's rows are gathered natively
-  (`join_indices`, `take`, `distinct`) when there are few groups
-  ([`SETTINGS.native_groups_max`](../src/vortex_rdflib/settings.py#L234)), and read
-  from the distinct (key, value) pairs otherwise. The codes a fold reads
-  come grouped the same way: the key column's native `groups().gather`
-  gives each folded column group by group, each group's codes in row order,
-  as a loop over the rows would collect them (vortex-rdflib#102). Other
-  bodies are counted in a Python loop.
+- **Otherwise** the block is solved, and its rows are grouped and counted as
+  native columns of codes, whatever body it has: a join's columns as they
+  are, rows as columns made of them, a streamed join's pieces as they come
+  ([`_aggregate_rows`](../src/vortex_rdflib/pushdown/grouping.py#L68),
+  [`_column_batches`](../src/vortex_rdflib/pushdown/relation.py#L665),
+  vortex-rdflib#69). No row is read in Python
+  ([`Partition`](../src/vortex_rdflib/pushdown/partition.py#L17)):
+  `group_ids` over the key columns numbers each row's group, in the order
+  the keys are first seen, and `fold_by_group` counts each group's rows, and
+  those that bind a variable. `COUNT(DISTINCT ?v)` takes the first row of
+  each group and code of `?v`, by `group_ids` again, and counts those. An
+  unbound value is a code of its own in such a column, and so is a term the
+  dictionary lacks ([`code_column`](../src/vortex_rdflib/code_columns.py#L23)).
+  Where nothing adds up every row, a streamed join is not held: once its rows
+  pass [`SETTINGS.held_rows`](../src/vortex_rdflib/settings.py#L236), those that
+  hold the same codes are made one, which stands for them all
+  ([`held_rows`](../src/vortex_rdflib/pushdown/partition.py#L85)).
 
 Only the group keys are decoded. Groups whose keys are the same term are
 merged, and distinct counts compare terms, through the same aliasing as
-`DISTINCT`.
+`DISTINCT` ([`_groups_of_terms`](../src/vortex_rdflib/pushdown/aliasing.py#L21),
+[`_distinct_terms`](../src/vortex_rdflib/pushdown/aliasing.py#L37)).
 
 A `GROUP BY` makes a group per key its rows have, so over no rows it has no
 solution (§18.5.1). rdflib's evaluator makes one that binds nothing, and that
@@ -1218,13 +1230,13 @@ hold. Without a `GROUP BY` there is always one group, and over no rows its
 ### SUM, AVG, MIN, MAX and SAMPLE
 
 The other aggregates are folded over each group's codes
-([`_Fold`](../src/vortex_rdflib/pushdown/folding.py#L28)). The argument is
+([`_Fold`](../src/vortex_rdflib/pushdown/folding.py#L31)). The argument is
 a variable, or an expression of one variable that the FILTER fast route
 compiles ([`compile_value`](../src/vortex_rdflib/filters/compiler.py#L588)).
 The block is solved and grouped as for `COUNT`, each group keeping its codes
 of that variable in row order. The argument is then evaluated once per
 distinct code, the codes decoded in one batch
-([`_arguments`](../src/vortex_rdflib/pushdown/folding.py#L150)): a
+([`_arguments`](../src/vortex_rdflib/pushdown/folding.py#L159)): a
 variable's value is its term, and an expression's is what the fast route
 gives, or rdflib's evaluator where the fast route leaves the value open. The
 fast route's values of an expression go in the query's table of that
@@ -1253,7 +1265,7 @@ that is an error leaves the aggregate unbound:
   and the block is not solved again. But where an expression is an error on
   a row of the group (`xsd:integer("x")`, or its variable unbound), the
   aggregate is an error, so unbound, as Oxigraph has it
-  ([`_extremum`](../src/vortex_rdflib/pushdown/folding.py#L275)): rdflib's
+  ([`_extremum`](../src/vortex_rdflib/pushdown/folding.py#L284)): rdflib's
   fold cannot order the error, and raises, or binds the error's message. A
   variable's unbound rows are still rdflib's fold's, which skips them.
 - `SAMPLE` of a variable is its first bound value.
@@ -1269,9 +1281,9 @@ WHERE { ?offer bsbm:product ?product ; bsbm:price ?price }
 GROUP BY ?product
 ```
 
-Groups whose keys alias fold the rows of each merged key in the order the
-keys were first seen; the order of a group's values is the implementation's
-(§18.5).
+A group folds its rows in the order the block gives them, those of a key's
+other spellings among them; the order of a group's values is the
+implementation's (§18.5).
 
 A sum or an average keeps its number with its code, and its literal is made
 only for a solution rdflib receives (vortex-rdflib#111). The code is the one
@@ -1637,7 +1649,7 @@ combines them on their shared variables:
 
 - **`OPTIONAL`**
   ([`_solve_left_join`](../src/vortex_rdflib/pushdown/blocks.py#L759)): a hash left
-  join ([`_left_join_rows`](../src/vortex_rdflib/pushdown/relation.py#L162)), which
+  join ([`_left_join_rows`](../src/vortex_rdflib/pushdown/relation.py#L163)), which
   answers as SPARQL 1.1's `LeftJoin` does (§18.5). The optional group's
   `FILTER` is checked on each candidate pair, over what both sides bind. A
   left row with no passing match is kept, with the right side's variables
@@ -1660,7 +1672,7 @@ combines them on their shared variables:
   - A shared variable a side may leave unbound (a `GROUP BY` key a
     sub-SELECT's pattern never binds, a variable only an `OPTIONAL` or some
     branches of a `UNION` bind) joins as SPARQL joins compatible solutions
-    ([`_compatible_join`](../src/vortex_rdflib/pushdown/relation.py#L238)): an
+    ([`_compatible_join`](../src/vortex_rdflib/pushdown/relation.py#L239)): an
     unbound value is compatible with every code, and the joined row takes the
     code the other side binds. The right rows are grouped by the shared
     variables they bind, and each group is indexed on those a left row binds
@@ -1678,7 +1690,7 @@ combines them on their shared variables:
     ([`_joined_on_key_column`](../src/vortex_rdflib/pushdown/blocks.py#L705)):
     `join_indices` pairs the left rows' key codes with it, in nested-loop
     order, and `take` gathers the side's other columns by those pairs
-    ([`_join_key_column`](../src/vortex_rdflib/pushdown/relation.py#L501)).
+    ([`_join_key_column`](../src/vortex_rdflib/pushdown/relation.py#L502)).
     Only the joined rows are built, each a left row as it is, extended by
     the side's codes, so its other values may be unbound or outside the
     dictionary. A columnar left side lends its key column. The hash join
@@ -1748,7 +1760,7 @@ shapes, where the hook gives the specification's answer
 - an `OPTIONAL` whose right side may leave a shared variable unbound, and a
   `MINUS` on a variable either side may leave unbound: an unbound value is
   compatible with any, which neither the hash left join nor the anti-join
-  expresses ([`_shared_key_ok`](../src/vortex_rdflib/pushdown/relation.py#L154));
+  expresses ([`_shared_key_ok`](../src/vortex_rdflib/pushdown/relation.py#L155));
 - an `OPTIONAL` under a binding rdflib substituted itself, in a part it
   evaluates and offers to the hook (a lazy join it solves, an `EXISTS` body),
   where the binding reaches the right side but not the left, or the condition
@@ -2060,7 +2072,7 @@ the block:
 
 - Usually the body is solved once, and each row is kept or dropped by looking
   up its key among the body's keys
-  ([`_key_set`](../src/vortex_rdflib/pushdown/relation.py#L625)): its code
+  ([`_key_set`](../src/vortex_rdflib/pushdown/relation.py#L626)): its code
   for one shared variable, the tuple of its codes for several, as
   `operator.itemgetter` reads them off a row. A body solved as columns gives
   its keys from its columns: for one shared variable, its column's distinct
@@ -2425,13 +2437,14 @@ vortex-rdf opens a file-backed store memory-mapped.
 | `TermDict.filter_codes` | FILTER predicates over the codes a query produced ([`evaluate`](../src/vortex_rdflib/filters/native.py#L279)). |
 | `TermDict.filter_codes_all`, `TermPredicate` | A variable's FILTER predicates that read the same codes, in one call ([`_steps`](../src/vortex_rdflib/filters/__init__.py#L303)). |
 | `TermDict.encode` | The terms of every pattern, each once per query ([`_coded`](../src/vortex_rdflib/pushdown/matching.py#L312)). |
-| `TermDict.encode_many` | `VALUES` constants ([`_constant_codes`](../src/vortex_rdflib/pushdown/blocks.py#L218)), the IRIs of an IRI equality or inequality ([`_iri_codes`](../src/vortex_rdflib/filters/native.py#L246)) and the canonical spellings of the typed literals `DISTINCT` and `COUNT` alias ([`_canonical_twins`](../src/vortex_rdflib/pushdown/aliasing.py#L122)). |
+| `TermDict.encode_many` | `VALUES` constants ([`_constant_codes`](../src/vortex_rdflib/pushdown/blocks.py#L218)), the IRIs of an IRI equality or inequality ([`_iri_codes`](../src/vortex_rdflib/filters/native.py#L246)) and the canonical spellings of the typed literals `DISTINCT` and `COUNT` alias ([`_canonical_twins`](../src/vortex_rdflib/pushdown/aliasing.py#L166)). |
 | `TermDict.decode_many` | Decoding results ([`_prime_decode_cache`](../src/vortex_rdflib/store.py#L576)) and the IRIs `ORDER BY` ranks ([`_rank_codes`](../src/vortex_rdflib/pushdown/head.py#L322)). |
 | `TermDict.prefix_range` | The code range of each term kind ([`KindRanges`](../src/vortex_rdflib/terms.py#L325)). |
-| `U64Column.distinct`, `value_counts` | `DISTINCT` over one variable and a variable's candidate codes ([`_distinct_codes`](../src/vortex_rdflib/pushdown/relation.py#L371)), the keys of an `EXISTS` or `MINUS` body sharing one variable ([`_key_set`](../src/vortex_rdflib/pushdown/relation.py#L625)), `GROUP BY` counts ([`_columnar_groups`](../src/vortex_rdflib/pushdown/grouping.py#L301)). |
-| `U64Column.join_indices`, `take` | The columnar join ([`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L462)), which passes the pair budget as `max_pairs=` past the product bound, so the kernel counts the pairs before it builds any; compacting a match to the rows a FILTER keeps ([`_compact_pattern`](../src/vortex_rdflib/pushdown/matching.py#L496)), a group's rows for `COUNT(DISTINCT)`, intersecting keeps ([`intersect_keeps`](../src/vortex_rdflib/filters/native.py#L597)). |
-| `U64Column.join_count` | The pairs of a join of Python rows, counted before it is built ([`_hash_join`](../src/vortex_rdflib/pushdown/relation.py#L432)), and whether a pattern fits when a step is reordered ([`_fits`](../src/vortex_rdflib/pushdown/planner.py#L519)). |
-| `U64Column.groups`, `CodeGroups.count` and `gather`, `U64Column.slice` | A streamed join step: the grouped side, the pairs and the columns of each slice or chunk, and the slices of the fed side ([`_streamed_step`](../src/vortex_rdflib/pushdown/streaming.py#L90), [`_gather_pieces`](../src/vortex_rdflib/pushdown/streaming.py#L20), [`_slices`](../src/vortex_rdflib/pushdown/relation.py#L552)); each group's codes of the columns an aggregate folds ([`_columnar_groups`](../src/vortex_rdflib/pushdown/grouping.py#L301)). |
+| `U64Column.distinct`, `value_counts` | `DISTINCT` over one variable and a variable's candidate codes ([`_distinct_codes`](../src/vortex_rdflib/pushdown/relation.py#L372)), the keys of an `EXISTS` or `MINUS` body sharing one variable ([`_key_set`](../src/vortex_rdflib/pushdown/relation.py#L626)). |
+| `U64Column.group_ids`, `fold_by_group` | The groups of an aggregate's rows, their counts and distinct codes ([`Partition`](../src/vortex_rdflib/pushdown/partition.py#L17)). |
+| `U64Column.join_indices`, `take` | The columnar join ([`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L463)), which passes the pair budget as `max_pairs=` past the product bound, so the kernel counts the pairs before it builds any; compacting a match to the rows a FILTER keeps ([`_compact_pattern`](../src/vortex_rdflib/pushdown/matching.py#L496)), intersecting keeps ([`intersect_keeps`](../src/vortex_rdflib/filters/native.py#L597)). |
+| `U64Column.join_count` | The pairs of a join of Python rows, counted before it is built ([`_hash_join`](../src/vortex_rdflib/pushdown/relation.py#L433)), and whether a pattern fits when a step is reordered ([`_fits`](../src/vortex_rdflib/pushdown/planner.py#L519)). |
+| `U64Column.groups`, `CodeGroups.count` and `gather`, `U64Column.slice` | A streamed join step: the grouped side, the pairs and the columns of each slice or chunk, and the slices of the fed side ([`_streamed_step`](../src/vortex_rdflib/pushdown/streaming.py#L90), [`_gather_pieces`](../src/vortex_rdflib/pushdown/streaming.py#L20), [`_slices`](../src/vortex_rdflib/pushdown/relation.py#L553)); each group's codes of a column an aggregate folds ([`gather`](../src/vortex_rdflib/pushdown/partition.py#L70)). |
 
 ## Switches
 
@@ -2448,7 +2461,7 @@ Every variable is read in [`settings.py`](../src/vortex_rdflib/settings.py),
 which says when, by one parser per kind of value: an on/off switch takes `1`,
 `true`, `yes` or `on`, and `0`, `false`, `no` or `off`; a size takes an
 integer in ASCII digits. Nothing is read on import. Each time a store is constructed or the
-hook registered, [`apply_switches`](../src/vortex_rdflib/settings.py#L286)
+hook registered, [`apply_switches`](../src/vortex_rdflib/settings.py#L288)
 reads every switch but the trace — the README lists the ablation and debugging
 ones too — before it changes any setting; each moves a setting away from its
 default and never back, and a value it refuses raises `ValueError` naming the
@@ -2491,7 +2504,8 @@ shapes under
   FILTER route only, and no native filters. File-backed and in memory, it also
   forces a pair budget of 0, which puts every join step that makes a row over
   it; the same with pieces of one and of three rows, which streams every last
-  step that shares one variable; and keep-scans for every join step that
+  step that shares one variable, and with counts that make the rows they hold
+  distinct after every piece; and keep-scans for every join step that
   shares a variable. Each forcing is one row of a table,
   [`FORCINGS`](../tests/pushdown/test_pushdown.py#L117): the settings it overrides and
   the corpora and stores it runs over. A test checks in the trace that each of
@@ -2519,6 +2533,18 @@ shapes under
   folds read no row one by one, each group as Oxigraph has it, and that a
   group folds in row order: its `SAMPLE` is its first value, its
   single-precision `SUM` that order's.
+- [`tests/pushdown/test_pushdown_grouping.py`](../tests/pushdown/test_pushdown_grouping.py)
+  checks that an aggregate reads no row in Python, against Oxigraph, over
+  each body a block has (a join's columns, rows, a streamed join's pieces),
+  by no key, one and two: `COUNT`, of bound values, of distinct terms and of
+  distinct rows, and the folds; and that the rows of two spellings of a key
+  fold in row order.
+  [`tests/pushdown/test_partition.py`](../tests/pushdown/test_partition.py)
+  checks the groups themselves against a plain count of the same rows, with
+  unbound values, terms the dictionary lacks and weighed rows, and that a
+  long stream holds about as many rows as it has distinct ones;
+  [`tests/joins/test_column_batches.py`](../tests/joins/test_column_batches.py)
+  that each body gives its rows as columns, a streamed one a piece at a time.
 - [`tests/pushdown/test_pushdown_product_folds.py`](../tests/pushdown/test_pushdown_product_folds.py)
   checks aggregates over a cross product against Oxigraph, file-backed and
   in memory: a `NOT EXISTS` or an `EXISTS` that spans both sides, one over

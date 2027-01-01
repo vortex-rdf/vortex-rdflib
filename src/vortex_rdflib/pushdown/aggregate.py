@@ -113,8 +113,8 @@ def _answer(ctx, store, part) -> Answer:
     single = group_vars is None and not folds
     pat = head._single_pattern(ctx, store, block, scope) if single else None
     if pat is not None and not pat.repeats:
-        cases = grouping._count_cases(ctx, {v: i for i, v in enumerate(pat.varpos)}, counts)
-        if cases.of_rows:
+        # A pattern binds its variables in every row.
+        if grouping._count_cases(ctx, pat.varpos, frozenset(), counts).of_rows:
             n = matching._exact_count(store, pat)
             return Answer(1, {res: [n] for res, _, _ in counts})
 

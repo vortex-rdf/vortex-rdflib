@@ -66,14 +66,15 @@ def _fold_product(ctx, store, solved, group_vars, counts, samples, folds, starte
     width = len(solved.key.schema)
     col = {v: i for i, v in enumerate(solved.key.schema)}
     col.update((v, width + i) for i, v in enumerate(solved.value.schema))
-    cases = grouping._count_cases(ctx, col, counts)
+    nullable = solved.key.nullable | solved.value.nullable
+    cases = grouping._count_cases(ctx, col, nullable, counts)
     key_vars = [v for v in group_vars if col[v] < width]
     key_vars += [v for v in group_vars if col[v] >= width]
     key_cols = [col[v] for v in key_vars if col[v] < width]
     value_cols = [col[v] - width for v in key_vars if col[v] >= width]
     # The codes a group key, a distinct count or a DISTINCT fold of a
     # variable compares as terms.
-    compared = [i for _, i, distinct in cases.column_tallies if distinct]
+    compared = [col[var] for var in cases.terms.values()]
     compared += [col[fold.var] for fold in folds if fold.distinct and fold.value is None]
     aliases = _product_aliases(
         store,
@@ -101,7 +102,7 @@ def _fold_product(ctx, store, solved, group_vars, counts, samples, folds, starte
             groups.append(pairs)
             at.append(len(keys))
             keys.append(key + value_key)
-            tallies.append(_product_counts(cases, pairs, key_rows, width, aliases))
+            tallies.append(_product_counts(cases, col, pairs, key_rows, width, aliases))
         if groups:
             slices.append((kept, groups, at))
     size = len(keys)
@@ -159,29 +160,28 @@ def _by_terms(rows: list, cols: list, aliases: dict) -> list[tuple[tuple, list]]
 
 
 def _product_counts(
-    cases: grouping._Counts, pairs: "_Pairs", key_rows, width: int, aliases
+    cases: grouping._Counts, col: dict, pairs: "_Pairs", key_rows, width: int, aliases
 ) -> dict:
-    """A product group's COUNTs (:func:`grouping._count_cases`) by ``res``:
+    """A product group's COUNTs (:func:`grouping._count_cases`) by ``res``,
+    over the variables' positions ``col``, the key side's ``width`` first:
     COUNT(*) its rows; COUNT(?v) of a key-side variable the rows of the key
     rows that bind it, of a value-side one the rows that bind it;
     COUNT(DISTINCT ?v) the terms among them, equal terms once."""
     kept, members = pairs.kept, pairs.members
-    answer: dict = {case.res: pairs.rows for case in cases.row_counts}
-    answer.update({case.res: case.value for case in cases.constants})
-    for case in cases.tallied:
-        assert isinstance(case, grouping._ColumnCount), "COUNT(DISTINCT *) makes the product"
-        i = case.col
+    answer: dict = {**dict.fromkeys(cases.rows, pairs.rows), **cases.constants}
+    for res, var in cases.bound.items():
+        i = col[var]
         if i >= width:
-            if case.distinct:
-                n = kept.classes(i - width, aliases).count(kept, members)
-            else:
-                n = sum([kept.bound(i - width, m) for m in members])
-        elif case.distinct:
-            codes = [key_rows[m][i] for m in members]
-            n = len({aliases.get(c, c) for c in codes if c is not None})
+            answer[res] = sum([kept.bound(i - width, m) for m in members])
         else:
-            n = sum([kept.count(m) for m in members if key_rows[m][i] is not None])
-        answer[case.res] = n
+            answer[res] = sum([kept.count(m) for m in members if key_rows[m][i] is not None])
+    for res, var in cases.terms.items():
+        i = col[var]
+        if i >= width:
+            answer[res] = kept.classes(i - width, aliases).count(kept, members)
+        else:
+            codes = {key_rows[m][i] for m in members} - {None}
+            answer[res] = len({aliases.get(c, c) for c in codes})
     return answer
 
 

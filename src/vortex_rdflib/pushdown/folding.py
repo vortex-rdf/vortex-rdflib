@@ -12,11 +12,14 @@ from rdflib.plugins.sparql.evalutils import _eval
 from rdflib.plugins.sparql.parserutils import CompValue
 from rdflib.plugins.sparql.sparql import FrozenBindings
 from rdflib.term import Identifier, Literal, URIRef, Variable
+from vortex_rdf import U64Column
 
 from .. import filters, nodes
 from ..filters import compiler, exprs, values
 from ..settings import SETTINGS
 from ..terms import TermView, view_of
+from . import aliasing
+from .partition import Partition
 
 #: The aggregates folded over a group's values (:class:`_Fold`).
 _FOLDED = frozenset(
@@ -118,33 +121,39 @@ _NOT_NUMBER = _Marker("NOT_NUMBER")
 _NONE = _Marker("NONE")
 
 
-def _fold_groups(ctx, store, folds, fold_vars, groups, aliases) -> dict[Variable, list]:
-    """Each fold's aggregate (:class:`_Fold`) in each group, ``res`` to its
-    terms, ``None`` where it is unbound. A fold's argument is evaluated once
-    per distinct code of its variable (:func:`_arguments`); the codes are
-    decoded in batches, the terms rdflib's folds and the answers need last."""
-    answers: dict[Variable, list] = {}
-    column = {var: j for j, var in enumerate(fold_vars)}
-    for fold in folds:
-        j = column.get(fold.var)
-        seqs = [group.folded[j] if j is not None else [None] * group.rows for group in groups]
-        table, results = _arguments(ctx, store, fold, {c for seq in seqs for c in seq})
-        answer = answers[fold.res] = [None] * len(groups)
-        name = fold.agg.name
-        # MIN, MAX and SAMPLE answer a code, whose term is decoded below.
-        picked: list = []
-        for i, seq in enumerate(seqs):
-            if name in _SUMS:
-                if fold.distinct:
-                    seq = _distinct(seq, fold, aliases, results)
-                answer[i] = _sum([table[code] for code in seq], name == "Aggregate_Avg")
-            elif name == "Aggregate_Sample":
-                code = next((code for code in seq if code is not None), _NONE)
-                picked.append((i, code, None))
-            else:
-                picked.append((i, _extremum(seq, table, fold), seq))
-        _answer_picked(ctx, store, fold, picked, results, answer)
-    return answers
+def _reads_every_row(fold: _Fold) -> bool:
+    """Whether ``fold`` tells rows that hold the same code apart: a SUM or an
+    AVG that is not DISTINCT adds each up, where the others read a group's
+    codes once, in the order they are first seen."""
+    return fold.agg.name in _SUMS and not fold.distinct
+
+
+def _folded(ctx, store, fold: _Fold, groups: Partition, column: U64Column) -> list:
+    """The aggregate ``fold`` (:class:`_Fold`) of each of ``groups``, over
+    the codes its rows hold in ``column``: a term a group, ``None`` where it
+    is unbound. The fold's argument is evaluated once per distinct code
+    (:func:`_arguments`); the codes are decoded in batches, the terms
+    rdflib's folds and the answers need last."""
+    if fold.distinct:
+        groups, [column] = aliasing._distinct_terms(store, groups, [column])
+    seqs = groups.gather(column, range(groups.size))
+    table, results = _arguments(ctx, store, fold, {code for seq in seqs for code in seq})
+    answer: list = [None] * groups.size
+    name = fold.agg.name
+    # MIN, MAX and SAMPLE answer a code, whose term is decoded below.
+    picked: list = []
+    for i, seq in enumerate(seqs):
+        if name in _SUMS:
+            if fold.distinct:
+                seq = _distinct(seq, fold, {}, results)
+            answer[i] = _sum([table[code] for code in seq], name == "Aggregate_Avg")
+        elif name == "Aggregate_Sample":
+            code = next((code for code in seq if code is not None), _NONE)
+            picked.append((i, code, None))
+        else:
+            picked.append((i, _extremum(seq, table, fold), seq))
+    _answer_picked(ctx, store, fold, picked, results, answer)
+    return answer
 
 
 def _arguments(ctx, store, fold: _Fold, codes: set) -> tuple[dict, dict]:

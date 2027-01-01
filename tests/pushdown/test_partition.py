@@ -95,48 +95,84 @@ def test_distinct_rows(rows, keys, read):
     assert distinct.counts() == [held[key] for key in _groups(rows, keys)]
 
 
-def _weighed(batches) -> dict[tuple, int]:
-    """What :func:`partition.weighed` makes of ``batches``, lists of rows of
-    one width: each distinct row with its weight, none twice."""
+def _read(batches, every=False) -> tuple[list[tuple], list[int]]:
+    """The rows :func:`partition.held_rows` holds of ``batches``, lists of
+    rows of one width, and how many rows each stands for."""
     given = ((len(rows), _columns(rows, range(len(rows[0])))) for rows in batches)
-    rows, columns, weights = partition.weighed(given)
-    assert weights is not None
-    found = [column_codes(column) for column in (weights, *columns)]
-    held = {tuple(row): weight for weight, *row in zip(*found, strict=True)}
+    rows, columns, weights = partition.held_rows(given, every=every)
+    codes = [column_codes(column) for column in columns]
+    held = list(zip(*codes, strict=True)) if codes else [()] * rows
     assert len(held) == rows
-    return held
+    return held, [1] * rows if weights is None else column_codes(weights)
 
 
+@pytest.mark.parametrize("bound", [1, 64, 4096])
 @pytest.mark.parametrize("width", [0, 1, 3])
-def test_batches_are_weighed_as_their_rows(width):
-    """The distinct rows of every batch together, each with how many rows it
-    stands for, in the order they are first seen."""
+def test_a_stream_s_rows_keep_their_number_and_their_order(monkeypatch, width, bound):
+    """Each distinct row stands for as many rows as hold it, and comes where
+    it is first seen."""
+    monkeypatch.setattr(SETTINGS, "held_rows", bound)
     batches = [_rows(50, width, seed, unbound=True) for seed in range(20)]
     expected = Counter(row for rows in batches for row in rows)
-    found = _weighed(batches)
+    held, weights = _read(batches)
+    found: Counter = Counter()
+    for row, weight in zip(held, weights, strict=True):
+        found[row] += weight
     assert found == expected
     assert list(found) == list(expected)
+    if bound == 1:
+        assert len(held) <= 3 * len(expected)
 
 
-def test_no_batch_weighs_nothing():
-    assert partition.weighed(iter(())) == (0, [], None)
+def test_every_row_is_held_where_every_row_is_read(monkeypatch):
+    monkeypatch.setattr(SETTINGS, "held_rows", 1)
+    batches = [_rows(50, 2, seed, unbound=True) for seed in range(20)]
+    held, weights = _read(batches, every=True)
+    assert held == [row for rows in batches for row in rows]
+    assert set(weights) == {1}
 
 
-def test_a_stream_holds_its_distinct_rows_alone(monkeypatch):
-    """A stream's batches are weighed as they come: at no time are more rows
-    held than a few times the distinct ones, however long the stream, and
-    weighing them again as they gather costs a few passes over the stream."""
-    monkeypatch.setattr(SETTINGS, "chunk_max", 64)
+def test_no_batch_holds_no_row():
+    assert partition.held_rows(iter(()), every=False) == (0, [], None)
+
+
+def test_one_batch_is_held_as_it_is():
+    """A body held whole is grouped once: its columns are not reduced, nor
+    copied."""
+    rows = _rows(5000, 2, 7)
+    columns = _columns(rows, (0, 1))
+    held, [first, second], weights = partition.held_rows([(len(rows), columns)], every=False)
+    assert (held, weights) == (len(rows), None)
+    assert first is columns[0]
+    assert second is columns[1]
+
+
+def test_a_stream_holds_about_its_distinct_rows(monkeypatch):
+    """However long the stream, no more rows are held at a time than a few
+    times the distinct ones and one batch, and making the repeated ones one
+    reads each row a few times."""
+    monkeypatch.setattr(SETTINGS, "held_rows", 64)
     batches = [_rows(100, 3, seed) for seed in range(200)]
     distinct = len({row for rows in batches for row in rows})
-    held: list[int] = []
+    grouped: list[int] = []
     original = Partition.of
 
     def of(rows, keys, weights=None):
-        held.append(rows)
+        grouped.append(rows)
         return original(rows, keys, weights)
 
     monkeypatch.setattr(Partition, "of", of)
-    _weighed(batches)
-    assert max(held) <= max(100, 64, 2 * distinct) + distinct
-    assert sum(held) <= 3 * 100 * len(batches)
+    _read(batches)
+    assert max(grouped) <= max(64, 2 * distinct) + 100
+    assert sum(grouped) <= 3 * 100 * len(batches)
+
+
+def test_groups_are_merged_as_their_partition_says():
+    """Groups of a partition made one: their rows, weights kept, in one
+    group."""
+    groups, _ = Partition.of(5, [U64Column([7, 8, 9, 7, 9])], U64Column([1, 2, 3, 4, 5]))
+    into, _ = Partition.of(3, [U64Column([1, 2, 1])])
+    merged = groups.merged(into)
+    assert merged.size == 2
+    assert merged.counts() == [13, 2]
+    assert merged.gather(U64Column([10, 11, 12, 13, 14]), [0, 1]) == [[10, 12, 13, 14], [11]]
