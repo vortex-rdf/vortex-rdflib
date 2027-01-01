@@ -8,12 +8,12 @@ dictionary, and nothing is remembered between calls. vortex-rdf answers each
 code passed, failed or undecided; the undecided ones go on to the Python
 routes (:func:`filters.evaluate_column`).
 
-Where the binding has ``TermDict.filter_codes_all`` (vortex-rdf 0.17), a
-variable's ``filter_codes`` predicates that read the same codes
-(:attr:`FilterCodes.partition`) are decided together, in one call that reads
-each code once (:class:`AllOf`): a code passes when every predicate passes it,
-fails when one fails it, and is otherwise left undecided, for every
-predicate's Python routes. That is what the calls one after another answer.
+A variable's predicates that read the same codes
+(:attr:`FilterCodes.partition`) are decided together, by one
+``TermDict.filter_codes_all`` call that reads each code once (:class:`AllOf`):
+a code passes when every predicate passes it, fails when one fails it, and is
+otherwise left undecided, for every predicate's Python routes. That is what
+the calls one after another answer.
 
 Three kinds of decision never reach ``filter_codes``: a test of the term's
 kind alone is decided by the kinds it holds for (:class:`Kinds`), each code
@@ -46,10 +46,9 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import ClassVar, NamedTuple
 
-import vortex_rdf
 from rdflib.plugins.sparql.parserutils import CompValue
 from rdflib.term import Literal, URIRef
-from vortex_rdf import U64Column
+from vortex_rdf import TermPredicate, U64Column
 
 from .. import boundary, trace
 from ..nodes import field, term_class, var_like
@@ -65,11 +64,6 @@ from ..terms import (
 )
 from . import values
 from .values import NUMERIC_TYPES, RDF_NIL
-
-#: vortex-rdf's ``TermPredicate`` (0.17, vortex-rdf/vortex-rdf#227), which
-#: ``TermDict.filter_codes_all`` takes; ``None`` on a binding without it, where
-#: each predicate is its own ``filter_codes`` call.
-TERM_PREDICATE = getattr(vortex_rdf, "TermPredicate", None)
 
 
 class FilterCodes(NamedTuple):
@@ -122,8 +116,8 @@ class AllOf:
     reads its codes again."""
 
     shapes: tuple[FilterCodes, ...]
-    #: Each shape's ``TermPredicate`` (:func:`term_predicate`), in order.
-    predicates: tuple
+    #: Each shape's predicate (:func:`term_predicate`), in order.
+    predicates: tuple[TermPredicate, ...]
     #: Its name in the query trace.
     kind: ClassVar[str] = "all"
 
@@ -148,26 +142,18 @@ class AllOf:
         return {"kind": self.kind, "kinds": [shape.kind for shape in self.shapes]}
 
 
-def term_predicate(shape: FilterCodes):
-    """``shape`` as vortex-rdf's ``TermPredicate``, or ``None`` where the
-    binding has none or refuses its argument. ``TermPredicate`` raises the
-    ``ValueError`` that ``filter_codes`` would raise, so a shape it refuses
-    is a call of its own, which leaves every candidate to the Python routes
+def term_predicate(shape: FilterCodes) -> TermPredicate | None:
+    """``shape`` as vortex-rdf's ``TermPredicate``, or ``None`` where it
+    refuses the shape's argument. It raises the ``ValueError`` that
+    ``filter_codes`` would raise, so a shape it refuses is a call of its own,
+    which leaves every candidate to the Python routes
     (:func:`_filter_codes`)."""
-    if TERM_PREDICATE is None:
-        return None
     try:
-        return TERM_PREDICATE(
+        return TermPredicate(
             shape.kind, shape.arg, flags=shape.flags, case=shape.case, as_str=shape.as_str
         )
     except ValueError:
         return None
-
-
-def decides_together(store) -> bool:
-    """Whether the store's dictionary decides predicates together
-    (``filter_codes_all``, :class:`AllOf`)."""
-    return TERM_PREDICATE is not None and hasattr(boundary.term_dict(store), "filter_codes_all")
 
 
 @dataclass(frozen=True, slots=True)

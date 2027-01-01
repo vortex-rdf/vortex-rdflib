@@ -10,7 +10,7 @@ import sys
 import weakref
 
 import pytest
-from rdflib import Variable
+from rdflib import Graph, Variable
 from tests.join_corpus import (
     _PREFIX,
     CHAIN,
@@ -21,11 +21,12 @@ from tests.join_corpus import (
     _fields,
     _traced_both_ways,
 )
-from tests.support import both_ways, native_spy, run, trace_events
-from vortex_rdf import CancelToken
+from tests.support import both_ways, native_spy, run, store_file, trace_events
 
 import vortex_rdflib.pushdown as pd
 from vortex_rdflib import (
+    CancelToken,
+    VortexRdflibStore,
     cancel_scope,
     register_sparql_pushdown,
 )
@@ -194,7 +195,7 @@ def test_a_probe_step_over_budget_discards_its_rows(file_graph, monkeypatch, cap
     monkeypatch.setattr(SETTINGS, "probe_fanout", 0)
     monkeypatch.setattr(SETTINGS, "probe_batch", 3)
     monkeypatch.setattr(OpenFile, "point_lookup", lambda opened, n3: True)
-    monkeypatch.setattr(SETTINGS, "cheap_batch_min", 1)
+    monkeypatch.setattr(SETTINGS, "batch_every_probe", True)
     watched = _WatchedBatches(file_graph.store._opened().native)
     file_graph.store._union_has_repeats()  # the file's one-time bookkeeping is not a query's cost
     file_graph.store._opened().native = watched
@@ -320,7 +321,7 @@ def test_probe_batches_name_their_lookahead(file_graph, monkeypatch):
     of an EXISTS, each binding only its object (a join keep-scans instead).
     The planning counts name none either."""
     monkeypatch.setattr(SETTINGS, "probe_fanout", 0)
-    monkeypatch.setattr(SETTINGS, "cheap_batch_min", 1)
+    monkeypatch.setattr(SETTINGS, "batch_every_probe", True)
     register_sparql_pushdown()
     spy = native_spy(file_graph)
     scans = min(os.cpu_count() or 1, 8)
@@ -341,3 +342,26 @@ def test_probe_batches_name_their_lookahead(file_graph, monkeypatch):
             if name.endswith("_many")
         ]
         assert batches == expected, sparql
+
+
+def test_scanning_counts_go_a_few_to_a_call(tmp_path, monkeypatch):
+    """A native call that has begun runs to its end, so the existence counts
+    that each scan a store without an index go ``SETTINGS.scan_batch`` to a
+    call, which is all a cancelled query waits for. Their answers stay with
+    their rows: of eleven picked keys, every other one is referenced."""
+    lines = [f"<{EX}c> <{EX}pick> <{EX}k{i:02d}> .\n" for i in range(11)]
+    lines += [f"<{EX}f{i}> <{EX}ref> <{EX}k{i:02d}> .\n" for i in range(0, 11, 2)]
+    graph = Graph(store=VortexRdflibStore(store_file(tmp_path, lines)))
+    monkeypatch.setattr(SETTINGS, "probe_fanout", 0)
+    monkeypatch.setattr(SETTINGS, "scan_batch", 4)
+    register_sparql_pushdown()
+    spy = native_spy(graph)
+    sparql = _PREFIX + "SELECT ?k WHERE { :c :pick ?k FILTER EXISTS { ?f :ref ?k } }"
+    with_pushdown, without_pushdown = both_ways(graph, sparql)
+    assert with_pushdown == without_pushdown and len(with_pushdown) == 6
+    sent = [
+        len(args[0])
+        for name, args in zip(spy.names(), spy.args, strict=True)
+        if name == "count_quads_many"
+    ]
+    assert sent == [4, 4, 3]

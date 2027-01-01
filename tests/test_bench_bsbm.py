@@ -10,10 +10,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
 
 import pytest
-import vortex_rdf
 from bench.bsbm import cli, compare, execute, record_native, replay_native, run_stream, streams
 from tests.bsbm_tiny import tiny_streams, write_tiny_bsbm
 
@@ -643,15 +641,11 @@ def test_the_int_positions_of_a_keep_survive_the_json_trace():
     assert replay_native.decode_value(wire) == call
 
 
-#: vortex-rdf 0.17's TermPredicate (vortex-rdf/vortex-rdf#227), which this
-#: package's 0.16 types do not know.
-TermPredicate: Any = getattr(vortex_rdf, "TermPredicate", None)
-
-
-@pytest.mark.skipif(TermPredicate is None, reason="vortex-rdf 0.17's TermPredicate")
 def test_the_predicates_of_a_filter_codes_all_call_survive_the_json_trace():
     """filter_codes_all's predicates are recorded by the arguments they keep
     readable, and built again from them."""
+    from vortex_rdf import TermPredicate
+
     predicate = TermPredicate("regex", "^a", flags="i", case="lower", as_str=True)
     wire = json.loads(json.dumps(record_native.encode_value([(predicate,)])))
     fields = {"kind": "regex", "arg": "^a", "flags": "i", "case": "lower", "as_str": True}
@@ -660,18 +654,10 @@ def test_the_predicates_of_a_filter_codes_all_call_survive_the_json_trace():
     assert isinstance(built, TermPredicate) and repr(built) == repr(predicate)
 
 
-def test_a_predicate_the_installed_api_cannot_build_stays_json(monkeypatch):
-    """A recorded TermPredicate that the installed vortex-rdf lacks, or
-    refuses, is passed on as recorded: the call then fails and is counted."""
+def test_a_predicate_the_installed_api_refuses_stays_json():
+    """A recorded TermPredicate that the installed vortex-rdf refuses is
+    passed on as recorded: the call then fails and is counted."""
     wire = {"predicate": {"kind": "bogus", "arg": "x", "flags": "", "case": None, "as_str": False}}
-
-    class _Refusing:
-        def __init__(self, *args, **kwargs):
-            raise ValueError("refused")
-
-    monkeypatch.setattr(vortex_rdf, "TermPredicate", _Refusing, raising=False)
-    assert replay_native.decode_value(wire) == wire
-    monkeypatch.delattr(vortex_rdf, "TermPredicate")
     assert replay_native.decode_value(wire) == wire
 
 
@@ -807,17 +793,13 @@ def test_a_query_that_raises_is_recorded_up_to_the_raise(tmp_path, tiny_store, m
     assert f"({len(measured)} raised)" in capsys.readouterr().err
 
 
-def test_recording_drops_the_cancel_token(tmp_path, tiny_store, monkeypatch):
-    """A token is a per-query control, not native work: the trace records the
-    other keywords of the call and replays without it."""
-    from vortex_rdf import CancelToken
-
-    def native_calls_with_a_token(graph, text, **kwargs):
+def test_recording_keeps_the_keywords_of_a_call(tmp_path, tiny_store, monkeypatch):
+    def native_calls(graph, text, **kwargs):
         native = graph.store._opened().native  # through the proxy once the measured stream runs
-        native.count_quads(limit=3, cancel=CancelToken())
-        list(native.match_codes_many([(None, None, None, None)], lookahead=2, cancel=CancelToken()))
+        native.count_quads(limit=3)
+        list(native.match_codes_many([(None, None, None, None)], lookahead=2))
 
-    monkeypatch.setattr(record_native, "run_instance", native_calls_with_a_token)
+    monkeypatch.setattr(record_native, "run_instance", native_calls)
     warmup, measured = tiny_streams(1, 1)
     trace = tmp_path / "trace.jsonl"
     record_native.record(str(tiny_store), False, warmup, measured, str(trace))

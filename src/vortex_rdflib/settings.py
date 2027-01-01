@@ -128,16 +128,6 @@ def _scan_lookahead() -> int:
     return min(os.cpu_count() or 1, 8)
 
 
-def _native_counts_keeps() -> bool:
-    """Whether the native layer counts a pattern narrowed by a keep in about
-    the time it counts the pattern: vortex-rdf 0.17 and later
-    (:attr:`Settings.kept_counts`)."""
-    import vortex_rdf
-
-    major, minor = (int(part) for part in vortex_rdf.__version__.split(".")[:2])
-    return (major, minor) >= (0, 17)
-
-
 @dataclass(slots=True)
 class Settings:
     """What the pushdown decides by. See the module docstring for when the
@@ -163,13 +153,6 @@ class Settings:
     #: orders them by their bound positions alone and probes every connected
     #: step, as rdflib's nested loop does: an ablation).
     count_order: bool = True
-    #: Those counts are narrowed by each pattern's native keep where a bound
-    #: subject's rows or a ``secondary-by-copy`` run settle it
-    #: (:func:`~vortex_rdflib.pushdown.matching._counts_keep`): on vortex-rdf
-    #: 0.17 and later, which counts a keep through such a run in under 0.4 ms
-    #: on a 4M-row predicate. On 0.16 a keep cost a pass over the pattern's
-    #: rows.
-    kept_counts: bool = field(default_factory=_native_counts_keeps)
     #: After every join step the relation's codes are decoded to spellings and
     #: encoded again (``VORTEX_RDF_DECODE_EACH_STEP=1``: the term round trip a
     #: term-space evaluator pays, an ablation).
@@ -205,29 +188,22 @@ class Settings:
 
     #: Probes per native batch call: bounds the columns one batch holds.
     probe_batch: int = 4096
-    #: A batch call (``count_quads_many``/``match_codes_many``) pays a fixed
-    #: cost of native task scheduling before its probes run concurrently.
-    #: That pays off for probes that scan the store, and for point lookups
-    #: that read their rows by reference (``OpenFile.reads_by_reference``:
-    #: through a ``secondary-by-reference`` index, which reads each row from
-    #: the base at its id), which batch as scans do. It does not for a
-    #: handful of cheap point lookups that read rows — a bound subject's, a
-    #: ``secondary-by-copy`` run's for a match or a count a keep narrows —
-    #: which plain calls in a loop answer in less time than the batch costs
-    #: while the file is in the page cache. Those are batched on a
-    #: file-backed store from this many on, where overlapping their reads
-    #: wins when it is not.
-    cheap_batch_min: int = 256
-    #: In memory, cheap point lookups are never batched (``None``): a loop
-    #: of them takes less time than a batch at any count.
-    memory_cheap_batch_min: int | None = None
-    #: A count that an index answers from its run alone — a
-    #: ``secondary-by-copy`` run's length, or a run's by reference where the
-    #: count binds predicate or object alone — reads no row a batch could
-    #: overlap, so it is never batched (``None``), on a file or in memory.
-    #: On vortex-rdf 0.17 a loop of them takes 0.3–0.8 of a batch's time at
-    #: 8 to 1,000 probes, with the file in the page cache or not.
-    index_count_batch_min: int | None = None
+    #: Every probe step goes through batch calls, a lone probe too
+    #: (``VORTEX_RDF_PROBE_BATCH``, an ablation). A batch call
+    #: (``count_quads_many``/``match_codes_many``) pays a fixed cost of
+    #: native task scheduling before its probes run concurrently. By default
+    #: only probes that repay it are batched: those that scan the store, and
+    #: point lookups that read their rows by reference
+    #: (``OpenFile.reads_by_reference``: through a ``secondary-by-reference``
+    #: index, which reads each row from the base at its id).
+    batch_every_probe: bool = False
+    #: Other point lookups — a bound subject's, a ``secondary-by-copy`` run's,
+    #: a count an index answers from its run's length — run one by one: while
+    #: the file is in the page cache, a loop of them takes no longer than a
+    #: batch at any count, and much less for a few. On a file-backed store
+    #: this many run before the first look at whether one had to wait for the
+    #: disk. If so, the rest go in a batch, which overlaps their reads.
+    first_lookups: int = 4
     #: Scanning probes batch from two on a file-backed store, whose scans
     #: overlap their reads.
     scan_batch_min: int = 2
@@ -239,6 +215,11 @@ class Settings:
     #: probes ahead of the caller's pulls. A batch of point lookups, by
     #: reference too, names none and runs under the binding's default.
     scan_lookahead: int = field(default_factory=_scan_lookahead)
+    #: Scanning counts per native call. Each may read the whole store, and a
+    #: call that has begun runs to its end, so this bounds what a cancelled
+    #: query still waits for. Larger calls gain nothing, and calls of 64 take
+    #: a tenth longer from a file.
+    scan_batch: int = 128
 
     #: Rows are read and decoded in slices that grow geometrically, from
     #: ``chunk_start`` rows by four times up to ``chunk_max``: the first keeps
@@ -251,25 +232,17 @@ class Settings:
     #: (one ``join_indices`` over the key column per group); past it, one
     #: pass over the distinct (key, value) pairs.
     native_groups_max: int = 64
-    #: The most rows ``VortexRdflibStore.triples`` reads as one match: a
-    #: pattern that matches more is read through ``match_code_chunks`` in
-    #: chunks of at most this many rows, so a scan of a large store holds one
-    #: chunk of codes, not its whole match. The match asks for one row more
-    #: than this. On a store held in memory with no index, a vortex-rdf match
-    #: runs 1.3 to 2.4 times slower under a limit below the store's row count
-    #: that its matches don't reach (vortex-rdf/vortex-rdf#247). Larger such
-    #: stores pay that already; a smaller size would slow ``triples()`` on
-    #: those of up to 65,536 rows too.
-    triples_chunk_rows: int = 65_536
-    #: The most rows a read of spellings (a store without term codes, or the
-    #: code path off) takes from vortex-rdf at a time. ``match_column_chunks``
-    #: hands a chunk over as one Python list of strings per column, all alive
-    #: until the chunk's last row is read, beside the terms built from them,
-    #: so a chunk of spellings weighs many times a chunk of codes and is kept
-    #: smaller: a full read peaks at a third or less of what chunks of
-    #: ``triples_chunk_rows`` rows hold, for 5% more instructions, as each
-    #: chunk builds its terms anew.
-    spelling_chunk_rows: int = 16_384
+    #: The most rows ``VortexRdflibStore.triples`` takes from vortex-rdf at a
+    #: time. Codes: a pattern of up to this many is read as one match, and a
+    #: larger one, which the match finds out by asking for one row more,
+    #: through ``match_code_chunks``. Spellings (a store without term codes,
+    #: or the code path off): every pattern is read through
+    #: ``match_column_chunks``, which hands a chunk over as one Python list of
+    #: strings per column, all alive until its last row is read. So a scan of
+    #: a large store holds one chunk, not its whole match, and a consumer
+    #: that stops early reads no further than the chunk it is in. A full read
+    #: takes as long with chunks of 65,536 rows.
+    triples_chunk_rows: int = 16_384
 
 
 #: The settings every module reads.
@@ -336,9 +309,7 @@ def apply_switches(target: Settings | None = None) -> None:
         target.chunk_start = target.chunk_max = decode_chunk
     if probe_batch is not None:  # this many probes a call, every step batched
         target.probe_batch = probe_batch
-        target.cheap_batch_min = target.memory_cheap_batch_min = 1
-        target.index_count_batch_min = 1
-        target.scan_batch_min = target.memory_scan_batch_min = 1
+        target.batch_every_probe = True
 
 
 def in_memory_by_default() -> bool:

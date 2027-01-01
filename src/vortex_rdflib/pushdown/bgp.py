@@ -49,7 +49,7 @@ def _solve_pattern(ctx, store, triple, scope, var_preds, limit) -> tuple[Relatio
     the match does not take, as a relation."""
     shape = _trace_pattern_start(ctx, 0, triple)
     pat = matching.resolve(ctx, store, triple, scope, var_preds, index=0)
-    if not matching._limit_reaches_match(store, pat, pat.deferred):
+    if not matching._limit_reaches_match(pat):
         limit = None
     stats = _BgpStats()
     stats.initial_calls, stats.native_ns = matching._match_resolved_pattern(store, pat, limit=limit)

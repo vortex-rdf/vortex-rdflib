@@ -15,9 +15,11 @@ from rdflib import Dataset, URIRef, Variable
 from rdflib.plugins.sparql.sparql import FrozenBindings
 from tests import oracle
 from tests.support import CTX, captured_trace
-from vortex_rdf import Cancelled, CancelToken, serialize_rdf
+from vortex_rdf import serialize_rdf
 
 from vortex_rdflib import (
+    Cancelled,
+    CancelToken,
     VortexRdflibStore,
     query_scope,
     register_sparql_pushdown,

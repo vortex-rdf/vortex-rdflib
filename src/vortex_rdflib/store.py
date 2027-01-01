@@ -33,15 +33,15 @@ def _term_debug(t):
 
 def _string_chunks(native: boundary.NativeHandle, pattern: tuple, columns: tuple[str, ...]):
     """The match of the quad pattern ``pattern`` as spellings, in chunks of at
-    most ``SETTINGS.spelling_chunk_rows`` rows: per chunk, one list of
+    most ``SETTINGS.triples_chunk_rows`` rows: per chunk, one list of
     N-Triples strings per name in ``columns`` (vortex-rdf's
     ``match_column_chunks``). A read holds about one chunk's terms; its
     callers walk a chunk's rows with ``zip``, which hands out the next row in
     the same tuple when the caller has let the last one go. ``native`` is
-    the store's handle through the boundary, which races the query's token
-    on the call and on every chunk."""
+    the store's handle through the boundary, which checks the query's token
+    before the call and before every chunk."""
     return native.match_column_chunks(
-        *pattern, columns=columns, batch_rows=SETTINGS.spelling_chunk_rows
+        *pattern, columns=columns, batch_rows=SETTINGS.triples_chunk_rows
     )
 
 
@@ -309,11 +309,9 @@ class VortexRdflibStore(Store):
         first of 64 rows, so a consumer that stops early decodes only the
         slices, and pulls only the chunks, it reached. The query's cancel
         token (``cancel.cancel_scope``) is read once, when the iteration
-        starts, and the native boundary (:mod:`.boundary`) applies it: a
-        one-shot native match or count races it where the token can stop
-        that call — a scan of a file-backed store — and checks it before the
-        call otherwise, and every pull of a chunk races it, the string
-        fallback's (``match_column_chunks``) included.
+        starts, and the native boundary (:mod:`.boundary`) checks it before
+        every native call and every chunk pulled, the string fallback's
+        (``match_column_chunks``) included.
 
         Each term it yields is one object per code for the whole call, and on
         the string fallback one object per spelling within a chunk and across
@@ -457,10 +455,10 @@ class VortexRdflibStore(Store):
         """The rows of a quad pattern in the graph named ``g_n3`` as
         spellings — a layout without codes, or the code path off — from
         ``chunks``, the pattern's string columns (:func:`_string_chunks`),
-        ``SETTINGS.spelling_chunk_rows`` rows a chunk at most, so a read holds
+        ``SETTINGS.triples_chunk_rows`` rows a chunk at most, so a read holds
         about one chunk and a consumer that stops early stops the read; the
-        boundary races the query's token on the call and on every chunk. A
-        chunk holds the columns ``s``, ``p``, ``o``, and ``g`` unless
+        boundary checks the query's token before the call and before every
+        chunk. A chunk holds the columns ``s``, ``p``, ``o``, and ``g`` unless
         ``g_n3`` names the one graph. Each term is built once per distinct
         spelling of a chunk: the memo starts over every chunk, so it never
         holds more than a chunk's terms, and keeps the last row's, so a
@@ -512,8 +510,8 @@ class VortexRdflibStore(Store):
         The match is asked for one row more than ``SETTINGS.triples_chunk_rows``: one
         that holds at most that many is the whole pattern, and a full one is
         dropped before the chunks are read. ``native`` is the store's handle
-        through the boundary (:mod:`.boundary`), which gives each call the
-        query's token as its policy says.
+        through the boundary (:mod:`.boundary`), which checks the query's
+        token before each call and each chunk.
         """
         chunk_rows = SETTINGS.triples_chunk_rows
         cols = native.match_codes(*pattern, limit=chunk_rows + 1)

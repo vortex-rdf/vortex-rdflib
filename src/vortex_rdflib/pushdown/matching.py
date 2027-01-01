@@ -127,11 +127,9 @@ def _count_pattern(store, pat: Pattern, counts: dict, limit: int | None = None) 
     reaches it is a lower bound, which is never memoized as the count. An
     answer is :func:`_exact_count`'s.
 
-    With ``SETTINGS.kept_counts`` (vortex-rdf 0.17 on) a pattern's native
-    keep narrows the count where :func:`_counts_keep` says, memoized under
-    the pattern and its keep (:func:`_pattern_key`). Elsewhere, and without
-    it, the quad pattern is counted alone: on vortex-rdf 0.16 a keep costs a
-    pass over the selected rows, more than an estimate is worth.
+    A pattern's native keep narrows the count where :func:`_counts_keep`
+    says, memoized under the pattern and its keep (:func:`_pattern_key`).
+    Elsewhere the quad pattern is counted alone.
 
     With ``SETTINGS.count_order`` off (``VORTEX_RDF_COUNT_ORDER=0``) nothing
     is counted: the answer is the pattern's static estimate.
@@ -140,7 +138,7 @@ def _count_pattern(store, pat: Pattern, counts: dict, limit: int | None = None) 
         return 0
     if not SETTINGS.count_order:
         return _static_estimate(pat)
-    kept = bool(pat.nkeep) and SETTINGS.kept_counts and _counts_keep(store, pat)
+    kept = bool(pat.nkeep) and _counts_keep(store, pat)
     key = _pattern_key(pat) if kept else pat.n3
     n = counts.get(key)
     if n is None:
@@ -243,23 +241,19 @@ def _match_resolved_pattern(store, pat: Pattern, memo=None, limit=None) -> tuple
     return calls, then()
 
 
-def _limit_reaches_match(store, pat: Pattern, residual) -> bool:
+def _limit_reaches_match(pat: Pattern) -> bool:
     """Whether a single pattern's rows are its native match's rows one for
     one, in the match's own order — so a LIMIT may stop the match itself.
 
-    Nothing may be left to drop in Python (a residual conjunct, a repeated
-    variable's equality). The native layer windows a match in the order the
-    whole match comes in, which is the order rdflib sees through
-    ``triples()``: a secondary index's own order for a pattern a by-copy
-    index serves, else base order. A keep on a store with a secondary index
-    is the exception: vortex-rdf 0.16 can window such a match in another
-    order than the whole of it (a by-copy index, in memory), so its match
-    is read whole. A ``distinct`` pattern's rows are its match's made a
-    set, so a limit on the match would cut short the rows it keeps.
+    Nothing may be left to drop in Python (a deferred conjunct, a repeated
+    variable's equality). The native layer windows a match, a kept one too,
+    in the order the whole match comes in, which is the order rdflib sees
+    through ``triples()``: a secondary index's own order for a pattern a
+    by-copy index serves, else base order. A ``distinct`` pattern's rows are
+    its match's made a set, so a limit on the match would cut short the rows
+    it keeps.
     """
-    if residual or pat.distinct or pat.repeats:
-        return False
-    return not pat.nkeep or not store._opened().indexes
+    return not (pat.deferred or pat.distinct or pat.repeats)
 
 
 def _pattern_terms(ctx, store, s, p, o, scope, index: int | None = None) -> Pattern:

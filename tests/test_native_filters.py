@@ -23,8 +23,6 @@ from tests.support import (
     file_codes,
     filter_expr,
     kind_ranges,
-    predicates_one_by_one,
-    predicates_together,
     run,
     typed,
 )
@@ -666,6 +664,13 @@ def _conjuncts(conjunction: list[str]) -> list:
     return [filters._compile_conjunct(filter_expr(e), (V,), {}, CTX) for e in conjunction]
 
 
+def _passing_each(store, conjuncts: list, codes: set) -> set:
+    """The codes that pass every conjunct, each evaluated alone."""
+    return set.intersection(
+        *(filters.evaluate_column(store, [conjunct], set(codes)) for conjunct in conjuncts)
+    )
+
+
 @pytest.mark.parametrize(
     ("conjunction", "batches", "calls"),
     TOGETHER,
@@ -681,13 +686,10 @@ def test_predicates_decided_together_answer_as_one_by_one(
     Python routes."""
     conjuncts = _conjuncts(conjunction)
     codes = _all_codes(spelling_store)
+    one_by_one = _passing_each(spelling_store, conjuncts, codes)
+    assert one_by_one
     recording = RecordingTermDict(file_codes(spelling_store).term_dict)
     monkeypatch.setattr(file_codes(spelling_store), "term_dict", recording)
-    predicates_one_by_one(monkeypatch)
-    one_by_one = filters.evaluate_column(spelling_store, conjuncts, set(codes))
-    assert one_by_one and recording.batches == []
-    recording.calls.clear()
-    predicates_together(monkeypatch)
     assert filters.evaluate_column(spelling_store, conjuncts, set(codes)) == one_by_one
     assert [[kind for kind, _, _ in batch] for batch, _ in recording.batches] == batches
     assert [kind for kind, _, _, _ in recording.calls] == calls
@@ -697,18 +699,15 @@ def test_predicates_decided_together_answer_as_one_by_one(
         assert sent == sorted(set(sent)) and {ranges.kind_of(code) for code in sent} <= read
 
 
-@pytest.mark.skipif(native.TERM_PREDICATE is None, reason="vortex-rdf 0.17's TermPredicate")
 def test_a_predicate_vortex_rdf_refuses_is_decided_alone(spelling_store, monkeypatch):
     """TermPredicate refuses what filter_codes refuses: that predicate is its
     own call, every candidate of which goes to the Python routes, and the
     others are still one call."""
     conjuncts = _conjuncts(['?v < "1e400"^^xsd:double', "?v > 4", "?v < 6"])
     codes = _all_codes(spelling_store)
-    predicates_one_by_one(monkeypatch)
-    one_by_one = filters.evaluate_column(spelling_store, conjuncts, set(codes))
+    one_by_one = _passing_each(spelling_store, conjuncts, codes)
     recording = RecordingTermDict(file_codes(spelling_store).term_dict)
     monkeypatch.setattr(file_codes(spelling_store), "term_dict", recording)
-    predicates_together(monkeypatch)
     assert filters.evaluate_column(spelling_store, conjuncts, set(codes)) == one_by_one
     assert [[kind for kind, _, _ in batch] for batch, _ in recording.batches] == [
         ["num_gt", "num_lt"]
@@ -729,15 +728,14 @@ def test_a_predicate_vortex_rdf_refuses_is_decided_alone(spelling_store, monkeyp
     ids=["literals", "num_ne", "as_str"],
 )
 def test_a_code_that_is_no_term_is_left_undecided_by_predicates_decided_together(
-    spelling_store, monkeypatch, shapes
+    spelling_store, shapes
 ):
     """As under each shape alone: the codes of no term go to the Python
     routes, and the verdicts on the terms are what they are without them."""
     dictionary = file_codes(spelling_store).term_dict
     not_terms = {0, len(dictionary), len(dictionary) + 7, -1}
-    monkeypatch.setattr(file_codes(spelling_store), "term_dict", RecordingTermDict(dictionary))
-    predicates_together(monkeypatch)
-    together = native.AllOf(shapes, tuple(native.term_predicate(shape) for shape in shapes))
+    predicates = [native.term_predicate(shape) for shape in shapes]
+    together = native.AllOf(shapes, tuple(p for p in predicates if p is not None))
     codes = _all_codes(spelling_store)
     passed, undecided = _decide(spelling_store, together, codes)
     passed_with, undecided_with = _decide(spelling_store, together, codes | not_terms)

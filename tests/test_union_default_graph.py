@@ -84,7 +84,6 @@ def test_the_union_holds_each_triple_once(
         # budget: the runs of one triple cross chunk boundaries.
         for name in (
             "triples_chunk_rows",
-            "spelling_chunk_rows",
             "piece_rows",
             "pair_budget",
             "chunk_start",

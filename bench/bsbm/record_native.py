@@ -12,8 +12,7 @@ vortex-rdf build, separating native time from Python time.
 
 Not recorded: operations on the ``U64Column`` results the proxies return
 (``join_indices``, ``take``, ``distinct``, ``value_counts``), ``len()`` on the
-proxies, calls that raise (a call is logged once it has returned) and the
-``cancel`` token of a call, a per-query control rather than native work.
+proxies, and calls that raise (a call is logged once it has returned).
 """
 
 import argparse
@@ -43,10 +42,9 @@ def encode_value(value):
         return [encode_value(v) for v in value]
     if isinstance(value, dict):
         return {k: encode_value(v) for k, v in value.items()}
-    predicate = getattr(vortex_rdf, "TermPredicate", None)
-    if predicate is not None and isinstance(value, predicate):
-        # filter_codes_all's predicates (vortex-rdf 0.17), by the arguments
-        # they keep readable to be built again.
+    if isinstance(value, vortex_rdf.TermPredicate):
+        # filter_codes_all's predicates, by the arguments they keep readable
+        # to be built again.
         return {"predicate": {field: getattr(value, field) for field in PREDICATE_FIELDS}}
     try:
         return {"codes": memoryview(value).cast("Q").tolist()}
@@ -61,8 +59,7 @@ class _Sink:
 
     def add(self, obj, method, args, kwargs, ns) -> None:
         if self.on:
-            recorded = {key: value for key, value in kwargs.items() if key != "cancel"}
-            self.calls.append([obj, method, encode_value(list(args)), encode_value(recorded), ns])
+            self.calls.append([obj, method, encode_value(list(args)), encode_value(kwargs), ns])
 
 
 class _Recorder:

@@ -1,4 +1,4 @@
-"""The vortex-rdf 0.16 API this package relies on, pinned where it relies on
+"""The vortex-rdf 0.17 API this package relies on, pinned where it relies on
 it. A failure here means the installed vortex-rdf differs from that API."""
 
 import ctypes
@@ -6,8 +6,7 @@ from typing import Any
 
 import pytest
 import vortex_rdf
-from tests.support import conjunction
-from vortex_rdf import TermDict, U64Column, VortexRdfStore, serialize_rdf
+from vortex_rdf import TermDict, TermPredicate, U64Column, VortexRdfStore, serialize_rdf
 
 XSD = "http://www.w3.org/2001/XMLSchema#"
 
@@ -82,13 +81,13 @@ def _address(column: U64Column) -> int:
         ctypes.pythonapi.PyBuffer_Release(ctypes.byref(view))
 
 
-def test_version_is_0_16():
-    assert vortex_rdf.__version__.split(".")[:2] == ["0", "16"]
+def test_version_is_0_17():
+    assert vortex_rdf.__version__.split(".")[:2] == ["0", "17"]
 
 
-#: The 0.16 names, and the members of each that the batch, chunk, cancel,
-#: join and union code of this package calls.
-_SURFACE_0_16 = {
+#: The 0.17 names, and the members of each that the batch, chunk, join,
+#: union and FILTER code of this package calls.
+_SURFACE_0_17 = {
     "VortexRdfStore": (
         "ABSENT",
         "match_codes_many",
@@ -96,23 +95,22 @@ _SURFACE_0_16 = {
         "match_code_chunks",
         "match_column_chunks",
     ),
+    "TermDict": ("filter_codes", "filter_codes_all"),
+    "TermPredicate": ("kind", "arg", "flags", "case", "as_str"),
     "ColumnChunks": ("__iter__", "__next__"),
     "ProbeAnswers": ("__iter__", "__next__", "__len__"),
     "CodeChunks": ("__iter__", "__next__", "columns", "batch_rows"),
-    "CancelToken": ("cancel", "cancelled"),
     "U64Column": ("slice", "take", "run_starts", "join_count", "join_indices", "groups"),
     "CodeGroups": ("__len__", "count", "join", "gather"),
     "JoinTooLarge": ("pairs",),
-    "Cancelled": (),
 }
 
 
-def test_surface_is_0_16():
-    for name, members in _SURFACE_0_16.items():
+def test_surface_is_0_17():
+    for name, members in _SURFACE_0_17.items():
         assert hasattr(vortex_rdf, name), name
         for member in members:
             assert hasattr(getattr(vortex_rdf, name), member), f"{name}.{member}"
-    assert issubclass(vortex_rdf.Cancelled, vortex_rdf.VortexRdfError)
     assert issubclass(vortex_rdf.JoinTooLarge, vortex_rdf.VortexRdfError)
 
 
@@ -171,16 +169,6 @@ def test_string_kinds(contract_store, kind, arg, options, text, expected):
         assert (code in set(_codes(passed))) is expected
 
 
-#: vortex-rdf 0.17's filter_codes_all and its TermPredicate
-#: (vortex-rdf/vortex-rdf#227), which vortex-rdflib calls where the binding
-#: has them; this package's 0.16 types know neither.
-_DECIDES_TOGETHER = pytest.mark.skipif(
-    not hasattr(TermDict, "filter_codes_all"), reason="vortex-rdf 0.17's filter_codes_all"
-)
-TermPredicate: Any = getattr(vortex_rdf, "TermPredicate", None)
-
-
-@_DECIDES_TOGETHER
 @pytest.mark.parametrize(
     "predicates",
     [
@@ -199,13 +187,17 @@ def test_filter_codes_all_answers_as_filter_codes_one_by_one(contract_store, pre
     calls one by one answer it."""
     dictionary = _dictionary(VortexRdfStore(contract_store))
     every = U64Column(list(range(len(dictionary))))
+    passed_each, failed_one = set(_codes(every)), set()
+    for kind, arg, options in predicates:
+        passed, undecided = dictionary.filter_codes(kind, arg, every, **options)
+        passed_each &= set(_codes(passed))
+        failed_one |= set(_codes(every)) - set(_codes(passed)) - set(_codes(undecided))
     built = [TermPredicate(kind, arg, **options) for kind, arg, options in predicates]
-    passed, undecided = dictionary.filter_codes_all(built, every)  # ty: ignore[unresolved-attribute]
-    one_passed, one_undecided = conjunction(dictionary, built, every)
-    assert (_codes(passed), _codes(undecided)) == (_codes(one_passed), _codes(one_undecided))
+    passed, undecided = dictionary.filter_codes_all(built, every)
+    assert _codes(passed) == sorted(passed_each)
+    assert _codes(undecided) == sorted(set(_codes(every)) - passed_each - failed_one)
 
 
-@_DECIDES_TOGETHER
 def test_a_term_predicate_refuses_what_filter_codes_refuses(contract_store):
     """A predicate is checked when it is built, so a predicate vortex-rdflib
     cannot build is decided alone (``filters.native.term_predicate``)."""
@@ -225,9 +217,9 @@ def test_a_term_predicate_refuses_what_filter_codes_refuses(contract_store):
         False,
     )
     with pytest.raises(ValueError, match="sorted and unique"):
-        dictionary.filter_codes_all([lang], U64Column([code, code - 1]))  # ty: ignore[unresolved-attribute]
+        dictionary.filter_codes_all([lang], U64Column([code, code - 1]))
     with pytest.raises(ValueError):
-        dictionary.filter_codes_all([], U64Column([code]))  # ty: ignore[unresolved-attribute]
+        dictionary.filter_codes_all([], U64Column([code]))
 
 
 def test_an_empty_keep_matches_nothing(contract_store):
@@ -294,40 +286,14 @@ def test_probe_answers_are_an_iterator_with_a_length(contract_store):
     ]
 
 
-def test_batch_calls_take_lookahead_and_cancel(contract_store):
+def test_batch_calls_take_a_lookahead(contract_store):
     store = VortexRdfStore(contract_store)
-    token = vortex_rdf.CancelToken()
-    assert store.count_quads_many(_PROBES, lookahead=1, cancel=token) == [7, 1, 0]
-    answers = store.match_codes_many(_PROBES, lookahead=1, cancel=token)
+    assert store.count_quads_many(_PROBES, lookahead=1) == [7, 1, 0]
+    answers = store.match_codes_many(_PROBES, lookahead=1)
     assert [len(_columns(answer)[0]) for answer in answers] == [7, 1, 0]
     for call in (store.count_quads_many, store.match_codes_many):
         with pytest.raises(ValueError, match="lookahead"):
             call(_PROBES, lookahead=0)
-    assert store.count_quads(cancel=token) == 7
-    assert len(_columns(store.match_codes(cancel=token))[0]) == 7
-    assert token.cancelled is False
-
-
-_CANCELLABLE = {
-    "match_codes": lambda store, token: store.match_codes(cancel=token),
-    "count_quads": lambda store, token: store.count_quads(cancel=token),
-    "match_codes_many": lambda store, token: store.match_codes_many(_PROBES, cancel=token),
-    "count_quads_many": lambda store, token: store.count_quads_many(_PROBES, cancel=token),
-    "match_code_chunks": lambda store, token: store.match_code_chunks(cancel=token),
-}
-
-
-@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
-@pytest.mark.parametrize("call", _CANCELLABLE)
-def test_a_cancelled_token_is_refused_at_the_call(contract_store, in_memory, call):
-    store = VortexRdfStore(contract_store, in_memory=in_memory)
-    token = vortex_rdf.CancelToken()
-    assert token.cancelled is False
-    token.cancel()
-    token.cancel()  # final: cancelling again does nothing
-    assert token.cancelled is True
-    with pytest.raises(vortex_rdf.Cancelled):
-        _CANCELLABLE[call](store, token)
 
 
 def test_join_too_large_carries_the_pair_count():

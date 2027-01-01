@@ -102,31 +102,27 @@ from Python — it enables the SPARQL pushdowns described below.
 
 ## Cancelling a query
 
-`cancel_scope` gives the queries started inside it a `vortex_rdf.CancelToken`.
-Cancel the token, from any thread, and the query raises `vortex_rdf.Cancelled`
-at the next point that checks it:
+`cancel_scope` gives the queries started inside it a `CancelToken`. Cancel the
+token, from any thread, and the query raises `Cancelled` at the next point that
+checks it:
 
-- A call into vortex-rdf that races the token: every batch and chunk call, the
-  string fallback's streamed read (a layout other than `"dictionary"`, or
-  `VORTEX_RDF_DISABLE_CODE_PATH=1`) on the call and every chunk it pulls, and
-  each one-shot call that can scan a file-backed store.
-- Every other one-shot call, which checks the token before it starts and then
-  runs to completion: an in-memory call, a point lookup and a call capped at
-  one row. The probes a join sends per row are calls of one kind or the other,
-  so each probe is a check point of its own.
+- Before each call into vortex-rdf. A probe a join sends by itself is a call of
+  its own.
+- Before each answer of a batch of probes and each chunk of a match that the
+  query reads.
 - Between calls: the pieces of a streamed join, the rows rdflib finishes when a
   join over the pair budget is left to it, and the slices and decode chunks the
   rows of a result are read in.
 
-A cancel takes effect at the next of these points, so rows that are already
-fetched are delivered until then: a result whose rows are decoded as they are
-read stops within one decode chunk, at most 4,096 rows.
+A call into vortex-rdf that has begun runs to its end, so a cancel can wait for
+one: a match of 45 million rows takes about half a second. Rows that are already
+fetched are delivered until the next of these points: a result whose rows are
+decoded as they are read stops within one decode chunk, at most 4,096 rows.
 
 ```python
 import threading
 
-from vortex_rdf import Cancelled, CancelToken
-from vortex_rdflib import cancel_scope
+from vortex_rdflib import Cancelled, CancelToken, cancel_scope
 
 token = CancelToken()
 deadline = threading.Timer(30.0, token.cancel)  # or cancel from any other thread
@@ -145,7 +141,7 @@ finally:
 A lazy result keeps the token of the query that made it, so the check points it
 still reaches while its rows are produced run under it, and a query started
 outside any block has no token. In the snippet, the one pattern is matched
-inside `graph.query(...)`, where the token is checked or raced; the loop then
+inside `graph.query(...)`, where the token is checked too; the loop then
 reads the match's rows as they are decoded, and a cancel that arrives during it
 stops the loop at the next decode chunk.
 
@@ -246,12 +242,11 @@ query, T051 (`SELECT *` over five patterns whose last join makes 4.17 G pairs),
 made 0.3.0 ask for a 33 GB index column before its first row; 0.4 yields its
 first row in 0.2 s, with native memory at about 1 GiB at the default budget
 (about 220 MiB at `VORTEX_RDF_PAIR_BUDGET=4194304`). `triples()`, which
-rdflib's own evaluator calls, reads a pattern of up to 65,536 rows as one match
-and a larger one in chunks of 65,536 rows, so a scan of a large store holds one
+rdflib's own evaluator calls, reads a pattern of up to 16,384 rows as one match
+and a larger one in chunks of 16,384 rows, so a scan of a large store holds one
 chunk of codes at a time; that size is
 `vortex_rdflib.settings.SETTINGS.triples_chunk_rows`, not an environment variable. A store
-without term codes streams every match as strings, in chunks of 16,384 rows
-(`SETTINGS.spelling_chunk_rows`). How the
+without term codes streams every match as strings, in chunks of the same size. How the
 budget works is described in [docs/pushdown.md](docs/pushdown.md#the-pair-budget).
 
 ## Environment variables

@@ -12,10 +12,9 @@ from collections.abc import Callable
 
 from rdflib.plugins.sparql import CUSTOM_EVALS
 from rdflib.plugins.sparql.evaluate import evalPart
-from vortex_rdf import Cancelled
 
 from .. import query_scope, settings, trace
-from ..cancel import CANCEL_TOKEN
+from ..cancel import CANCEL_TOKEN, Cancelled
 from ..settings import SETTINGS
 from . import aggregate, blocks, head, renames, solution_filters, solution_joins, subselect
 

@@ -103,18 +103,7 @@ SWITCHES = [
     ("VORTEX_RDF_TRACE_TRIPLES", "on", {"trace_triples": True}),
     ("VORTEX_RDF_PAIR_BUDGET", "0", {"pair_budget": 0}),
     ("VORTEX_RDF_DECODE_CHUNK", "7", {"chunk_start": 7, "chunk_max": 7}),
-    (
-        "VORTEX_RDF_PROBE_BATCH",
-        "3",
-        {
-            "probe_batch": 3,
-            "cheap_batch_min": 1,
-            "memory_cheap_batch_min": 1,
-            "index_count_batch_min": 1,
-            "scan_batch_min": 1,
-            "memory_scan_batch_min": 1,
-        },
-    ),
+    ("VORTEX_RDF_PROBE_BATCH", "3", {"probe_batch": 3, "batch_every_probe": True}),
 ]
 
 

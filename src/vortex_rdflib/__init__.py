@@ -1,7 +1,7 @@
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _version
 
-from .cancel import cancel_scope
+from .cancel import Cancelled, CancelToken, cancel_scope
 from .pushdown import register_sparql_pushdown, unregister_sparql_pushdown
 from .store import VortexRdflibStore
 
@@ -12,6 +12,8 @@ except PackageNotFoundError:  # source tree without an install
 
 __all__ = [
     "VortexRdflibStore",
+    "CancelToken",
+    "Cancelled",
     "cancel_scope",
     "register_sparql_pushdown",
     "unregister_sparql_pushdown",

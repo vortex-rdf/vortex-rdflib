@@ -8,9 +8,15 @@ import gc
 import pytest
 from rdflib import Graph, URIRef
 from tests.support import native_spy, run
-from vortex_rdf import Cancelled, CancelToken, serialize_rdf
+from vortex_rdf import serialize_rdf
 
-from vortex_rdflib import VortexRdflibStore, cancel_scope, register_sparql_pushdown
+from vortex_rdflib import (
+    Cancelled,
+    CancelToken,
+    VortexRdflibStore,
+    cancel_scope,
+    register_sparql_pushdown,
+)
 from vortex_rdflib.settings import SETTINGS
 
 EX = "http://ex.org/"
@@ -145,7 +151,7 @@ def _no_code_file(tmp_path, lines, *, quads=False) -> str:
 
 @pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
 def test_a_read_without_codes_pulls_rows_as_they_are_consumed(tmp_path, monkeypatch, in_memory):
-    monkeypatch.setattr(SETTINGS, "spelling_chunk_rows", 4)
+    monkeypatch.setattr(SETTINGS, "triples_chunk_rows", 4)
     graph = Graph(store=VortexRdflibStore(_no_code_file(tmp_path, TWENTY), in_memory=in_memory))
     spy = native_spy(graph)
     first = next(iter(graph.triples((None, None, None))))
@@ -154,12 +160,10 @@ def test_a_read_without_codes_pulls_rows_as_they_are_consumed(tmp_path, monkeypa
     assert spy.pulls == [1]
 
 
-def test_a_read_without_codes_takes_chunks_of_spelling_chunk_rows(tmp_path, monkeypatch):
-    """A read of spellings asks for chunks of ``SETTINGS.spelling_chunk_rows``
-    rows, not of the code path's ``triples_chunk_rows``: a chunk's strings
-    all live until its last row is read."""
-    monkeypatch.setattr(SETTINGS, "triples_chunk_rows", 8)
-    monkeypatch.setattr(SETTINGS, "spelling_chunk_rows", 3)
+def test_a_read_without_codes_takes_chunks_of_triples_chunk_rows(tmp_path, monkeypatch):
+    """A read of spellings asks for chunks of ``SETTINGS.triples_chunk_rows``
+    rows, as one of codes does."""
+    monkeypatch.setattr(SETTINGS, "triples_chunk_rows", 3)
     graph = Graph(store=VortexRdflibStore(_no_code_file(tmp_path, TWENTY)))
     spy = native_spy(graph)
     assert len(list(graph.triples((None, None, None)))) == 20
@@ -173,7 +177,7 @@ def test_a_named_graph_read_without_codes_leaves_the_graph_column_out(tmp_path, 
     """A read of one named graph's spellings names the graph in its pattern
     and asks for the ``s``, ``p`` and ``o`` columns only: every row it
     matches is in that graph."""
-    monkeypatch.setattr(SETTINGS, "spelling_chunk_rows", 3)
+    monkeypatch.setattr(SETTINGS, "triples_chunk_rows", 3)
     lines = [f"<{EX}s{i}> <{EX}p> <{EX}o> <{EX}g{i % 2}> .\n" for i in range(10)]
     store = VortexRdflibStore(_no_code_file(tmp_path, lines, quads=True))
     graph = Graph(store=store, identifier=URIRef(EX + "g1"))
@@ -194,7 +198,7 @@ def test_a_read_without_codes_parses_a_term_once_per_chunk(tmp_path, monkeypatch
     at most, but keeps the last row's: <A>, on the even rows, is parsed once
     per chunk of four; <B>, on the odd rows and so on every chunk's last
     row, once."""
-    monkeypatch.setattr(SETTINGS, "spelling_chunk_rows", 4)
+    monkeypatch.setattr(SETTINGS, "triples_chunk_rows", 4)
     lines = [f"<{EX}s{i:02d}> <{EX}p> <{EX}{'AB'[i % 2]}> .\n" for i in range(20)]
     graph = Graph(store=VortexRdflibStore(_no_code_file(tmp_path, lines)))
     parsed, original = [], VortexRdflibStore._from_n3_safe
@@ -210,7 +214,7 @@ def test_a_read_without_codes_parses_a_term_once_per_chunk(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
 def test_a_cancel_stops_a_read_without_codes_at_its_next_chunk(tmp_path, monkeypatch, in_memory):
-    monkeypatch.setattr(SETTINGS, "spelling_chunk_rows", 4)
+    monkeypatch.setattr(SETTINGS, "triples_chunk_rows", 4)
     graph = Graph(store=VortexRdflibStore(_no_code_file(tmp_path, TWENTY), in_memory=in_memory))
     token = CancelToken()
     with cancel_scope(token):
@@ -226,7 +230,7 @@ def test_a_cancel_stops_a_read_without_codes_at_its_next_chunk(tmp_path, monkeyp
 def test_an_abandoned_read_without_codes_releases_its_native_iterator(
     tmp_path, monkeypatch, in_memory
 ):
-    monkeypatch.setattr(SETTINGS, "spelling_chunk_rows", 4)
+    monkeypatch.setattr(SETTINGS, "triples_chunk_rows", 4)
     store = VortexRdflibStore(_no_code_file(tmp_path, TWENTY), in_memory=in_memory)
     graph = Graph(store=store)
     spy = native_spy(graph)
@@ -242,7 +246,7 @@ def test_the_union_without_codes_counts_a_triple_straddling_chunks_once(tmp_path
     """A triple held by two graphs whose rows a chunk boundary splits is one
     triple of the union (a guard: it passes before streaming, and fails if a
     run of one triple restarts at a chunk boundary)."""
-    monkeypatch.setattr(SETTINGS, "spelling_chunk_rows", 3)
+    monkeypatch.setattr(SETTINGS, "triples_chunk_rows", 3)
     lines = [f"<{EX}s{i}> <{EX}p> <{EX}o> <{EX}g{g}> .\n" for i in range(3) for g in (1, 2)]
     store = VortexRdflibStore(_no_code_file(tmp_path, lines, quads=True))
     assert len(store) == 3
@@ -255,7 +259,7 @@ def test_the_union_without_codes_yields_a_triple_straddling_chunks_once(tmp_path
     (``union.one_per_triple``): a triple whose two graphs' rows a chunk
     boundary splits keeps its term objects across the boundary, and is
     yielded once with both graphs."""
-    monkeypatch.setattr(SETTINGS, "spelling_chunk_rows", 3)
+    monkeypatch.setattr(SETTINGS, "triples_chunk_rows", 3)
     lines = [f"<{EX}s{i}> <{EX}p> <{EX}o> <{EX}g{g}> .\n" for i in range(3) for g in (1, 2)]
     graph = Graph(store=VortexRdflibStore(_no_code_file(tmp_path, lines, quads=True)))
     rows = list(graph.store.triples((None, None, None)))
