@@ -198,11 +198,11 @@ class Settings:
     #: index, which reads each row from the base at its id).
     batch_every_probe: bool = False
     #: Other point lookups — a bound subject's, a ``secondary-by-copy`` run's,
-    #: a count an index answers from its run's length — run one by one: a
-    #: loop of them takes 0.5 to 0.9 of a batch's time at any count, while
-    #: the file is in the page cache. On a file-backed store this many run
-    #: before the first look at whether one had to wait for the disk. If so,
-    #: the rest go in a batch, which overlaps their reads.
+    #: a count an index answers from its run's length — run one by one: while
+    #: the file is in the page cache, a loop of them takes no longer than a
+    #: batch at any count, and much less for a few. On a file-backed store
+    #: this many run before the first look at whether one had to wait for the
+    #: disk. If so, the rest go in a batch, which overlaps their reads.
     first_lookups: int = 4
     #: Scanning probes batch from two on a file-backed store, whose scans
     #: overlap their reads.
