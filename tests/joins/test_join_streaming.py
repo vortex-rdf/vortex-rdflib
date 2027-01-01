@@ -1,18 +1,20 @@
-"""Tier 1: a last join step over the pair budget that shares one variable
+"""Tier 1: a last join step over the pair budget that shares a variable
 streams — the smaller side's key column is grouped and the other side fed
 through it a piece at a time, whatever consumes the rows."""
 
 import pytest
-from rdflib import Variable
+from rdflib import Dataset, Variable
 from rdflib.plugins.sparql.processor import SPARQLProcessor
 from tests.join_corpus import (
     _PREFIX,
     CHAIN,
     EX,
     FANNED,
+    LOOP,
     ONE_KEY,
     SELF_LOOP,
     STAR,
+    TWIN,
     WIDE,
     _fields,
     _streams,
@@ -23,6 +25,7 @@ from vortex_rdf import U64Column
 
 import vortex_rdflib.pushdown as pd
 from vortex_rdflib import (
+    VortexRdflibStore,
     register_sparql_pushdown,
     unregister_sparql_pushdown,
 )
@@ -61,9 +64,9 @@ def test_groups_go_on_the_smaller_side(
     grouped = []
     gather_pieces = pd.streaming._gather_pieces
 
-    def watched(groups, fed, key, columns, order):
+    def watched(groups, fed, key, columns, *rest):
         grouped.append((len(groups), {len(column) for column in columns}))
-        return gather_pieces(groups, fed, key, columns, order)
+        return gather_pieces(groups, fed, key, columns, *rest)
 
     monkeypatch.setattr(pd.streaming, "_gather_pieces", watched)
     (with_pushdown, without_pushdown), events = _traced_both_ways(
@@ -138,6 +141,66 @@ def test_a_repeated_variable_is_fed_the_rows_that_agree(graph, monkeypatch, caps
     assert (chunks["columns"], chunks["returned_rows"]) == (["s", "o"], 110)
     [stream] = _fields(events, "bgp_stream_complete")
     assert stream["output_rows"] == 4
+
+
+@pytest.mark.parametrize(
+    ("sparql", "answers", "pieces"), [(TWIN, 10, 5), (LOOP, 2, 2)], ids=["seed", "probed"]
+)
+def test_a_step_on_two_variables_streams_the_rows_that_agree(
+    graph, monkeypatch, capsys, sparql, answers, pieces
+):
+    """A last step sharing two variables streams as one sharing one does: its
+    pattern, larger than a budget of 9, is fed in chunks of four rows, the
+    relation grouped on the first variable, and each piece keeps the rows
+    that agree on the other too. The star's 20 pairs on `?s` leave ten rows,
+    two a chunk; the chain's 20 on `?k`, in five chunks, leave its two, in
+    two of them, and a chunk that leaves none makes no piece."""
+    monkeypatch.setattr(SETTINGS, "pair_budget", 9)
+    monkeypatch.setattr(SETTINGS, "piece_rows", 4)
+    (with_pushdown, without_pushdown), events = _traced_both_ways(
+        graph, monkeypatch, capsys, sparql
+    )
+    assert with_pushdown == without_pushdown
+    [step] = _streams(events)
+    assert (step["feed"], step["shared_variable_count"]) == ("chunks", 2)
+    [stream] = _fields(events, "bgp_stream_complete")
+    assert (stream["pieces"], stream["output_rows"]) == (pieces, answers)
+    assert _fields(events, "eval_part_fallback") == []
+
+
+def test_held_sides_stream_on_the_variable_that_makes_the_fewest_pairs(
+    tier_quads_vortex, monkeypatch, capsys
+):
+    """Under `GRAPH ?g` the two patterns share `?g` and `?s`, both read whole
+    within a budget of 270 rows. Their 276 pairs on `?s`, the fewest, are
+    over it, so the step streams those, and keeps the 252 whose graphs
+    agree."""
+    monkeypatch.setattr(SETTINGS, "pair_budget", 270)
+    view = Dataset(store=VortexRdflibStore(str(tier_quads_vortex)), default_union=True)
+    counted = []
+    gather_pieces = pd.streaming._gather_pieces
+
+    def watched(groups, fed, *rest):
+        parts = list(fed)
+        counted.append(sum(groups.count(part[rest[0]]) for part in parts))
+        return gather_pieces(groups, iter(parts), *rest)
+
+    monkeypatch.setattr(pd.streaming, "_gather_pieces", watched)
+    (with_pushdown, without_pushdown), events = _traced_both_ways(
+        view,
+        monkeypatch,
+        capsys,
+        _PREFIX + "SELECT ?g ?s ?x ?c WHERE { GRAPH ?g { ?s :ta ?x . ?s :tl ?c } }",
+    )
+    assert with_pushdown == without_pushdown
+    [over] = _fields(events, "bgp_over_budget")
+    assert over["pair_count"] == 276
+    [step] = _streams(events)
+    assert (step["feed"], step["shared_variable_count"]) == ("slices", 2)
+    assert counted == [276]
+    [stream] = _fields(events, "bgp_stream_complete")
+    assert stream["output_rows"] == 252
+    assert _fields(events, "eval_part_fallback") == []
 
 
 def test_a_row_over_budget_alone_is_gathered_whole(graph, monkeypatch, capsys):

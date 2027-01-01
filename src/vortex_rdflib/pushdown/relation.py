@@ -382,20 +382,18 @@ def _cols_to_rows(cols) -> list:
 def _hash_kind(left: "Relation", right: "Relation") -> str:
     """How :func:`_hash_join` joins two relations: ``"hash_columns"`` —
     columns out (:func:`_join_columns`) — when both bodies are columnar and
-    share exactly one variable, ``"hash_rows"`` (:func:`_join`) otherwise.
-    A step turns a row side into columns first where it can
-    (:func:`_columnar_sides`)."""
+    share a variable, ``"hash_rows"`` (:func:`_join`) otherwise. A step turns
+    a row side into columns first where it can (:func:`_columnar_sides`)."""
     if left.cols is None or right.cols is None:
         return "hash_rows"
-    shared = [v for v in right.schema if v in left.schema]
-    return "hash_columns" if len(shared) == 1 else "hash_rows"
+    return "hash_columns" if any(v in left.schema for v in right.schema) else "hash_rows"
 
 
 def _columnar_sides(left: "Relation", right: "Relation") -> tuple["Relation", "Relation"]:
     """The two sides of a hash join, with each row side turned into native
     columns (:func:`_as_columns`) when the join can then run columnar: the
-    sides share exactly one variable and every row side converts. Otherwise
-    the two sides as given, for the row join.
+    sides share a variable and every row side converts. Otherwise the two
+    sides as given, for the row join.
 
     A probe step leaves rows. Joined as columns, the next step pairs them
     natively (``join_indices`` and ``take``, GIL released) where the row join
@@ -403,7 +401,7 @@ def _columnar_sides(left: "Relation", right: "Relation") -> tuple["Relation", "R
     steps after it."""
     if left.cols is not None and right.cols is not None:
         return left, right
-    if sum(v in left.schema for v in right.schema) != 1:
+    if not any(v in left.schema for v in right.schema):
         return left, right
     as_left = left if left.cols is not None else _as_columns(left)
     if as_left is None:
@@ -439,11 +437,12 @@ def _hash_join(left: "Relation", right: "Relation") -> tuple["Relation", int | N
     shared variable's codes (with several shared variables an upper bound of
     the rows it makes), or the product when none is shared, before it builds
     any. A join over the budget raises :class:`OverBudget` with its
-    pairs."""
+    pairs. One with an empty side is empty, and reads neither."""
+    if not left.nrows or not right.nrows:
+        new = tuple(v for v in right.schema if v not in left.schema)
+        return Relation.from_rows(left.schema + new, []), None
     if _hash_kind(left, right) == "hash_columns":
-        joined = _join_columns(left.schema, left.cols, right.schema, right.cols)
-        assert joined is not None, "a columnar join shares one variable"
-        schema, cols, pairs = joined
+        schema, cols, pairs = _join_columns(left.schema, left.cols, right.schema, right.cols)
         return Relation.from_cols(schema, cols), pairs
     rows_a, rows_b = left.row_list(), right.row_list()
     pairs = None
@@ -461,42 +460,69 @@ def _hash_join(left: "Relation", right: "Relation") -> tuple["Relation", int | N
 
 
 def _join_columns(schema_a, cols_a, schema_b, cols_b):
-    """Hash join of two columnar relations sharing exactly one variable,
-    columns out — the rows exist only when a consumer materializes them:
-    the joined schema, its columns and the step's pair count, ``None`` while
-    it is uncounted. ``None`` when the shape is not its case (several or no
-    shared variables); the row join handles those.
+    """Hash join of two columnar relations on the variables they share, one
+    or more, columns out — the rows exist only when a consumer materializes
+    them: the joined schema, its columns and the step's pair count, ``None``
+    while it is uncounted (:func:`_matching_rows`). ``take`` gathers every
+    output column by the matching rows' indices, natively, GIL released."""
+    left = dict(zip(schema_a, map(_native_column, cols_a), strict=True))
+    right = dict(zip(schema_b, map(_native_column, cols_b), strict=True))
+    a_idx, b_idx, pairs = _matching_rows(left, right)
+    new = [v for v in schema_b if v not in left]
+    out = [col.take(a_idx) for col in left.values()]
+    out += [right[v].take(b_idx) for v in new]
+    return (*schema_a, *new), tuple(memoryview(col).cast("Q") for col in out), pairs
 
-    Native kernels, GIL released: ``join_indices`` pairs the rows of the two
-    key columns in nested-loop order (the left rows in order, each with its
-    right matches in theirs) and ``take`` gathers every output column by
-    those indices. Within the product bound the join is built uncounted.
-    Past it, ``join_indices`` has ``SETTINGS.pair_budget`` as its cap, so it
-    counts the pairs before it builds any: a join over the budget is refused
-    (``JoinTooLarge``) and raises :class:`OverBudget` with that count, and
-    one within it is built, its pair count the pairs it made.
+
+def _matching_rows(left: dict, right: dict) -> tuple[U64Column, U64Column, int | None]:
+    """The rows of two sides, each a native column a variable, that agree on
+    every variable the sides share: two native columns of row indices in
+    nested-loop order (the left rows in order, each with its right matches in
+    theirs), and the join's pair count.
+
+    Native kernels, GIL released: ``join_indices`` pairs the rows on one
+    variable, the one that makes the fewest pairs (:func:`_join_variables`),
+    and ``equal_rows`` keeps the pairs whose other variables agree. Within
+    the product bound the pairs are built uncounted, and the count is
+    ``None``. Past it, ``join_indices`` has ``SETTINGS.pair_budget`` as its
+    cap, so it counts the pairs before it builds any: a join over the budget
+    is refused (``JoinTooLarge``) and raises :class:`OverBudget` with that
+    count, and one within it is built, its pair count the pairs it made.
     """
-    shared = [v for v in schema_b if v in schema_a]
-    if len(shared) != 1:
-        return None
-    ia = schema_a.index(shared[0])
-    ib = schema_b.index(shared[0])
-    keep_b = [i for i, v in enumerate(schema_b) if v not in schema_a]
-    schema = schema_a + tuple(schema_b[i] for i in keep_b)
-    left = [_native_column(col) for col in cols_a]
-    key = _native_column(cols_b[ib])
+    key, *others = _join_variables(left, right)
     pairs = None
-    if len(left[ia]) * len(key) <= SETTINGS.pair_budget:
-        a_idx, b_idx = left[ia].join_indices(key)
+    if len(left[key]) * len(right[key]) <= SETTINGS.pair_budget:
+        a_idx, b_idx = left[key].join_indices(right[key])
     else:
         try:
-            a_idx, b_idx = left[ia].join_indices(key, max_pairs=SETTINGS.pair_budget)
+            a_idx, b_idx = left[key].join_indices(right[key], max_pairs=SETTINGS.pair_budget)
         except JoinTooLarge as refused:
             raise OverBudget(refused.pairs) from None
         pairs = len(a_idx)
-    out = [col.take(a_idx) for col in left]
-    out += [_native_column(cols_b[i]).take(b_idx) for i in keep_b]
-    return schema, tuple(memoryview(col).cast("Q") for col in out), pairs
+    for var in others:
+        agreeing = left[var].take(a_idx).equal_rows(right[var].take(b_idx))
+        a_idx, b_idx = a_idx.take(agreeing), b_idx.take(agreeing)
+    return a_idx, b_idx, pairs
+
+
+def _join_variables(left: dict, right: dict) -> list:
+    """The variables two sides share, each side a native column a variable,
+    the one that makes the fewest pairs of rows first: a join pairs the rows
+    on that one and tests the others on the pairs, and another could make
+    pairs by the million for the tests to drop. ``join_count`` counts them,
+    up to the first variable that makes no more pairs than the sides hold
+    rows: building those costs about what counting another variable does."""
+    shared = [v for v in right if v in left]
+    if len(shared) == 1:
+        return shared
+    enough = min(len(left[shared[0]]) + len(right[shared[0]]), SETTINGS.pair_budget)
+    counts: list[int] = []
+    for var in shared:
+        counts.append(left[var].join_count(right[var]))
+        if counts[-1] <= enough:
+            break
+    best = shared[counts.index(min(counts))]
+    return [best, *(v for v in shared if v != best)]
 
 
 def _join_key_column(schema_a, rows_a, schema_b, cols_b, key_a: U64Column | None = None):

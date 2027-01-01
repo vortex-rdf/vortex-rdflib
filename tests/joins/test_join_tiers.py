@@ -1,8 +1,9 @@
-"""Joins over the pair budget that do not stream: another pattern that
-provably fits joins first (tier 2), and when none does, rdflib finishes the
-remaining patterns per row of the relation so far (tier 3) where the
-relation goes straight to the emitter — otherwise the block goes back to
-rdflib. Either way the answer is rdflib's."""
+"""Joins over the pair budget that do not stream: another pattern joins
+first (tier 2; a group of them, :mod:`tests.joins.test_join_groups`), and
+when none fits, rdflib finishes the remaining patterns per row of the
+relation so far (tier 3) where the relation goes straight to the emitter —
+otherwise the block goes back to rdflib. Either way the answer is
+rdflib's."""
 
 import pytest
 from rdflib import Dataset, Graph, URIRef, Variable
@@ -11,7 +12,9 @@ from tests.join_corpus import (
     _PREFIX,
     _TIER_BODY,
     ANCHORED_SCAN,
+    APART,
     CHAIN,
+    CHAIN_APART,
     EX,
     FAN,
     FANNED,
@@ -45,21 +48,20 @@ from vortex_rdflib.settings import SETTINGS
 @pytest.mark.parametrize(
     ("sparql", "budget", "over", "steps"),
     [
-        (TWIN + " ORDER BY ?s ?x", 19, (1, 1, "hash_rows", 20, 10, 20), []),
-        (LOOP + " ORDER BY ?s ?k", 10, (2, 1, "hash_rows", 20, 2, 170), [("probe", 2, None)]),
+        (APART + " ORDER BY ?h ?s", 29, (1, 1, "hash_rows", 30, 3, 10), []),
+        (CHAIN_APART + " ORDER BY ?k ?y", 19, (2, 2, "hash_rows", 20, 2, 10), [("probe", 2, None)]),
     ],
     ids=["column", "row"],
 )
 def test_tier3_needs_the_emitter(graph, monkeypatch, capsys, sparql, budget, over, steps):
-    """A last step sharing two variables, which no tier streams, over the
+    """A last step that shares no variable, which no tier streams, over the
     budget with no other pattern left to join first: under ORDER BY the
     relation does not go straight to the emitter, so the head goes back to
     rdflib, which offers the BGP alone, and there rdflib finishes that
-    pattern per row (tier 3). Each attempt traces the step with the count of
-    its first shared variable: the star's seed columns against the 20 `pq`
-    rows, or the chain's two probed rows (2 of the 10 // 4 the probe step may
-    make) against the 170 `owner` rows, their first variable's codes copied
-    into native columns."""
+    pattern per row (tier 3). Each attempt traces the step with the product
+    of its sides: the three `u` rows of the seed's columns, or the chain's
+    two probed rows (2 of the 19 // 4 the probe step may make), by the ten
+    `p` rows."""
     monkeypatch.setattr(SETTINGS, "pair_budget", budget)
     (with_pushdown, without_pushdown), events = _traced_both_ways(
         graph, monkeypatch, capsys, sparql, run_ordered
@@ -73,10 +75,11 @@ def test_tier3_needs_the_emitter(graph, monkeypatch, capsys, sparql, budget, ove
         "input_rows",
         "estimated_rows",
     )
-    assert _fields(events, "bgp_over_budget") == [dict(zip(names, over, strict=True))] * 3
+    step = dict(zip(names, over, strict=True), group_pattern_indices=None)
+    assert _fields(events, "bgp_over_budget") == [step] * 3
     fallbacks = [event["algebra_node"] for event in _fields(events, "eval_part_fallback")]
     assert fallbacks == ["Project", "OrderBy"]
-    assert _plans(events) == [[1]]
+    assert _plans(events) == [[over[1]]]
     completed = _fields(events, "bgp_join_step_complete")
     assert [(s["strategy"], s["output_rows"], s["pair_count"]) for s in completed] == steps * 3
 
@@ -110,52 +113,6 @@ def test_tier2_joins_a_fitting_pattern_first(graph, monkeypatch, capsys):
     [stream] = _fields(events, "bgp_stream_complete")
     assert stream["output_rows"] == 10
     assert _fields(events, "eval_part_fallback") == []
-
-
-def test_tier2_does_not_trust_a_capped_estimate(graph, monkeypatch):
-    """`?x :tl ?d` is next to the one-row `ts0 :ta ?x`, so it is counted at
-    its step only up to 1 x 100 + 1 rows: its 245 rows come back as 101, a
-    lower bound, and the pattern is marked capped; the seed, counted when
-    planned, is not. A capped count proves no fit: against a two-row
-    relation 101 rows make a product of 202, within a budget of 202, yet the
-    pattern fits only once its count is known whole."""
-    x, d = Variable("x"), Variable("d")
-    seed = pd.matching.Pattern((f"<{EX}ts0>", f"<{EX}ta>", None, None), {x: [2]}, index=0)
-    linked = pd.matching.Pattern((None, f"<{EX}tl>", None, None), {x: [0], d: [2]}, index=1)
-    pd.planner._join_incremental_bgp(graph.store, [seed, linked], pd.tracing._BgpStats())
-    assert (seed.estimate, seed.estimate_capped) == (1, False)
-    assert (linked.estimate, linked.estimate_capped) == (101, True)
-    monkeypatch.setattr(SETTINGS, "pair_budget", 202)
-    relation = pd.relation.Relation.from_rows((x,), [(1,), (2,)])
-    assert not pd.planner._fits(relation, linked, {})
-    linked.estimate_capped = False
-    assert pd.planner._fits(relation, linked, {})
-
-
-def test_tier2_counts_the_pairs_of_a_memoised_match(graph, monkeypatch):
-    """`?x :tl ?d` counts 245 rows, far past what its product with the 120
-    seed rows needs to fit, but with its match in the memo it fits by the 5
-    pairs it makes on `?x` — whether the relation is columns or rows — and
-    not past a budget of 4. A pattern the step would probe fits only by the
-    product, memo or not."""
-    s, x, d = (Variable(name) for name in "sxd")
-    native = graph.store._opened().native
-    seed = native.match_codes(None, f"<{EX}ta>", None, None)
-    n3 = (None, f"<{EX}tl>", None, None)
-    pat = pd.matching.Pattern(n3, {x: [0], d: [2]}, estimate=245)
-    memo = {n3: native.match_codes(*n3)}
-    cols = (memoryview(seed[0]).cast("Q"), memoryview(seed[2]).cast("Q"))
-    columnar = pd.relation.Relation.from_cols((s, x), cols)
-    assert columnar.nrows == 120
-    bodies = [columnar, pd.relation.Relation.from_rows((s, x), pd.relation._cols_to_rows(cols))]
-    monkeypatch.setattr(SETTINGS, "pair_budget", 5)
-    assert [pd.planner._fits(body, pat, memo) for body in bodies] == [True] * 2
-    assert not pd.planner._fits(columnar, pat, {})
-    monkeypatch.setattr(SETTINGS, "probe_fanout", 2)
-    assert not pd.planner._fits(columnar, pat, memo)
-    monkeypatch.setattr(SETTINGS, "probe_fanout", 100)
-    monkeypatch.setattr(SETTINGS, "pair_budget", 4)
-    assert [pd.planner._fits(body, pat, memo) for body in bodies] == [False] * 2
 
 
 @pytest.mark.parametrize("budget", [119, 60])

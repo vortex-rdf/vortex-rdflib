@@ -101,24 +101,26 @@ def _trace_bgp_complete(pattern_count: int, rel: Relation, stats: _BgpStats, ela
 
 @dataclass(slots=True)
 class _JoinStep:
-    """One step of a BGP's join, for its trace events: ``pat`` joined into
-    the relation of ``running`` rows (step ``execution_index`` of the plan),
-    the count it was planned with (``estimate``, counted at the step up to
-    ``count_limit`` when it was not planned), the variables it shares — the
-    relation's and the pattern's it joins on as equal (``equated``), where
-    an equality conjunct links them (:func:`_equality_link`) — and what the
-    step did — its ``strategy``, set by each strategy it tries
+    """One step of a BGP's join, for its trace events: ``pat``, as counted,
+    joined into the relation of ``running`` rows (step ``execution_index`` of
+    the plan), the variables it shares — the relation's and the pattern's it
+    joins on as equal (``equated``), where an equality conjunct links them
+    (:func:`_equality_link`) — and what the step did — its ``strategy``, set
+    by each strategy it tries
     (:func:`_tiers`), how a streamed step is fed, its pairs, its pattern's
     rows before and after their restrictions, and its probes. Where its
-    rows came from follows (:func:`_trace_join_step`)."""
+    rows came from follows (:func:`_trace_join_step`).
+
+    Of a step that joins a group of patterns (:func:`_join_group`), ``pat`` is
+    the one the group was made for, and ``group`` lists them all, by index, in
+    the order they joined each other."""
 
     execution_index: int
     pat: Pattern
     running: int
-    estimate: int
-    count_limit: int | None
     shared_count: int
     equated: list[str] | None = None
+    group: list[int | None] | None = None
     strategy: str | None = None
     feed: str | None = None
     pair_count: int | None = None
@@ -131,29 +133,32 @@ class _JoinStep:
 def _trace_join_step(step: _JoinStep, rel: Relation, put_back: list, elapsed_ns: int) -> None:
     """Trace a completed join step as ``bgp_join_step_complete``: the step,
     the patterns it was reordered around, and the relation it made. Its
-    rows came from its probes, from chunks of its pattern, or from its
-    pattern's match."""
+    rows came from its probes, from the join of its group, from chunks of
+    its pattern, or from its pattern's match."""
     if trace.active() is None:
         return
     if step.strategy in ("probe", "probe_count"):
         source = "probed"
+    elif step.group is not None:
+        source = "joined"
     else:
         source = "chunked" if step.feed == "chunks" else "matched"
     trace.event(
         "bgp_join_step_complete",
         execution_index=step.execution_index,
         original_pattern_index=step.pat.index,
+        group_pattern_indices=step.group,
         strategy=step.strategy,
         feed=step.feed,
         reordered_around=[back.index for back in put_back] or None,
         cardinality_source=source,
         input_rows=step.running,
-        estimated_rows=step.estimate,
-        estimate_limit=step.count_limit,
+        estimated_rows=step.pat.estimate,
+        estimate_limit=step.pat.estimate_limit,
         pair_count=step.pair_count,
         pattern_match_rows=step.match_rows,
         pattern_restricted_rows=step.restricted_rows,
-        native_initial_match_count=int(source != "probed"),
+        native_initial_match_count=int(source in ("chunked", "matched")),
         native_probe_call_count=step.probe_calls,
         native_probe_ns=step.probe_ns,
         output_rows=None if rel.pieces is not None else _step_rows(rel),
@@ -178,27 +183,26 @@ def _trace_over_budget(step: _JoinStep, pairs: int | None) -> None:
         "bgp_over_budget",
         execution_index=step.execution_index,
         original_pattern_index=step.pat.index,
+        group_pattern_indices=step.group,
         strategy=step.strategy,
         pair_count=pairs,
         input_rows=step.running,
-        estimated_rows=step.estimate,
+        estimated_rows=step.pat.estimate,
     )
 
 
-def _trace_plan_complete(
-    pattern_count: int, order: list, seed: Pattern | None, stats: _BgpStats, rest: list
-) -> None:
+def _trace_plan_complete(pattern_count: int, order: list, stats: _BgpStats, rest: list) -> None:
     """Trace a BGP's plan as ``bgp_plan_complete``: the order its patterns
-    joined in, its seed (``None`` when a count emptied it first), its native
-    calls and the patterns left to rdflib (``rest``, by index)."""
+    joined in, its seed the first (none joined when a count emptied it), its
+    native calls and the patterns left to rdflib (``rest``, by index)."""
     if trace.active() is None:
         return
     trace.event(
         "bgp_plan_complete",
         pattern_count=pattern_count,
         execution_order=order,
-        seed_pattern_index=None if seed is None else seed.index,
-        seed_selection="empty_count" if seed is None else "smallest_count",
+        seed_pattern_index=order[0] if order else None,
+        seed_selection="smallest_count" if order else "empty_count",
         estimate_calls=stats.estimate_calls,
         native_initial_match_count=stats.initial_calls,
         native_probe_call_count=stats.probe_calls,

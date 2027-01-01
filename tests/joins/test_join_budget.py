@@ -22,6 +22,7 @@ from tests.join_corpus import (
     _traced_both_ways,
 )
 from tests.support import both_ways, native_spy, run, store_file, trace_events
+from vortex_rdf import U64Column
 
 import vortex_rdflib.pushdown as pd
 from vortex_rdflib import (
@@ -107,10 +108,28 @@ def test_a_row_step_counts_its_first_shared_variable(monkeypatch):
     assert pd.relation._hash_join(lone, right)[1] is None
 
 
+@pytest.mark.parametrize("empty_first", [False, True])
+def test_a_join_with_an_empty_side_lists_no_rows(monkeypatch, empty_first):
+    """Nothing comes of it, so the other side's columns stay columns."""
+    k, x, y = (Variable(name) for name in "kxy")
+    codes = memoryview(U64Column([1, 2, 3])).cast("Q")
+    sides = [
+        pd.relation.Relation.from_cols((k, x), (codes, codes)),
+        pd.relation.Relation.from_rows((k, y), []),
+    ]
+    monkeypatch.setattr(pd.relation.Relation, "row_list", lambda rel: pytest.fail("rows listed"))
+    joined, pairs = pd.relation._hash_join(*(reversed(sides) if empty_first else sides))
+    assert (joined.schema, joined.rows, pairs) == (
+        (k, y, x) if empty_first else (k, x, y),
+        [],
+        None,
+    )
+
+
 def test_small_joins_make_no_count(graph, monkeypatch, capsys):
     """Every join step of this module's queries has a product far within the
-    default budget: none counts its pairs, whatever its strategy — the twin's
-    step, on two shared variables, joining rows."""
+    default budget: none counts its pairs against it, whatever its
+    strategy."""
     monkeypatch.setattr(SETTINGS, "pair_budget", 1 << 24)
     monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
     register_sparql_pushdown()
@@ -118,7 +137,7 @@ def test_small_joins_make_no_count(graph, monkeypatch, capsys):
     for sparql in (STAR, CHAIN, FAN, TWIN):
         run(graph, sparql)
     steps = _fields(trace_events(capsys.readouterr().err), "bgp_join_step_complete")
-    assert {step["strategy"] for step in steps} == {"hash_columns", "hash_rows", "probe"}
+    assert {step["strategy"] for step in steps} == {"hash_columns", "probe"}
     assert [step["pair_count"] for step in steps] == [None] * len(steps)
 
 
@@ -226,6 +245,7 @@ def test_a_probe_step_over_budget_discards_its_rows(file_graph, monkeypatch, cap
         over = {
             "execution_index": 1,
             "original_pattern_index": 1,
+            "group_pattern_indices": None,
             "strategy": "probe",
             "pair_count": None,
             "input_rows": 9,

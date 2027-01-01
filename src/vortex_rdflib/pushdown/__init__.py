@@ -17,7 +17,8 @@ What runs in code space:
   ``SETTINGS.probe_fanout`` rows is not counted until its join step, and then only as
   far as the probe-or-match decision needs; the smallest counted pattern is
   matched and seeds the relation, and each further pattern — smallest first
-  among those sharing a variable with the relation — is joined per row of
+  among those sharing a variable with the relation, or ahead of it one that
+  only drops rows, its variables all bound — is joined per row of
   the relation when the relation is far smaller than the pattern's count
   (re-probed natively where each probe is a point lookup, ``_probe_join``;
   matched once, narrowed to the codes the relation binds, where each would
@@ -28,17 +29,18 @@ What runs in code space:
   (``VORTEX_RDF_PAIR_BUDGET``) is not built whole: a hash step has its pairs
   counted natively once its sides' product passes the budget, a probe step
   stops once its rows pass a quarter of it, and a keep-scan once its match
-  passes it. When it is the last step and shares one variable it streams
+  passes it. When it is the last step and shares a variable it streams
   instead (tier 1): the smaller side is grouped, the other is fed through the
   groups, and the pairs are gathered a piece at a time as the rows are read,
   so a consumer that reads the rows as they come holds one piece of the join
   at a time, besides the grouped side and, unless it is a pattern fed in
   chunks, the fed side; a consumer that holds rows drains the pieces into
-  rows first. Any other step is put back and a pattern that provably fits
-  joins first (tier 2); when none does, rdflib finishes the patterns left per
-  row of the relation so far (tier 3) where the relation goes straight to the
-  emitter, and elsewhere the node goes back to rdflib, which offers the BGP
-  below it alone, where tier 3 applies;
+  rows first. Any other step is put back and another pattern that fits
+  joins first, or a group of patterns joined with each other (tier 2); when
+  none does, rdflib finishes the patterns left per row of the relation so far
+  (tier 3) where the relation goes straight to the emitter, and elsewhere the
+  node goes back to rdflib, which offers the BGP below it alone, where tier 3
+  applies;
 - a ``Filter`` over a block is split into conjuncts (:mod:`vortex_rdflib.filters`):
   those over one variable that the order of the term codes settles — a kind
   test, an IRI equality (``=``, ``sameTerm``, ``IN``), a comparison with a

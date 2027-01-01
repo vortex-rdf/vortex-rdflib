@@ -335,9 +335,9 @@ def _watch_gathers(monkeypatch, during=None) -> list:
     gathers: list = []
     gather_pieces = pd.streaming._gather_pieces
 
-    def watched(groups, fed, key, grouped, order):
+    def watched(groups, *rest):
         groups = _Groups(groups, gathers, during)
-        return gather_pieces(groups, fed, key, grouped, order)  # ty: ignore[invalid-argument-type]
+        return gather_pieces(groups, *rest)  # ty: ignore[invalid-argument-type]
 
     monkeypatch.setattr(pd.streaming, "_gather_pieces", watched)
     return gathers
