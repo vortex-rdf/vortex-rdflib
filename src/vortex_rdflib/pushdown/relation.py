@@ -3,15 +3,16 @@ streamed pieces — read as rows, and the join kernels over them.
 """
 
 from array import array
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from dataclasses import dataclass, replace
-from itertools import compress
+from itertools import compress, islice
 from operator import itemgetter, not_
 
 from vortex_rdf import JoinTooLarge, U64Column
 
 from .. import boundary
 from ..cancel import check_cancelled
+from ..code_columns import code_column
 from ..settings import SETTINGS
 
 
@@ -659,6 +660,47 @@ def _code_rows(rel: Relation) -> Iterator[tuple]:
     body."""
     assert not rel.rest, "rdflib finishes this relation's rows: only the emitter reads them"
     return _body_rows(rel)
+
+
+def _column_batches(
+    rel: Relation, positions: Sequence[int]
+) -> Generator[tuple[int, list[U64Column]]]:
+    """The relation's rows (:func:`_code_rows`) as native columns
+    (:mod:`..code_columns`), a batch after another: how many rows, and their
+    codes at ``positions``. A columnar or a row body is one batch, a streamed
+    one a batch a piece, each let go before the next is pulled. Row
+    predicates still to apply read a body row by row, and the rows that pass
+    come ``SETTINGS.chunk_max`` at a time. The query's cancel token is
+    checked between two batches (:func:`check_cancelled`)."""
+    assert not rel.rest, "rdflib finishes this relation's rows: only the emitter reads them"
+    if rel.preds:
+        rows = _body_rows(rel)
+        while batch := list(islice(rows, SETTINGS.chunk_max)):
+            yield len(batch), [code_column([row[i] for row in batch]) for i in positions]
+    elif rel.pieces is not None:
+        yield from _piece_batches(rel.pieces, positions)
+    elif rel.cols is not None:
+        yield rel.nrows, [_native_column(rel.cols[i]) for i in positions]
+    else:
+        rows = rel.row_list()
+        yield len(rows), [code_column([row[i] for row in rows]) for i in positions]
+
+
+def _piece_batches(pieces, positions) -> Generator[tuple[int, list[U64Column]]]:
+    """The batches of a streamed body, one a piece (:func:`_column_batches`).
+    The pieces are closed when they end, fail or are closed, which releases
+    what feeds them."""
+    try:
+        for piece in pieces:
+            batch = len(piece[0]), [_native_column(piece[i]) for i in positions]
+            del piece
+            yield batch
+            del batch
+            check_cancelled()
+    finally:
+        close = getattr(pieces, "close", None)
+        if close is not None:
+            close()
 
 
 def _body_rows(rel: Relation) -> Iterator[tuple]:
