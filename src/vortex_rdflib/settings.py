@@ -227,25 +227,17 @@ class Settings:
     #: (one ``join_indices`` over the key column per group); past it, one
     #: pass over the distinct (key, value) pairs.
     native_groups_max: int = 64
-    #: The most rows ``VortexRdflibStore.triples`` reads as one match: a
-    #: pattern that matches more is read through ``match_code_chunks`` in
-    #: chunks of at most this many rows, so a scan of a large store holds one
-    #: chunk of codes, not its whole match. The match asks for one row more
-    #: than this. On a store held in memory with no index, a vortex-rdf match
-    #: runs 1.3 to 2.4 times slower under a limit below the store's row count
-    #: that its matches don't reach (vortex-rdf/vortex-rdf#247). Larger such
-    #: stores pay that already; a smaller size would slow ``triples()`` on
-    #: those of up to 65,536 rows too.
-    triples_chunk_rows: int = 65_536
-    #: The most rows a read of spellings (a store without term codes, or the
-    #: code path off) takes from vortex-rdf at a time. ``match_column_chunks``
-    #: hands a chunk over as one Python list of strings per column, all alive
-    #: until the chunk's last row is read, beside the terms built from them,
-    #: so a chunk of spellings weighs many times a chunk of codes and is kept
-    #: smaller: a full read peaks at a third or less of what chunks of
-    #: ``triples_chunk_rows`` rows hold, for 5% more instructions, as each
-    #: chunk builds its terms anew.
-    spelling_chunk_rows: int = 16_384
+    #: The most rows ``VortexRdflibStore.triples`` takes from vortex-rdf at a
+    #: time. Codes: a pattern of up to this many is read as one match, and a
+    #: larger one, which the match finds out by asking for one row more,
+    #: through ``match_code_chunks``. Spellings (a store without term codes,
+    #: or the code path off): every pattern is read through
+    #: ``match_column_chunks``, which hands a chunk over as one Python list of
+    #: strings per column, all alive until its last row is read. So a scan of
+    #: a large store holds one chunk, not its whole match, and a consumer
+    #: that stops early reads no further than the chunk it is in. A full read
+    #: takes as long with chunks of 65,536 rows.
+    triples_chunk_rows: int = 16_384
 
 
 #: The settings every module reads.

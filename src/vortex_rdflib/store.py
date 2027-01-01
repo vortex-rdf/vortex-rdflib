@@ -33,7 +33,7 @@ def _term_debug(t):
 
 def _string_chunks(native: boundary.NativeHandle, pattern: tuple, columns: tuple[str, ...]):
     """The match of the quad pattern ``pattern`` as spellings, in chunks of at
-    most ``SETTINGS.spelling_chunk_rows`` rows: per chunk, one list of
+    most ``SETTINGS.triples_chunk_rows`` rows: per chunk, one list of
     N-Triples strings per name in ``columns`` (vortex-rdf's
     ``match_column_chunks``). A read holds about one chunk's terms; its
     callers walk a chunk's rows with ``zip``, which hands out the next row in
@@ -41,7 +41,7 @@ def _string_chunks(native: boundary.NativeHandle, pattern: tuple, columns: tuple
     the store's handle through the boundary, which races the query's token
     on the call and on every chunk."""
     return native.match_column_chunks(
-        *pattern, columns=columns, batch_rows=SETTINGS.spelling_chunk_rows
+        *pattern, columns=columns, batch_rows=SETTINGS.triples_chunk_rows
     )
 
 
@@ -457,7 +457,7 @@ class VortexRdflibStore(Store):
         """The rows of a quad pattern in the graph named ``g_n3`` as
         spellings — a layout without codes, or the code path off — from
         ``chunks``, the pattern's string columns (:func:`_string_chunks`),
-        ``SETTINGS.spelling_chunk_rows`` rows a chunk at most, so a read holds
+        ``SETTINGS.triples_chunk_rows`` rows a chunk at most, so a read holds
         about one chunk and a consumer that stops early stops the read; the
         boundary races the query's token on the call and on every chunk. A
         chunk holds the columns ``s``, ``p``, ``o``, and ``g`` unless
