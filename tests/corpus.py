@@ -481,6 +481,9 @@ QUERIES = [
     """SELECT ?y ?c WHERE {
         { SELECT ?y (COUNT(?x) AS ?c) WHERE { ?x <http://ex.org/knows> ?y } GROUP BY ?y }
         ?y <http://ex.org/name> ?n }""",
+    # BSBM BI Q2's shape on a product the data lacks: no row, so no group
+    """SELECT ?x ?n WHERE { ?x <http://ex.org/name> ?m
+        { SELECT ?x (COUNT(?y) AS ?n) WHERE { ?x <http://ex.org/nothing> ?y } GROUP BY ?x } }""",
     # --- group joins rdflib solves side by side (a Join below makes them non-lazy):
     # duplicates kept, and an unbound GROUP BY key compatible with any term
     """SELECT ?x WHERE { { ?x <http://ex.org/age> ?a . { ?x <http://ex.org/name> ?n } }

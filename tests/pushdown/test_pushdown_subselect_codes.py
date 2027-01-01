@@ -18,7 +18,7 @@ from rdflib.plugins.sparql import algebra, evaluate
 from rdflib.plugins.sparql.operators import register_custom_function, unregister_custom_function
 from rdflib.plugins.sparql.parser import parseQuery
 from tests import oracle
-from tests.support import both_ways, captured_trace
+from tests.support import both_ways, captured_trace, left_to_rdflib
 from vortex_rdf import serialize_rdf
 
 from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
@@ -82,6 +82,8 @@ OVER = {
         { SELECT (COUNT(*) AS ?n) WHERE { ?o <http://ex/product> ?p } } }""",
     "inner-no-rows": """SELECT (COUNT(*) AS ?c) (MAX(?n) AS ?m) WHERE {
         { SELECT (COUNT(*) AS ?n) WHERE { ?p <http://ex/none> ?x } } }""",
+    "inner-no-groups": """SELECT (COUNT(*) AS ?c) (MAX(?n) AS ?m) WHERE {
+        { SELECT ?p (COUNT(*) AS ?n) WHERE { ?p <http://ex/none> ?x } GROUP BY ?p } }""",
     "filter-over": f"""SELECT ?f (COUNT(*) AS ?c) WHERE {{ {{ {_PER_PRODUCT} }} FILTER(?n > 1) }}
         GROUP BY ?f""",
     "nested-twice": f"""SELECT (MAX(?m) AS ?top) WHERE {{
@@ -169,14 +171,11 @@ IN_GRAPHS = {
 
 #: Where rdflib departs from SPARQL in ways the hook keeps, by name: rdflib
 #: solves a sub-SELECT under ``GRAPH ?g`` in each named graph (Oxigraph 0.5
-#: over every one), gives a GROUP BY over no rows a solution that binds
-#: nothing, and the labels of blank nodes are its own.
+#: over every one), and the labels of blank nodes are its own.
 RDFLIB = {
     "graph-variable": """SELECT ?g (MAX(?n) AS ?m) WHERE { GRAPH ?g {
         { SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <http://ex/score> ?v } GROUP BY ?s } } }
         GROUP BY ?g""",
-    "group-by-over-no-rows": """SELECT (COUNT(*) AS ?c) (MAX(?n) AS ?m) WHERE {
-        { SELECT ?p (COUNT(*) AS ?n) WHERE { ?p <http://ex/none> ?x } GROUP BY ?p } }""",
     "blank-node-keys": f"""SELECT ?p (SAMPLE(?p) AS ?s) (COUNT(*) AS ?c) WHERE {{
         {{ {_PER_PRODUCT} }} }} GROUP BY ?p""",
 }
@@ -296,11 +295,6 @@ def _events(trace: list[dict], name: str) -> list[dict]:
     return [event for event in trace if event["event"] == name]
 
 
-def _handed_back(trace: list[dict]) -> list[str]:
-    """The nodes handed back to rdflib, in order."""
-    return [event["algebra_node"] for event in _events(trace, "eval_part_fallback")]
-
-
 def _leaves(trace: list[dict]) -> list[dict]:
     """The sub-SELECTs solved as leaves of a block."""
     solved = _events(trace, "block_operator_complete")
@@ -344,7 +338,7 @@ def test_the_aggregate_folds_the_sub_select_s_codes(quads_file, monkeypatch, cap
     _rows(dataset, sparql)
     trace = captured_trace(capsys)
     subselects = sparql.count("SELECT") - 1
-    assert "AggregateJoin" not in _handed_back(trace)
+    assert "AggregateJoin" not in left_to_rdflib(trace)
     assert len(_leaves(trace)) == len(_events(trace, "subselect_solved")) == subselects
     assert tables == []
 

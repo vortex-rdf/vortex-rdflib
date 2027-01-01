@@ -8,7 +8,7 @@ lazy join or an OPTIONAL, so the answers are checked against Oxigraph's."""
 import pytest
 from rdflib import Dataset, URIRef, Variable
 from tests import oracle
-from tests.support import captured_trace
+from tests.support import captured_trace, left_to_rdflib
 from vortex_rdf import serialize_rdf
 
 from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
@@ -169,11 +169,6 @@ def _events(trace: list[dict], name: str) -> list[dict]:
 _GROUP_NODES = frozenset({"AggregateJoin", "Filter", "Join", "LeftJoin", "Minus"})
 
 
-def _handed_back(trace: list[dict]) -> list[str]:
-    """The nodes handed back to rdflib, in order."""
-    return [event["algebra_node"] for event in _events(trace, "eval_part_fallback")]
-
-
 def _leaves(trace: list[dict]) -> list[dict]:
     """The sub-SELECTs solved as leaves of a block."""
     solved = _events(trace, "block_operator_complete")
@@ -197,7 +192,7 @@ def test_the_group_is_solved_in_code_space(quads_file, monkeypatch, capsys, spar
     trace = captured_trace(capsys)
     subselects = sparql.count("SELECT") - 1
     assert len(_leaves(trace)) == len(_events(trace, "subselect_solved")) == subselects
-    assert [node for node in _handed_back(trace) if node in _GROUP_NODES] == []
+    assert [node for node in left_to_rdflib(trace) if node in _GROUP_NODES] == []
     assert _events(trace, "join_over_solutions") == []
 
 
@@ -223,7 +218,7 @@ def test_a_graph_over_the_group_is_rdflibs_and_the_group_a_block(quads_file, mon
         ("<http://ex/b>", f'"4"^^{_INT}', f'"1"^^{_INT}'),
     ]
     trace = captured_trace(capsys)
-    handed_back = _handed_back(trace)
+    handed_back = left_to_rdflib(trace)
     assert "Graph" in handed_back
     assert [node for node in handed_back if node in _GROUP_NODES] == []
     assert _events(trace, "join_over_solutions") == []

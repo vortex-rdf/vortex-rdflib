@@ -199,6 +199,16 @@ def captured_trace(capsys) -> list[dict]:
     ]
 
 
+def left_to_rdflib(trace: list[dict]) -> list[str]:
+    """The nodes the hook leaves to rdflib, in order: those it hands back, and
+    each ``AggregateJoin`` whose groups rdflib's aggregates fold."""
+    return [
+        "AggregateJoin" if event["event"] == "groups_over_rdflib_rows" else event["algebra_node"]
+        for event in trace
+        if event["event"] in ("eval_part_fallback", "groups_over_rdflib_rows")
+    ]
+
+
 def native_call_events(trace, operation) -> list[dict]:
     return [
         e for e in trace if e["event"] == "native_call_complete" and e["operation"] == operation

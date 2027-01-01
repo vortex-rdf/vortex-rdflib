@@ -14,7 +14,7 @@ import pyoxigraph
 import pytest
 from rdflib import Dataset, URIRef, Variable
 from rdflib.plugins.sparql import evaluate
-from tests.support import both_ways, captured_trace
+from tests.support import both_ways, captured_trace, left_to_rdflib
 from vortex_rdf import serialize_rdf
 
 from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
@@ -171,7 +171,7 @@ def test_the_head_sorts_the_codes(store_path, monkeypatch, capsys, rdflib_heads,
     capsys.readouterr()
     _rows(dataset, SORTED[name])
     trace = captured_trace(capsys)
-    handed_back = [e["algebra_node"] for e in trace if e["event"] == "eval_part_fallback"]
+    handed_back = left_to_rdflib(trace)
     assert rdflib_heads == []
     assert handed_back == (["Project"] if name == "ranked-inside" else [])
 

@@ -9,13 +9,14 @@ folds the rows it keeps into its groups, and the pairs are never made
 (:func:`_product_fold`).
 """
 
-from collections import Counter
-from collections.abc import Callable, Sequence
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import compress
 from typing import Any, ClassVar
 
 from rdflib.plugins.sparql.aggregates import Aggregator
+from rdflib.plugins.sparql.evaluate import evalPart
 from rdflib.plugins.sparql.evalutils import _eval
 from rdflib.plugins.sparql.parserutils import CompValue
 from rdflib.plugins.sparql.sparql import FrozenBindings
@@ -33,8 +34,31 @@ from .relation import Relation
 def _eval_aggregate(ctx, store, part):
     """``AggregateJoin`` over a ``Group`` of a block, for COUNT, SUM, AVG,
     MIN, MAX and SAMPLE aggregates: its answer (:func:`_answer`) as rdflib's
-    solutions."""
-    return _solutions_of(ctx, store, _answer(ctx, store, part))
+    solutions. Where the hook has none, rdflib's aggregates fold the groups of
+    a ``GROUP BY`` (:func:`_grouped`); without one, the node is rdflib's."""
+    try:
+        answer = _answer(ctx, store, part)
+    except NotImplementedError:
+        group = nodes.field(part, "p")
+        if nodes.field(group, "expr") is None:
+            raise
+        trace.event("groups_over_rdflib_rows", algebra_node=nodes.field(group, "p").name)
+        return _grouped(ctx, group, nodes.field(part, "A"))
+    return _solutions_of(ctx, store, answer)
+
+
+def _grouped(ctx, group, aggregates) -> Iterator[FrozenBindings]:
+    """The solution of each group of a ``GROUP BY``: ``aggregates``, folded by
+    rdflib's ``Aggregator`` over the solutions rdflib gives the ``Group``
+    node. rdflib's ``evalAggregateJoin`` does the same, but adds a solution
+    that binds nothing where there are no rows, and so no group (§18.5.1,
+    vortex-rdflib#122)."""
+    keys = nodes.field(group, "expr")
+    groups: dict[tuple, Aggregator] = defaultdict(lambda: Aggregator(aggregates))
+    for row in evalPart(ctx, group):
+        groups[tuple([_eval(key, row, False) for key in keys])].update(row)
+    for folded in groups.values():
+        yield FrozenBindings(ctx, folded.get_bindings())
 
 
 def _solutions_of(ctx, store, answer, picks: Sequence[int] | None = None):
@@ -432,13 +456,13 @@ def _aggregate_rows(ctx, store, rel: Relation, group_vars, counts, samples, fold
 
 def _no_groups(counts, folds, implicit_group: bool) -> list[dict]:
     """The aggregate over no rows: without a GROUP BY, the one group of no
-    rows — each COUNT, SUM and AVG ``0`` — and otherwise rdflib's row of no
-    bindings."""
-    if implicit_group:
-        row = {res: Literal(0) for res, _, _ in counts}
-        row |= {fold.res: _ZERO for fold in folds if fold.agg.name in _SUMS}
-        return [row]
-    return [{}]
+    rows — each COUNT, SUM and AVG ``0`` — and with one no group, as
+    :func:`_grouped` has it."""
+    if not implicit_group:
+        return []
+    row = {res: Literal(0) for res, _, _ in counts}
+    row |= {fold.res: _ZERO for fold in folds if fold.agg.name in _SUMS}
+    return [row]
 
 
 def _merged_groups(store, groups: dict, tallied: list, codes: set) -> tuple[list, dict]:

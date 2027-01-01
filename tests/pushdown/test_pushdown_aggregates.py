@@ -14,7 +14,8 @@ import pyoxigraph
 import pytest
 from rdflib import Graph, Literal, URIRef
 from rdflib.namespace import XSD
-from tests.support import run, store_file, trace_events, typed
+from tests import oracle
+from tests.support import left_to_rdflib, row_key, run, store_file, trace_events, typed
 
 from vortex_rdflib import VortexRdflibStore, filters, register_sparql_pushdown
 from vortex_rdflib.filters import values
@@ -83,7 +84,7 @@ def _taken(graph, sparql, capsys, monkeypatch):
     monkeypatch.delenv("VORTEX_RDF_TRACE_QUERY")
     offered = [e for e in events if e.get("algebra_node") == "AggregateJoin"]
     assert any(e["event"] == "eval_part_start" for e in offered)
-    return rows, not any(e["event"] == "eval_part_fallback" for e in offered)
+    return rows, "AggregateJoin" not in left_to_rdflib(events)
 
 
 def _rdflib_over_the_same_rows(graph, sparql, monkeypatch):
@@ -320,6 +321,103 @@ def test_groups_without_values(tmp_path, capsys, monkeypatch):
         rows, taken = _taken(graph, f"SELECT {aggregates} WHERE {{ {body} }}", capsys, monkeypatch)
         assert taken
         assert rows == expected
+
+
+#: ``GROUP BY``s over no rows, by name, whose aggregates the hook folds.
+NO_GROUPS = {
+    "count": "SELECT ?s (COUNT(*) AS ?r) WHERE { ?s ex:nothing ?x } GROUP BY ?s",
+    "folds": """SELECT ?s (SUM(?x) AS ?r) (MAX(?x) AS ?m) WHERE { ?s ex:nothing ?x }
+        GROUP BY ?s""",
+    "key-alone": "SELECT ?s WHERE { ?s ex:nothing ?x } GROUP BY ?s",
+    # The 1 is bound above the group's solution, which binds nothing itself.
+    "constant": "SELECT (1 AS ?r) WHERE { ?s ex:nothing ?x } GROUP BY ?s",
+    "having": """SELECT ?s (MAX(?x) AS ?r) WHERE { ?s ex:nothing ?x } GROUP BY ?s
+        HAVING (!BOUND(?s))""",
+    # A cross product of no pair, folded per row of one side.
+    "product": """SELECT ?s (SUM(?y) AS ?r) WHERE { ?s ex:p ?x . ?t ex:nothing ?y }
+        GROUP BY ?s""",
+}
+
+#: And those whose aggregates, or keys, are rdflib's.
+NO_GROUPS_OF_RDFLIB = {
+    "group-concat": "SELECT ?s (GROUP_CONCAT(?x) AS ?r) WHERE { ?s ex:nothing ?x } GROUP BY ?s",
+    "two-variables": "SELECT ?s (SUM(?x + ?y) AS ?r) WHERE { ?s ex:nothing ?x, ?y } GROUP BY ?s",
+    "expression-key": "SELECT (COUNT(*) AS ?r) WHERE { ?s ex:nothing ?x } GROUP BY STR(?s)",
+    "computed-key": """SELECT ?k (COUNT(*) AS ?r) WHERE { ?s ex:nothing ?x }
+        GROUP BY (STR(?s) AS ?k)""",
+}
+
+_GROUPINGS = NO_GROUPS | NO_GROUPS_OF_RDFLIB
+
+#: Queries with one of them as a sub-SELECT (``{}``), by name: a solution that
+#: binds nothing would show in each but the last two.
+AROUND = {
+    # BSBM BI Q2's shape: the solution would join every row.
+    "beside": "SELECT ?t ?r WHERE {{ ?t ex:p ?v {{ {} }} }}",
+    "alone": "SELECT (COUNT(*) AS ?n) WHERE {{ {{ {} }} }}",
+    "union": "SELECT (COUNT(*) AS ?n) WHERE {{ {{ ?t ex:p ?v }} UNION {{ {} }} }}",
+    "exists": "SELECT ?t WHERE {{ ?t ex:p ?v FILTER EXISTS {{ {} }} }}",
+    "not-exists": "SELECT ?t WHERE {{ ?t ex:p ?v FILTER NOT EXISTS {{ {} }} }}",
+    "optional": "SELECT ?t ?r WHERE {{ ?t ex:p ?v OPTIONAL {{ {} }} }}",
+    "minus": "SELECT ?t WHERE {{ ?t ex:p ?v MINUS {{ {} }} }}",
+}
+
+
+@pytest.mark.parametrize("around", AROUND.values(), ids=AROUND.keys())
+@pytest.mark.parametrize("grouping", _GROUPINGS.values(), ids=_GROUPINGS.keys())
+def test_a_group_by_over_no_rows_has_no_solution(tmp_path, grouping, around):
+    """There is a group per key the rows have (§18.5.1), so none of no rows.
+    rdflib's evaluator makes one solution instead, which binds nothing and
+    so joins every row (vortex-rdflib#122)."""
+    lines = _lines([typed("1", "integer"), typed("2", "integer")])
+    sparql = PREFIXES + around.format(grouping)
+    rows = [row_key(row) for row in run(_graph(tmp_path, lines), sparql)]
+    assert rows == oracle.query_rows("".join(lines), sparql)
+
+
+@pytest.mark.parametrize("grouping", _GROUPINGS.values(), ids=_GROUPINGS.keys())
+def test_a_result_of_no_groups_is_empty(tmp_path, grouping):
+    """rdflib's results count a solution that binds nothing, and write it to
+    JSON and CSV, though iterating over them skips it."""
+    graph = _graph(tmp_path, _lines([typed("1", "integer")]))
+    assert len(graph.query(PREFIXES + grouping)) == 0
+
+
+@pytest.mark.parametrize("name", _GROUPINGS)
+def test_who_answers_a_group_by_over_no_rows(tmp_path, capsys, monkeypatch, name):
+    """The hook, where it folds the aggregates over rows; the others stay
+    rdflib's."""
+    graph = _graph(tmp_path, _lines([typed("1", "integer")]))
+    monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
+    capsys.readouterr()
+    assert run(graph, PREFIXES + _GROUPINGS[name]) == []
+    left = "AggregateJoin" in left_to_rdflib(trace_events(capsys.readouterr().err))
+    assert left == (name in NO_GROUPS_OF_RDFLIB)
+
+
+@pytest.mark.parametrize(
+    "aggregates",
+    ["(COUNT(*) AS ?r) (SUM(?x) AS ?t) (MAX(?x) AS ?m)", "(GROUP_CONCAT(?x) AS ?r)"],
+    ids=["hook", "rdflib"],
+)
+def test_without_a_group_by_no_rows_are_a_group(tmp_path, aggregates):
+    lines = _lines([typed("1", "integer")])
+    sparql = PREFIXES + f"SELECT {aggregates} WHERE {{ ?s ex:nothing ?x }}"
+    rows = [row_key(row) for row in run(_graph(tmp_path, lines), sparql)]
+    assert rows == oracle.query_rows("".join(lines), sparql)
+    assert len(rows) == 1
+
+
+@pytest.mark.parametrize("key", ["?s", "STR(?s)"], ids=["hook", "rdflib"])
+def test_a_group_whose_solution_binds_nothing_is_kept(tmp_path, capsys, monkeypatch, key):
+    """The solution of a group of rows binds nothing either where only a
+    constant is selected, and each is one: a row per subject."""
+    lines = _lines([typed("1", "integer"), typed("2", "integer")])
+    sparql = f"SELECT (1 AS ?r) WHERE {{ ?s ex:p ?x }} GROUP BY {key}"
+    rows, taken = _taken(_graph(tmp_path, lines), sparql, capsys, monkeypatch)
+    assert [row_key(row) for row in rows] == oracle.query_rows("".join(lines), PREFIXES + sparql)
+    assert len(rows) == 2
+    assert taken == (key == "?s")
 
 
 @pytest.mark.parametrize(

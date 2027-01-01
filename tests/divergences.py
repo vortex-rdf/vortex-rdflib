@@ -16,8 +16,8 @@ class Divergence:
     rows it adds (each a tuple of N-Triples spellings, ``""`` for unbound),
     or the ASK answer; why (docs/pushdown.md, "SPARQL semantics"); and the
     operator rdflib breaks it on, ``of``: a FILTER's value (``"filter"``),
-    an OPTIONAL's row (``"optional"``), a group join's row (``"join"``) or
-    a sub-SELECT's (``"subselect"``)."""
+    an OPTIONAL's row (``"optional"``), a group join's row (``"join"``), a
+    sub-SELECT's (``"subselect"``) or an aggregate's (``"aggregate"``)."""
 
     why: str
     drop: tuple = ()
@@ -252,6 +252,15 @@ RDFLIB_DIVERGES: dict[str, Divergence] = {
         add=((_DAVE, ""), (_ERIN, ""), (_FRANK, ""), (_GINA, "")),
         of="subselect",
     ),
+    "SELECT ?x ?n WHERE { ?x <http://ex.org/name> ?m { SELECT ?x (COUNT(?y) AS ?n) "
+    "WHERE { ?x <http://ex.org/nothing> ?y } GROUP BY ?x } }": Divergence(
+        "a GROUP BY makes a group per key its rows have, so none of no rows (§18.5.1); "
+        "rdflib makes one solution, which binds nothing and so joins every row",
+        drop=tuple(
+            (who, "") for who in (_ALICE, _BOB, _CAROL, _DAVE, _ERIN, _FRANK, _GINA, "_:b0")
+        ),
+        of="aggregate",
+    ),
     "SELECT ?x WHERE { { ?x <http://ex.org/age> ?a . { ?x <http://ex.org/name> ?n } } "
     "{ { ?x <http://ex.org/name> ?m } UNION { ?x <http://ex.org/name> ?m } } }": Divergence(
         "a join keeps its sides' duplicates (§18.5), and the UNION holds each name twice; "
@@ -274,7 +283,7 @@ RDFLIB_DIVERGES: dict[str, Divergence] = {
 
 
 #: Every operator a divergence is about.
-EVERY_OPERATOR = frozenset({"filter", "optional", "join", "subselect"})
+EVERY_OPERATOR = frozenset({"filter", "optional", "join", "subselect", "aggregate"})
 
 
 def spec_corrected(sparql: str, answer, of: frozenset = EVERY_OPERATOR):

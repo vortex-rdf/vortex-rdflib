@@ -11,7 +11,7 @@ Oxigraph's."""
 import pytest
 from rdflib import Dataset
 from tests import oracle
-from tests.support import both_ways, captured_trace, store_file
+from tests.support import both_ways, captured_trace, left_to_rdflib, store_file
 from vortex_rdf import serialize_rdf
 
 from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
@@ -372,7 +372,7 @@ def _trace(monkeypatch, capsys, dataset: Dataset, sparql: str) -> list[dict]:
     capsys.readouterr()
     _rows(dataset, sparql)
     trace = captured_trace(capsys)
-    handed_back = [e["algebra_node"] for e in trace if e["event"] == "eval_part_fallback"]
+    handed_back = left_to_rdflib(trace)
     assert "AggregateJoin" not in handed_back
     return trace
 
@@ -475,7 +475,7 @@ def test_a_conjunct_that_draws_anew_leaves_the_aggregate_to_rdflib(quads_file, m
     capsys.readouterr()
     _rows(_dataset(quads_file), IMPURE)
     trace = captured_trace(capsys)
-    handed_back = [e["algebra_node"] for e in trace if e["event"] == "eval_part_fallback"]
+    handed_back = left_to_rdflib(trace)
     assert "AggregateJoin" in handed_back
     assert not [e for e in trace if e["event"] == "product_fold_complete"]
 

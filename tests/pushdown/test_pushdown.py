@@ -68,9 +68,10 @@ class Forcing:
     ``graph-mem`` over the triples, ``dataset-*`` over the quads, as a
     union-default ``Dataset``). Where the path leaves every FILTER
     (``rdflib_filters``), every OPTIONAL (``rdflib_optionals``), every group
-    join (``rdflib_joins``) or every sub-SELECT (``rdflib_subselects``) to
-    rdflib's evaluator, rdflib's semantics apply to it, so rdflib's answer is
-    the expected one even where it breaks SPARQL 1.1 there."""
+    join (``rdflib_joins``), every sub-SELECT (``rdflib_subselects``) or every
+    aggregate (``rdflib_aggregates``) to rdflib's evaluator, rdflib's
+    semantics apply to it, so rdflib's answer is the expected one even where
+    it breaks SPARQL 1.1 there."""
 
     settings: dict
     runs: tuple
@@ -79,6 +80,7 @@ class Forcing:
     rdflib_optionals: bool = False
     rdflib_joins: bool = False
     rdflib_subselects: bool = False
+    rdflib_aggregates: bool = False
 
     @property
     def corrected(self) -> frozenset:
@@ -89,6 +91,7 @@ class Forcing:
             "optional": self.rdflib_optionals,
             "join": self.rdflib_joins,
             "subselect": self.rdflib_subselects,
+            "aggregate": self.rdflib_aggregates,
         }
         return frozenset([of for of, left in to_rdflib.items() if not left])
 
@@ -128,6 +131,7 @@ FORCINGS = {
         rdflib_optionals=True,
         rdflib_joins=True,
         rdflib_subselects=True,
+        rdflib_aggregates=True,
     ),
     # The native term predicates off: every conjunct they would decide runs
     # on the Python fast route.

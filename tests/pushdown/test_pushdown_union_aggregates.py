@@ -10,7 +10,7 @@ Oxigraph's."""
 import pytest
 from rdflib import Dataset
 from tests import oracle
-from tests.support import both_ways, captured_trace
+from tests.support import both_ways, captured_trace, left_to_rdflib
 from vortex_rdf import serialize_rdf
 
 from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
@@ -208,10 +208,6 @@ def _traced(monkeypatch, capsys, dataset: Dataset, sparql: str) -> list[dict]:
     return captured_trace(capsys)
 
 
-def _handed_back(trace: list[dict]) -> list[str]:
-    return [e["algebra_node"] for e in trace if e["event"] == "eval_part_fallback"]
-
-
 def _unions(trace: list[dict]) -> list[dict]:
     """The UNION blocks the trace reports solved."""
     return [
@@ -234,7 +230,7 @@ def test_answers_as_sparql_does_over_wide_data(wide_file, in_memory, sparql):
 @pytest.mark.parametrize("sparql", NATIVE.values(), ids=NATIVE.keys())
 def test_the_union_is_a_block_of_the_aggregate(quads_file, monkeypatch, capsys, sparql):
     trace = _traced(monkeypatch, capsys, _dataset(quads_file), sparql)
-    assert "AggregateJoin" not in _handed_back(trace)
+    assert "AggregateJoin" not in left_to_rdflib(trace)
 
 
 @pytest.mark.parametrize("sparql", RDFLIB.values(), ids=RDFLIB.keys())
@@ -244,7 +240,7 @@ def test_other_unions_stay_rdflibs(quads_file, monkeypatch, capsys, sparql):
     with_pushdown, without = both_ways(dataset, sparql, runner=_rows)
     assert with_pushdown == without
     trace = _traced(monkeypatch, capsys, dataset, sparql)
-    assert "AggregateJoin" in _handed_back(trace)
+    assert "AggregateJoin" in left_to_rdflib(trace)
 
 
 def test_three_branches_are_one_block(quads_file, monkeypatch, capsys):
@@ -266,7 +262,7 @@ def test_each_branch_meets_the_left_rows(wide_file, monkeypatch, capsys, in_memo
         ("probe", 3, 3),
         ("hash", 3, 0),
     ]
-    assert "AggregateJoin" not in _handed_back(trace)
+    assert "AggregateJoin" not in left_to_rdflib(trace)
 
 
 def test_bsbm_q6_answers_as_sparql_does(quads_file, monkeypatch, capsys):
@@ -279,7 +275,7 @@ def test_bsbm_q6_answers_as_sparql_does(quads_file, monkeypatch, capsys):
     assert answers == [("http://ex/u1", f"{_XSD}float", 8.0)]
     assert oracle.query_rows(DATA, Q6) == [("<http://ex/u1>", f'"8"^^<{_XSD}float>')]
     trace = _traced(monkeypatch, capsys, dataset, Q6)
-    assert "AggregateJoin" not in _handed_back(trace)
+    assert "AggregateJoin" not in left_to_rdflib(trace)
 
 
 def test_a_union_outside_an_aggregate_keeps_the_joins_over_solutions(
