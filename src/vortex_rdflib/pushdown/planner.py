@@ -127,7 +127,8 @@ def _join_incremental_bgp(
     pattern that bound it, and the join keeps its rows to those codes.
     Before a step, a tuple conjunct the relation binds all but one variable
     of may become a restriction of the pattern binding that one
-    (:func:`_specialize_tuple_conjuncts`).
+    (:func:`_specialize_tuple_conjuncts`); where it narrows what the step
+    reads, the pattern is counted again and the step planned at those rows.
 
     A step over ``SETTINGS.pair_budget`` — a step whose pairs, counted once its
     two sides' product passes the budget, are more than the budget, a
@@ -171,9 +172,9 @@ def _join_incremental_bgp(
     clock = trace.stopwatch()
     if any(pat.unsatisfiable for pat in patterns):
         # A literal bound into subject or predicate position, or a keep that
-        # is an empty code column (IRIs the dictionary lacks, an empty ``IN``
-        # list, lists with no IRI in common): the block is empty whatever the
-        # other patterns count.
+        # admits no code (IRIs the dictionary lacks, an empty ``IN`` list, a
+        # range no term lies in): the block is empty whatever the other
+        # patterns count.
         for pat in patterns:
             pat.estimate = 0
     else:
@@ -252,16 +253,18 @@ def _join_incremental_bgp(
         if pat.estimate is None:
             # Next to a pattern of at most SETTINGS.probe_fanout rows, so not
             # counted when planned: counted here.
-            clock = trace.stopwatch()
-            count_limit = count_at_step(store, pat, running, counts)
-            stats.native_ns += clock()
-            stats.estimate_calls += 1
+            count_limit = count_at_step(store, pat, running, counts, stats)
         # The step works on a copy and keeps it only once it completes: a
         # step over the budget leaves the pattern as it was planned — unread,
         # its keep and deferred restrictions its own — for a later step.
         work = pat.copy()
         specialized = _specialize_tuple_conjuncts(store, work, left, tuples) if tuples else ()
-        estimate = pat.estimate
+        if work.nkeep is not pat.nkeep and (
+            work.unsatisfiable or matching._counts_keep(store, work)
+        ):
+            # A band narrowed what the step reads: planned at those rows.
+            count_limit = count_at_step(store, work, running, counts, stats)
+        estimate = work.estimate
         assert estimate is not None, "a step counts its pattern before it plans the join"
         step = _JoinStep(execution_index, work, running, estimate, count_limit, len(shared))
         if link is not None:
@@ -393,9 +396,9 @@ def _specialize_tuple_conjuncts(store, pat: Pattern, rel: Relation, tuples) -> l
     ``?v < ?ref + N && ?v > ?ref - N`` once an anchor pattern has bound
     ``?ref``. With those values substituted (rdflib's own evaluator computes
     the constant side, ``?ref + N``), a shape vortex-rdf decides
-    (:func:`filters.specialize`) joins ``pat``'s deferred restrictions and is
-    evaluated over the codes ``pat`` brings — the rows its match returns, or
-    the rows its probes reach. Every row the BGP then yields passes the
+    (:func:`filters.specialize`) restricts ``pat`` as any conjunct of its
+    variable does (:func:`matching.restrict`): a band narrows its match or
+    its probes. Every row the BGP then yields passes the
     conjunct, which the step marks applied once it completes: neither the
     mid-join prune nor the FILTER above evaluates it again. ``pat`` is the
     step's copy, so a step that goes back over the budget leaves the
@@ -404,6 +407,7 @@ def _specialize_tuple_conjuncts(store, pat: Pattern, rel: Relation, tuples) -> l
     Returns the conjuncts it specialized.
     """
     specialized: list = []
+    proxies: dict = {}  # a variable of `pat` -> its conjuncts
     single: dict = {}
     for conjunct in tuples:
         free = [v for v in conjunct.vars if v not in rel.schema]
@@ -423,8 +427,7 @@ def _specialize_tuple_conjuncts(store, pat: Pattern, rel: Relation, tuples) -> l
             proxy = filters.specialize(conjunct, var, consts)
             if proxy is None:
                 continue
-            deferred = pat.deferred
-            pat.deferred = {**deferred, var: [*deferred.get(var, ()), proxy]}
+            proxies.setdefault(var, []).append(proxy)
             specialized.append(conjunct)
             if trace.active() is not None:
                 trace.event(
@@ -433,6 +436,8 @@ def _specialize_tuple_conjuncts(store, pat: Pattern, rel: Relation, tuples) -> l
                     variable=str(var),
                     native_predicate=None if proxy.decision is None else proxy.decision.kind,
                 )
+    if proxies:
+        matching.restrict(store, pat, proxies)
     return specialized
 
 
@@ -547,16 +552,24 @@ def _fits(rel: Relation, pat: Pattern, memo: dict) -> bool:
     return key.join_count(match[pat.varpos[var][0]]) <= SETTINGS.pair_budget
 
 
-def count_at_step(store, pat: Pattern, running: int, counts: dict) -> int:
+def count_at_step(
+    store, pat: Pattern, running: int, counts: dict, stats: _BgpStats | None = None
+) -> int:
     """Count ``pat`` at the step that joins it to a relation of ``running``
-    rows — a pattern the plan left uncounted, or a block's one-pattern side
-    — only as far as the probe-or-match decision (:func:`step_rule`) needs:
-    up to ``running * SETTINGS.probe_fanout + 1``, an answer at that cap a
-    lower bound (``estimate_capped``, :func:`_fits`). The count is the
-    pattern's, kept whether or not the step completes. Returns the cap."""
+    rows — a pattern the plan left uncounted, a step's copy that a tuple
+    conjunct narrowed, or a block's one-pattern side — only as far as the
+    probe-or-match decision (:func:`step_rule`) needs: up to ``running *
+    SETTINGS.probe_fanout + 1``, an answer at that cap a lower bound
+    (``estimate_capped``, :func:`_fits`). The count is the pattern's, kept
+    whether or not the step completes, and is booked on ``stats`` when given.
+    Returns the cap."""
+    clock = trace.stopwatch()
     count_limit = running * SETTINGS.probe_fanout + 1
     pat.estimate = matching._count_pattern(store, pat, counts, limit=count_limit)
     pat.estimate_capped = pat.estimate >= count_limit
+    if stats is not None:
+        stats.native_ns += clock()
+        stats.estimate_calls += 1
     return count_limit
 
 

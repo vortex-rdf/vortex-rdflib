@@ -41,14 +41,14 @@ SELF_LOOP = _PREFIX + "SELECT ?s ?k WHERE { ?s :ra ?k . ?k :loop ?k }"
 #: Ten answers.
 _TIER_BODY = "?s :ta ?x . ?s :tl ?c . ?x :tl ?d"
 REORDER = _PREFIX + f"SELECT ?s ?x ?c ?d WHERE {{ {_TIER_BODY} }}"
-#: 120 `sa` rows bind `?k` to one literal, so the FILTER is a prefix test of
-#: `?c` alone for the pattern that binds it. `?c :sl ?s` (pattern 0) comes
+#: 120 `sa` rows bind `?k` to one literal, so the FILTER is a search of `?c`'s
+#: text alone for the pattern that binds it. `?c :sl ?s` (pattern 0) comes
 #: first: its 120 `spc` rows that pass make 120 pairs. `?s :sl ?c` (pattern
 #: 1) makes 2 of the seed rows, `sp0`'s two `sl` rows, and one of them fails
 #: the test.
 SPECIALIZED = (
     _PREFIX + "SELECT ?s ?k ?c WHERE { ?s :sa ?k . ?s :sl ?c . ?c :sl ?s "
-    "FILTER(STRSTARTS(STR(?c), ?k)) }"
+    "FILTER(CONTAINS(STR(?c), ?k)) }"
 )
 #: `c0`'s nine keys against every statement that has one as its object: their
 #: nine `has` and nine `ref` statements. Counted at its step up to the nine

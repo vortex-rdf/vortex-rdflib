@@ -241,6 +241,8 @@ QUERIES = [
         FILTER(?a > 10) }""",
     """SELECT ?x ?n WHERE { ?x <http://ex.org/name> ?n . ?x <http://ex.org/age> ?a
         FILTER(?a > 10 && lang(?n) = "en") }""",
+    """SELECT ?x ?n WHERE { ?x <http://ex.org/name> ?n . ?x <http://ex.org/age> ?a
+        FILTER(?a < 100 && ?a != 7 && contains(?n, "o")) }""",
     """SELECT ?x WHERE { ?x <http://ex.org/knows> ?y . ?y <http://ex.org/name> ?n
         FILTER(regex(?n, "^C")) }""",
     'SELECT ?x WHERE { ?x <http://ex.org/code> ?c FILTER(?c = "x"^^<http://ex.org/dt>) }',

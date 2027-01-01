@@ -54,9 +54,10 @@ def test_restriction_trace_reports_distinct_bindings_and_rows(tmp_path, capsys, 
 
 
 def test_native_candidate_trace(tmp_path, capsys, monkeypatch):
-    """A conjunct vortex-rdf decides is traced as the filter_codes call it
-    made — its kind and how many codes it was sent, passed and left
-    undecided — beside the restriction it served; no keep rides the match."""
+    """A conjunct vortex-rdf decides over candidates is traced as the
+    filter_codes call it made — its kind and how many codes it was sent,
+    passed and left undecided — beside the restriction it served; no keep
+    rides the match."""
     source = tmp_path / "native.nt"
     source.write_text(
         "".join(
@@ -73,18 +74,16 @@ def test_native_candidate_trace(tmp_path, capsys, monkeypatch):
     store._union_has_repeats()  # the file's one-time bookkeeping is not a query's cost
     monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
     rows = list(
-        graph.query(
-            'SELECT ?s WHERE { ?s <http://ex/name> ?n FILTER(langMatches(lang(?n), "FR")) }'
-        )
+        graph.query('SELECT ?s WHERE { ?s <http://ex/name> ?n FILTER(STRENDS(STR(?n), "1")) }')
     )
     payloads = trace_events(capsys.readouterr().err)
-    assert len(rows) == 10
+    assert len(rows) == 3
     [call] = [e for e in payloads if e["event"] == "native_filter_complete"]
-    assert (call["kind"], call["candidate_codes"]) == ("lang_matches", 30)
-    assert (call["passed_codes"], call["undecided_codes"]) == (10, 0)
+    assert (call["kind"], call["candidate_codes"]) == ("strends", 30)
+    assert (call["passed_codes"], call["undecided_codes"]) == (3, 0)
     assert not [e for e in payloads if e["event"] == "bgp_native_restriction"]
     [record] = [e for e in payloads if e["event"] == "bgp_restriction_complete"]
-    assert (record["input_rows"], record["output_rows"]) == (30, 10)
+    assert (record["input_rows"], record["output_rows"]) == (30, 3)
     assert record["native_predicate_count"] == 1
     match = next(
         e

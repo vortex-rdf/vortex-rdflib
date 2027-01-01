@@ -185,12 +185,13 @@ vortex term codes instead of leaving them to rdflib's per-row evaluation: basic
 graph patterns, `FILTER`, `OPTIONAL`, `MINUS`, `FILTER (NOT) EXISTS`, nested groups and `VALUES`, projection, `DISTINCT`, `ORDER BY`, `LIMIT`/`OFFSET`,
 `ASK` and `COUNT` aggregates above them. Anything else is evaluated by
 rdflib. Much of that work runs inside vortex-rdf itself: batched counts and
-probes, FILTER predicates evaluated over the codes a query produces (`REGEX`,
-`CONTAINS`, `STRSTARTS`, `STRENDS`, numeric comparisons, `lang`, `datatype`),
-kind tests and IRI equality applied inside the scans, `LIMIT` and `ASK`
-stopping the scan, native joins, distinct and group counts over the code
-columns. How each pushdown works, and where in the code it runs, is described
-in [docs/pushdown.md](docs/pushdown.md); the switches to disable or narrow it
+probes, FILTER conditions applied inside the scans (comparisons with a number,
+a date or a dateTime, `lang`, `datatype`, IRI prefixes, kind tests, IRI
+equality) or evaluated over the codes a query produces (`REGEX`, `CONTAINS`,
+`STRSTARTS`, `STRENDS`), `LIMIT` and `ASK` stopping the scan, native joins,
+distinct and group counts over the code columns. How each pushdown works, and
+where in the code it runs, is described in
+[docs/pushdown.md](docs/pushdown.md); the switches to disable or narrow it
 are in the table below.
 
 **FILTER semantics.** Where rdflib's evaluator and SPARQL 1.1 disagree —
@@ -263,7 +264,7 @@ value it refuses raises `ValueError`, naming the variable.
 | `VORTEX_RDF_DISABLE_PUSHDOWN=1` | Keep rdflib's default evaluator for every operator (see [docs/pushdown.md](docs/pushdown.md)) |
 | `VORTEX_RDF_PUSHDOWN_OPS=<list>` | Only push down the listed algebra nodes (`BGP,Filter,Project,...`; `bgp` = basic graph patterns only) |
 | `VORTEX_RDF_FILTER_FAST=0` | Evaluate every FILTER value through rdflib's expression evaluator (still once per distinct value), with rdflib's semantics |
-| `VORTEX_RDF_NATIVE_FILTERS=0` | Evaluate no FILTER conjunct inside vortex-rdf (no `filter_codes` or `filter_codes_all` calls, no kind-test or IRI-equality keeps on the scans): every value goes through the Python routes |
+| `VORTEX_RDF_NATIVE_FILTERS=0` | Evaluate no FILTER conjunct inside vortex-rdf (no `filter_codes`, `filter_codes_all` or `filter_ranges_all` calls, and no FILTER applied inside the scans): every value goes through the Python routes |
 | `VORTEX_RDF_PAIR_BUDGET=<n>` | The most row pairs one join step of a basic graph pattern builds at once: an integer of at least 0, 16,777,216 by default. A step over it is streamed, reordered around or left to rdflib (see [docs/pushdown.md](docs/pushdown.md#the-pair-budget)) |
 | `VORTEX_RDF_CODE_PREDICATES=0` | Ablation: answer kind tests, IRI equality and IRI inequality through decoded values, not as code ranges and code sets |
 | `VORTEX_RDF_COUNT_ORDER=0` | Ablation: order a pattern's joins by their bound positions, with no native counts, and probe every connected step |

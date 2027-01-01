@@ -24,7 +24,8 @@ class Pushed:
     They travel wherever the block solvers pass them — a group join's
     sides, an OPTIONAL's or a MINUS's left side, a GRAPH block — and never
     an OPTIONAL's or a MINUS's right side, where dropping a row would change
-    the answer: that side gets :data:`NOTHING`.
+    the answer: a MINUS's gets :data:`NOTHING`, and an OPTIONAL's what of its
+    own condition narrows a match.
     """
 
     per_var: Mapping = MappingProxyType({})

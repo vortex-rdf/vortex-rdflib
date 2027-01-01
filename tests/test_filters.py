@@ -327,7 +327,7 @@ def test_a_date_is_parsed_once_however_often_it_is_compared(
     parsed once, an ill-typed one too."""
     parsed: list = []
     values = filters.values
-    for dt in (values._XSD_DATE, values._XSD_DATETIME):
+    for dt in (values.XSD_DATE, values.XSD_DATETIME):
         space, read = values._SPACES[dt]
         monkeypatch.setitem(
             values._SPACES,

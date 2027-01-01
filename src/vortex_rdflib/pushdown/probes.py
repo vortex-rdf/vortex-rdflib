@@ -8,9 +8,10 @@ join they make (:func:`_probe_join`), the rows it would make, counted
 from collections.abc import Generator, Iterable, Iterator, Sequence
 from itertools import islice
 
-from .. import boundary, filters, trace, union
+from vortex_rdf import U64Column
+
+from .. import boundary, filters, keeps, trace, union
 from ..settings import SETTINGS
-from ..terms import is_range
 from . import matching
 from .matching import Pattern
 
@@ -71,7 +72,7 @@ def _probe_counts(store, schema, rows, pat: Pattern) -> list | None:
     keep = {}
     for position, spec in pat.nkeep.items():
         if position in needed:
-            if not is_range(spec):
+            if isinstance(spec, U64Column):
                 return None
             keep[position] = spec
     pat.deferred = {}
@@ -343,7 +344,7 @@ def _probe_join(
     probe of a ``distinct`` pattern (the union over the graphs of a store
     where some triple is in several) is made a set of triples
     (:func:`union.distinct_rows`). The pattern's native keep narrows each probe on the
-    positions it leaves free (a code range inside the native match, a code
+    positions it leaves free (code ranges inside the native match, a code
     column over the rows it returns), as do ``row_preds`` over the extended
     row; with ``keep_unmatched`` a row without a continuation is kept, padded
     with None (a left join). Each batch's answers are pulled as the join
@@ -362,15 +363,15 @@ def _probe_join(
     eq_checks = [(pos[0], later) for pos in free.values() for later in pos[1:]]
     out_positions = [pos[0] for pos in free.values()]
     needed = sorted({idx for pos in free.values() for idx in pos})
-    # A code range rides every probe; a code column is tested on the rows a
+    # Code ranges ride every probe; a code column is tested on the rows a
     # probe returns, since the native layer would re-read it per probe.
     probe_keep, tests = {}, []
     for position, spec in pat.nkeep.items():
         if position in needed:
-            if is_range(spec):
-                probe_keep[position] = spec
+            if isinstance(spec, U64Column):
+                tests.append((position, keeps.holds(spec)))
             else:
-                tests.append((position, filters.native.keep_member(spec)))
+                probe_keep[position] = spec
     narrowing = matching._narrowing(probe_keep, limit=None if free else 1)
     patterns = _substituted_patterns(rows, pat, bound)
 

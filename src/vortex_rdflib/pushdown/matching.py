@@ -9,10 +9,9 @@ from dataclasses import dataclass, field, replace
 from rdflib.term import BNode, URIRef, Variable
 from vortex_rdf import U64Column
 
-from .. import boundary, filters, trace, union
+from .. import boundary, filters, keeps, trace, union
 from ..nodes import term_class
 from ..settings import SETTINGS
-from ..terms import is_range
 from . import relation
 from .relation import Relation
 
@@ -37,8 +36,8 @@ class Pattern:
     predicate position, a term the dictionary lacks or the parser rejects, a
     keep left empty); one found so at resolution keeps ``n3`` spelled.
 
-    ``nkeep`` narrows its native match per position (a code range, or an
-    ascending code column); ``deferred`` maps variables to the conjuncts
+    ``nkeep`` narrows its native match per position
+    (:mod:`vortex_rdflib.keeps`); ``deferred`` maps variables to the conjuncts
     still to be evaluated over the codes the pattern brings. Both mappings
     are replaced when they change, never mutated (:func:`_set_native_keep`),
     so a keep taken before stays whole and a copy (:meth:`copy`) shares them
@@ -109,12 +108,7 @@ def _pattern_key(pat: Pattern) -> tuple:
     nkeep = pat.nkeep
     if not nkeep:
         return pat.n3
-    narrowing = tuple(
-        sorted(
-            (position, ("range", *keep) if is_range(keep) else ("codes", keep))
-            for position, keep in nkeep.items()
-        )
-    )
+    narrowing = tuple(sorted((position, keeps.key(keep)) for position, keep in nkeep.items()))
     return (*pat.n3, narrowing)
 
 
@@ -161,7 +155,7 @@ def _counts_keep(store, pat: Pattern) -> bool:
     reference in 50 µs and a scan in 1–1.6 ms only up to the planner's
     small/large split, a lower bound that changed no plan."""
     opened = store._opened()
-    if pat.n3[0] is None and 0 in pat.nkeep and is_range(pat.nkeep[0]):
+    if pat.n3[0] is None and 0 in pat.nkeep and not isinstance(pat.nkeep[0], U64Column):
         return False
     return opened.point_lookup(pat.n3) and not opened.reads_by_reference(pat.n3)
 
@@ -341,10 +335,41 @@ def resolve(ctx, store, triple, scope, var_preds=None, index: int | None = None)
 
 def restrict(store, pat: Pattern, var_preds) -> None:
     """Give a resolved pattern the conjuncts of ``var_preds`` over its
-    variables: those vortex-rdf answers with a keep pushed into its native
-    match (:func:`_push_native_restrictions`), the others deferred to the
-    codes it brings (``Pattern.deferred``)."""
-    pat.deferred = _push_native_restrictions(store, pat, var_preds)
+    variables (:func:`filters.native.native_restriction`): what the order of
+    vortex-rdf's codes decides — a kind test, an IRI equality, a comparison
+    with a number or a date, a test of the datatype, the language or a prefix
+    — narrows its native match, at every position the variable takes, and the
+    conjuncts that leaves over join those deferred to the codes the pattern
+    brings (``Pattern.deferred``; :func:`_restrict_pattern`,
+    :func:`_probe_join`).
+
+    A keep drops only rows no solution holds, so it may narrow a variable
+    the relation will already bind when the pattern joins. One that admits no
+    code makes the pattern unsatisfiable, and nothing is counted or matched
+    for it."""
+    for var, positions in pat.varpos.items():
+        conjuncts = var_preds.get(var)
+        if not conjuncts:
+            continue
+        standing = store._opened().codes.kind_ranges.standing_at(positions)
+        keep, rest = filters.native.native_restriction(store, conjuncts, standing)
+        if keep is not None:
+            for position in positions:
+                _set_native_keep(pat, position, keep)
+        if rest:
+            pat.deferred = {**pat.deferred, var: [*pat.deferred.get(var, ()), *rest]}
+        pushed = [conjunct for conjunct in conjuncts if conjunct.keep is not None]
+        if pushed and trace.active() is not None:
+            trace.event(
+                "bgp_native_restriction",
+                original_pattern_index=pat.index,
+                variable=str(var),
+                pushed_predicate_count=len(pushed),
+                residual_predicate_count=len(rest),
+                keep=None if keep is None else trace.keep_summary({positions[0]: keep}),
+            )
+    if any(keeps.is_empty(keep) for keep in pat.nkeep.values()):
+        pat.unsatisfiable = True
 
 
 def _exclude_default_graph(store, pat: Pattern) -> None:
@@ -367,12 +392,12 @@ def _exclude_default_graph(store, pat: Pattern) -> None:
 
 
 def _set_native_keep(pat: Pattern, position: int, keep) -> None:
-    """Narrow the pattern's native match at ``position`` by ``keep`` (a code
-    range or an ascending code column), on top of any keep already there.
-    The pattern gets a new keep mapping, so one taken before stays whole."""
+    """Narrow the pattern's native match at ``position`` by ``keep``, on top
+    of any keep already there. The pattern gets a new keep mapping, so one
+    taken before stays whole."""
     nkeep = dict(pat.nkeep)
     if position in nkeep:
-        keep = filters.native.intersect_keeps([nkeep[position], keep])
+        keep = keeps.intersect([nkeep[position], keep])
     nkeep[position] = keep
     pat.nkeep = nkeep
 
@@ -406,44 +431,6 @@ def narrow_to(pat: Pattern, rel: Relation) -> None:
             pat.unsatisfiable = True
             return
         _keep_only(pat, var, codes)
-
-
-def _push_native_restrictions(store, pat: Pattern, var_preds) -> dict:
-    """Move the conjuncts vortex-rdf answers with a keep — kind tests and IRI
-    equality (:func:`filters.native.native_restriction`) — into the pattern's native
-    keep, at every position their variable takes; returns the residual
-    conjuncts per variable, evaluated over the codes the pattern brings
-    (:func:`_restrict_pattern`, :func:`_probe_join`).
-
-    The keep is exact, so it may narrow a variable the relation will already
-    bind when the pattern joins: the rows it drops could not have joined. A
-    code column left empty (IRIs the dictionary lacks, an empty ``IN`` list,
-    lists with no IRI in common) makes the pattern unsatisfiable, so nothing
-    is counted or matched for it.
-    """
-    residual: dict = {}
-    for var, positions in pat.varpos.items():
-        conjuncts = var_preds.get(var)
-        if not conjuncts:
-            continue
-        keep, rest = filters.native.native_restriction(store, conjuncts)
-        if keep is not None:
-            for position in positions:
-                _set_native_keep(pat, position, keep)
-            if trace.active() is not None:
-                trace.event(
-                    "bgp_native_restriction",
-                    original_pattern_index=pat.index,
-                    variable=str(var),
-                    pushed_predicate_count=len(conjuncts) - len(rest),
-                    residual_predicate_count=len(rest),
-                    keep=trace.keep_summary({positions[0]: keep}),
-                )
-        if rest:
-            residual[var] = rest
-    if any(not is_range(k) and not len(k) for k in pat.nkeep.values()):
-        pat.unsatisfiable = True
-    return residual
 
 
 def _restrict_pattern(store, pat: Pattern, var_preds) -> None:

@@ -14,10 +14,9 @@ def _solve_bgp(
 ) -> Relation:
     """Evaluate a BGP by matching one seed and probing connected patterns.
 
-    The filter conjuncts that are native keeps (see
-    :func:`filters.native.native_restriction`) become keeps on each pattern's native
-    match before anything is counted (see :func:`matching._push_native_restrictions`);
-    the others are evaluated over the codes the pattern brings
+    The filter conjuncts that are keeps narrow each pattern's native match
+    before anything is counted (:func:`matching.restrict`); the others are
+    evaluated over the codes the pattern brings
     (:func:`filters.evaluate_column`): vortex-rdf decides those with a native
     shape first, and only the codes it leaves undecided go to the Python
     routes. A single pattern with no such residual conjunct takes ``limit``

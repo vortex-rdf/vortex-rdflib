@@ -1,11 +1,12 @@
 """The native term predicates (``TermDict.filter_codes``) must give SPARQL
 1.1's answer wherever they give a definite one: a FILTER conjunct mapped to
-one (``filters.native.native_shape``) is answered by vortex-rdf over the codes
-a query produced (``native.evaluate``), so a disagreement would be a wrong
-answer, not a slow one. The answers are Oxigraph's (:mod:`tests.oracle`); the
-matrix of spellings is the fast route's (``test_filters``) plus the shapes the
-native value model treats specially: decimals against doubles, integers past
-2^53, 64-bit bounds, language subtags."""
+one (``filters.native.native_shape``) is answered by vortex-rdf, over the codes
+a query produced (``native.evaluate``) or as the ranges of the codes that pass
+(``native.native_restriction``), so a disagreement would be a wrong answer,
+not a slow one. The answers are Oxigraph's (:mod:`tests.oracle`); the matrix of
+spellings is the fast route's (``test_filters``) plus the shapes the native
+value model treats specially: decimals against doubles, integers past 2^53,
+64-bit bounds, language subtags, dates with and without a timezone."""
 
 from types import SimpleNamespace
 
@@ -22,11 +23,12 @@ from tests.support import (
     counting_term_dict,
     file_codes,
     filter_expr,
+    kept_codes,
     kind_ranges,
     run,
     typed,
 )
-from vortex_rdf import U64Column, serialize_rdf
+from vortex_rdf import TermPredicate, U64Column, serialize_rdf
 
 from vortex_rdflib import VortexRdflibStore, filters, register_sparql_pushdown, trace
 from vortex_rdflib.filters import native
@@ -86,6 +88,34 @@ EXTRA_SPELLINGS = [
     '"ABC"@en-gb',
     typed("042", "integer"),
     typed("1.50", "decimal"),
+    # dates and dateTimes: without a timezone, with one, a day and the 14
+    # hours that decide such a pair apart; midnight as hour 24, fractions of
+    # a second a microsecond holds and one it does not, years before the
+    # common era and past the fourth digit, and lexical forms of no value
+    typed("2008-04-26", "date"),
+    typed("2008-04-25", "date"),
+    typed("2008-04-27", "date"),
+    typed("2008-04-26Z", "date"),
+    typed("2008-04-26+14:00", "date"),
+    typed("2008-04-25-12:00", "date"),
+    typed("-0044-03-15", "date"),
+    typed("12008-04-26", "date"),
+    typed("2008-02-30", "date"),
+    typed("2008-04-26T00:00:00", "date"),
+    typed("2008-04-26T00:00:00", "dateTime"),
+    typed("2008-04-26T00:00:00Z", "dateTime"),
+    typed("2008-04-26T02:00:00+02:00", "dateTime"),
+    typed("2008-04-25T24:00:00", "dateTime"),
+    typed("2008-04-26T00:00:00.5", "dateTime"),
+    typed("2008-04-26T00:00:00.0000001", "dateTime"),
+    typed("2008-04-26T14:00:00Z", "dateTime"),
+    typed("2008-04-26T14:00:01Z", "dateTime"),
+    typed("2008-04-25T09:59:59Z", "dateTime"),
+    typed("12008-04-26T00:00:00", "dateTime"),
+    typed("soon", "dateTime"),
+    typed("2008-04-26", "dateTime"),
+    typed("2008-04-26T00:00:00Z", "dateTimeStamp"),
+    '"2008-04-26"',
 ]
 ALL_SPELLINGS = [s for s in SPELLINGS + EXTRA_SPELLINGS if s is not None]
 
@@ -112,9 +142,23 @@ MAPPED: list[tuple[str, tuple | native.IriIn | native.IriNotIn]] = [
     ('strstarts(str(?v), "b"^^xsd:string)', ("str_prefix", "b", "", None, True)),
 ]
 _INT = f'"5"^^<{XSD}integer>'
-for _op, _kind in filters.native._NUM_KINDS.items():
-    MAPPED.append((f"?v {_op} 5", (_kind, _INT)))
-    MAPPED.append((f"5 {filters.native._SWAPPED[_op]} ?v", (_kind, _INT)))
+#: A constant of each family of native comparisons, and how it is spelled.
+_COMPARED = [
+    ("num", "5", _INT),
+    ("date", '"2008-04-26"^^xsd:date', f'"2008-04-26"^^<{XSD}date>'),
+    ("date", '"2008-04-26Z"^^xsd:date', f'"2008-04-26Z"^^<{XSD}date>'),
+    ("datetime", '"2008-04-26T00:00:00"^^xsd:dateTime', f'"2008-04-26T00:00:00"^^<{XSD}dateTime>'),
+    (
+        "datetime",
+        '"2008-04-26T02:00:00+02:00"^^xsd:dateTime',
+        f'"2008-04-26T02:00:00+02:00"^^<{XSD}dateTime>',
+    ),
+]
+for _op, _comparison in native._COMPARISONS.items():
+    for _family, _constant, _spelled in _COMPARED:
+        _kind = f"{_family}_{_comparison}"
+        MAPPED.append((f"?v {_op} {_constant}", (_kind, _spelled)))
+        MAPPED.append((f"{_constant} {native._SWAPPED[_op]} ?v", (_kind, _spelled)))
 for _constant, _spelled in [
     ("5.5", f'"5.5"^^<{XSD}decimal>'),
     ("1e1", f'"10.0"^^<{XSD}double>'),
@@ -201,7 +245,7 @@ IRI_NOT_MAPPED = [
 MAPPED += IRI_NOT_MAPPED
 
 #: Tests of a term's kind alone, and the kinds each is true for: decided by
-#: kind, and a keep when those kinds run together.
+#: kind, and a keep of those kinds' ranges.
 KIND_MAPPED: list[tuple[str, set]] = [
     ("isIRI(?v)", {IRI}),
     ("isURI(?v)", {IRI}),
@@ -219,12 +263,13 @@ def _decide(store, decision, codes) -> tuple[set, list]:
     return decision.split(store, codes)
 
 
-def _one_range(kinds) -> bool:
-    """Whether ``kinds`` are a run of the kinds' code order, no ``""``."""
-    if not kinds or "" in kinds:
-        return False
-    positions = sorted(native.KIND_ORDER.index(kind) for kind in kinds)
-    return positions[-1] - positions[0] + 1 == len(positions)
+#: The kinds vortex-rdf decides by the order of the codes, without reading a
+#: candidate's term.
+BY_ORDER = {"datatype", "lang", "lang_matches", "str_prefix"} | {
+    f"{family}_{comparison}"
+    for family in ("num", "date", "datetime")
+    for comparison in ("lt", "le", "gt", "ge", "eq")
+}
 
 
 #: Shapes the mapping must leave to the Python routes: the native layer
@@ -243,6 +288,9 @@ UNMAPPED = [
     # constants that are no well-typed number, and shapes no native kind is
     '?v < "abc"^^xsd:integer',
     '?v < "300"^^xsd:byte',
+    '?v < "2008-02-30"^^xsd:date',
+    '?v != "soon"^^xsd:dateTime',
+    '?v < "2008"^^xsd:gYear',
     '?v < "5"',
     "?v < true",
     "?v IN (5, 6)",
@@ -306,10 +354,10 @@ def test_expression_maps_to_its_native_predicate(sparql_expr, expected):
 def test_a_kind_test_is_decided_by_the_kinds_it_holds_for(spelling_store, sparql_expr, kinds):
     """A test of the term's kind alone is evaluated once per kind: the kinds
     it is true for decide every code, as the specification answers, and are
-    a keep on the native match when their codes run together."""
+    a keep on the native match."""
     conjunct = filters._compile_conjunct(filter_expr(sparql_expr), (V,), {}, CTX)
     assert conjunct.decision == native.Kinds(frozenset(kinds))
-    assert conjunct.keep is (conjunct.decision if _one_range(kinds) else None)
+    assert conjunct.keep is conjunct.decision
     assert filters.native.native_shape(filter_expr(sparql_expr), V, {}) is None
     kind_of = file_codes(spelling_store).kind_ranges.kind_of
     for code in sorted(_all_codes(spelling_store)):
@@ -328,19 +376,49 @@ def test_a_conjunct_is_hashable_by_identity():
     assert len({a, b}) == 2 and a in {a} and b not in {a}
 
 
-def test_a_kind_decision_is_one_range_keep(spelling_store):
-    """A test of the term's kind alone is decided by the kinds it holds for;
-    kinds whose codes run together are also its keep on the native match,
-    one code range, and kinds apart are none."""
-    conjunct = filters._compile_conjunct(filter_expr("isIRI(?v) || isBlank(?v)"), (V,), {}, CTX)
-    assert conjunct.decision == native.Kinds(frozenset({IRI, BLANK}))
-    assert conjunct.keep is conjunct.decision
+@pytest.mark.parametrize("sparql_expr", [m[0] for m in MAPPED])
+def test_what_the_order_of_the_codes_decides_is_a_keep(sparql_expr):
+    """An IRI equality is a keep on the native match, its IRIs' codes, and so
+    is a predicate vortex-rdf decides by the order of the codes, their
+    ranges. ``!=`` admits all but a few codes, and a string function reads
+    each text: neither is one."""
+    conjunct = filters._compile_conjunct(filter_expr(sparql_expr), (V,), {}, CTX)
+    decision, keep = conjunct.decision, conjunct.keep
+    if isinstance(decision, FilterCodes) and decision.kind in BY_ORDER:
+        assert isinstance(keep, TermPredicate)
+        assert (keep.kind, keep.arg, keep.flags, keep.case, keep.as_str) == decision
+    else:
+        assert keep is (decision if isinstance(decision, native.IriIn) else None)
+
+
+def test_an_argument_vortex_rdf_refuses_is_no_keep():
+    """A double past the range of one: vortex-rdf takes no such predicate, so
+    it narrows no match, and its conjunct stays one the candidate codes
+    answer."""
+    conjunct = filters._compile_conjunct(filter_expr('?v < "1e400"^^xsd:double'), (V,), {}, CTX)
+    assert isinstance(conjunct.decision, FilterCodes) and conjunct.keep is None
+
+
+#: The positions a restricted variable takes, and the first and the last kind
+#: of the terms that can stand at all of them.
+STANDING = [
+    ((0,), IRI, BLANK),
+    ((1,), IRI, IRI),
+    ((2,), LITERAL, BLANK),
+    ((3,), IRI, BLANK),
+    ((0, 2), IRI, BLANK),
+    ((1, 2), IRI, IRI),
+    ((0, 1, 2, 3), IRI, IRI),
+]
+
+
+@pytest.mark.parametrize(("positions", "first", "last"), STANDING)
+def test_the_terms_that_can_stand_at_a_variables_positions(spelling_store, positions, first, last):
+    """A predicate is an IRI, and a subject or a graph's name no literal: the
+    codes of the terms a variable can take at its positions are one range,
+    without the default graph's empty name."""
     ranges = kind_ranges(spelling_store)
-    keep = native.keep_of(spelling_store, conjunct.keep)
-    assert native.is_range(keep) and keep == (ranges.range(IRI)[0], ranges.range(BLANK)[1])
-    apart = filters._compile_conjunct(filter_expr("isLiteral(?v) || isBlank(?v)"), (V,), {}, CTX)
-    assert apart.decision == native.Kinds(frozenset({LITERAL, BLANK}))
-    assert apart.keep is None
+    assert ranges.standing_at(positions) == (ranges.range(first)[0], ranges.range(last)[1])
 
 
 @pytest.mark.parametrize("sparql_expr", UNMAPPED)
@@ -587,10 +665,12 @@ def test_an_iri_the_parser_refuses_names_no_term(spelling_store, refused):
     codes = _all_codes(spelling_store)
     urn = file_codes(spelling_store).term_dict.encode("<urn:x>")
     keep = native.IriIn((refused, "<urn:x>"))
-    assert memoryview(native.keep_of(spelling_store, keep)).cast("Q").tolist() == [urn]
-    assert native.keep_decides(spelling_store, keep, codes) == ({urn}, [])
-    restriction, residual = native.native_restriction(spelling_store, [SimpleNamespace(keep=keep)])
-    assert memoryview(restriction).cast("Q").tolist() == [urn]
+    assert keep.split(spelling_store, codes) == ({urn}, [])
+    subjects = kind_ranges(spelling_store).standing_at((0,))
+    restriction, residual = native.native_restriction(
+        spelling_store, [SimpleNamespace(keep=keep)], subjects
+    )
+    assert kept_codes(restriction) == [urn]
     assert not residual
 
 
@@ -697,6 +777,100 @@ def test_predicates_decided_together_answer_as_one_by_one(
     for batch, sent in recording.batches:
         read = {LITERAL, IRI} if batch[0][2]["as_str"] else {LITERAL}
         assert sent == sorted(set(sent)) and {ranges.kind_of(code) for code in sent} <= read
+
+
+#: Conjunctions of one variable's conditions: each alone, those decided
+#: together, and keeps of different forms on one variable.
+CONJUNCTIONS = [
+    *([expr] for expr, _ in MAPPED + KIND_MAPPED),
+    *(conjunction for conjunction, _, _ in TOGETHER),
+    ["?v >= 5", "?v < 5"],
+    ["isLiteral(?v)", "isIRI(?v)"],
+    ["isLiteral(?v)", "?v != 5"],
+    ["isIRI(?v)", 'strstarts(str(?v), "http://ex.org/")'],
+    ["datatype(?v) = xsd:integer", "?v < 5", 'contains(str(?v), "0")'],
+    ["datatype(?v) = xsd:int", "?v < 7"],
+    ["?v IN (<http://ex.org/x>, <urn:x>)", 'strstarts(str(?v), "urn:")'],
+    ["?v IN (<http://ex.org/x>, <urn:x>)", "isIRI(?v)", "?v != <urn:x>"],
+    ['?v >= "2008-04-26"^^xsd:date', '?v < "2008-04-27"^^xsd:date'],
+    ['?v > "2008-04-25T12:00:00Z"^^xsd:dateTime', "?v != 5"],
+]
+
+
+# rdflib warns each time it builds the matrix's "maybe"^^xsd:boolean, an
+# ill-typed literal kept on purpose, for its evaluator.
+@pytest.mark.filterwarnings("ignore:Parsing weird boolean:UserWarning")
+@pytest.mark.parametrize("positions", [(0,), (1,), (2,)], ids=["subject", "predicate", "object"])
+@pytest.mark.parametrize("conjunction", CONJUNCTIONS, ids=" && ".join)
+def test_a_restriction_and_what_it_leaves_over_admit_the_codes_that_pass(
+    spelling_store, conjunction, positions
+):
+    """A keep on the native match admits no code that cannot stand at the
+    variable's positions, and none a conjunct fails for certain. What passes
+    the conjuncts left over are the codes that pass every one of them: with
+    none left over, the keep's codes are exactly those."""
+    conjuncts = _conjuncts(conjunction)
+    standing = kind_ranges(spelling_store).standing_at(positions)
+    passing = _passing_each(spelling_store, conjuncts, set(range(*standing)))
+    keep, residual = native.native_restriction(spelling_store, conjuncts, standing)
+    kept = kept_codes(standing if keep is None else keep)
+    assert set(kept) <= set(range(*standing)) and kept == sorted(set(kept))
+    assert filters.evaluate_column(spelling_store, residual, set(kept)) == passing
+    assert [conjunct for conjunct in conjuncts if conjunct in residual] == residual
+    # A keep that admits every code that can stand there narrows nothing.
+    assert keep is None or len(kept) < standing[1] - standing[0]
+
+
+#: Conditions over the spelling store's objects, and whether vortex-rdf leaves
+#: one of the codes that can pass undecided: a number or a date past what its
+#: value columns hold, or a literal under ``STR()``.
+LEFT_OVER = [
+    (["?v < 5"], True),
+    (["datatype(?v) = xsd:integer", "?v < 5"], True),
+    (["datatype(?v) = xsd:int", "?v < 7"], False),
+    (['?v < "2008-04-26"^^xsd:date'], True),
+    (["datatype(?v) = xsd:date", '?v < "2008-04-26"^^xsd:date'], True),
+    (['lang(?v) = "en"'], False),
+    (['langMatches(lang(?v), "en")', "isLiteral(?v)"], False),
+    (["datatype(?v) = xsd:dateTime"], False),
+    (['strstarts(str(?v), "http://ex.org/")'], True),
+    (['strstarts(str(?v), "http://ex.org/")', "isIRI(?v)"], False),
+    (["?v IN (<http://ex.org/x>, <urn:x>)", 'strstarts(str(?v), "urn:")'], False),
+]
+
+
+@pytest.mark.parametrize(
+    ("conjunction", "left_over"), LEFT_OVER, ids=[" && ".join(c) for c, _ in LEFT_OVER]
+)
+def test_only_an_undecided_code_the_keep_admits_leaves_a_condition_over(
+    spelling_store, conjunction, left_over
+):
+    """The ranges of a condition hold the codes vortex-rdf leaves undecided
+    too, and the condition is then still to be evaluated, over the codes the
+    match brings; another condition that fails those codes settles it."""
+    conjuncts = _conjuncts(conjunction)
+    standing = kind_ranges(spelling_store).standing_at((2,))
+    keep, residual = native.native_restriction(spelling_store, conjuncts, standing)
+    assert keep is not None
+    passing = _passing_each(spelling_store, conjuncts, set(range(*standing)))
+    assert (set(kept_codes(keep)) == passing) == (not residual)
+    assert bool(residual) == left_over
+
+
+def test_the_conditions_of_a_variable_are_one_call_for_ranges(spelling_store, monkeypatch):
+    """Every predicate of the variable that the order of the codes decides
+    goes into one filter_ranges_all call, and no candidate code is sent."""
+    conjuncts = _conjuncts(["?v > 4", "isLiteral(?v)", 'regex(?v, "a")', "?v < 6", "?v != 5"])
+    recording = RecordingTermDict(file_codes(spelling_store).term_dict)
+    monkeypatch.setattr(file_codes(spelling_store), "term_dict", recording)
+    standing = kind_ranges(spelling_store).standing_at((2,))
+    _, residual = native.native_restriction(spelling_store, conjuncts, standing)
+    assert [[kind for kind, _, _ in call] for call in recording.ranged] == [["num_gt", "num_lt"]]
+    assert recording.calls == [] and recording.batches == []
+    assert residual == [conjuncts[0], *conjuncts[2:]]
+    recording.ranged.clear()
+    native.native_restriction(spelling_store, conjuncts[1:3], standing)
+    assert recording.ranged == []
 
 
 def test_a_predicate_vortex_rdf_refuses_is_decided_alone(spelling_store, monkeypatch):
