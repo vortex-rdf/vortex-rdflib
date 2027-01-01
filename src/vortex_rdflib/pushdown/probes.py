@@ -344,7 +344,7 @@ def _probe_join(
     probe of a ``distinct`` pattern (the union over the graphs of a store
     where some triple is in several) is made a set of triples
     (:func:`union.distinct_rows`). The pattern's native keep narrows each probe on the
-    positions it leaves free (a code range inside the native match, a code
+    positions it leaves free (code ranges inside the native match, a code
     column over the rows it returns), as do ``row_preds`` over the extended
     row; with ``keep_unmatched`` a row without a continuation is kept, padded
     with None (a left join). Each batch's answers are pulled as the join
@@ -363,7 +363,7 @@ def _probe_join(
     eq_checks = [(pos[0], later) for pos in free.values() for later in pos[1:]]
     out_positions = [pos[0] for pos in free.values()]
     needed = sorted({idx for pos in free.values() for idx in pos})
-    # A code range rides every probe; a code column is tested on the rows a
+    # Code ranges ride every probe; a code column is tested on the rows a
     # probe returns, since the native layer would re-read it per probe.
     probe_keep, tests = {}, []
     for position, spec in pat.nkeep.items():

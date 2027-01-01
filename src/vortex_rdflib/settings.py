@@ -139,11 +139,11 @@ class Settings:
     #: (``VORTEX_RDF_FILTER_FAST=0`` sends every one to rdflib's evaluator;
     #: the equivalence tests run the matrix both ways).
     fast_filters: bool = True
-    #: Conjuncts with a native shape are decided inside vortex-rdf: kind
-    #: tests as code ranges, IRI equalities as code sets, the others over the
-    #: codes a query produced (``VORTEX_RDF_NATIVE_FILTERS=0`` keeps them on
-    #: the Python routes, for A/B measurements; turning the fast route off
-    #: turns these off too).
+    #: Conjuncts with a native shape are decided inside vortex-rdf: what the
+    #: order of its codes settles as the code ranges or the codes its matches
+    #: keep, the others over the codes a query produced
+    #: (``VORTEX_RDF_NATIVE_FILTERS=0`` keeps them on the Python routes, for
+    #: A/B measurements; turning the fast route off turns these off too).
     native_filters: bool = True
     #: Kind tests (``isIRI``, ``isLiteral``, ``isBlank``) and IRI equality
     #: are answered as code ranges and code sets (``VORTEX_RDF_CODE_PREDICATES=0``

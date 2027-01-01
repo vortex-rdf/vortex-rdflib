@@ -25,18 +25,18 @@ error propagates, and an ``UNKNOWN`` operand leaves the answer ``UNKNOWN``
 unless another settles it.
 
 How each single-variable conjunct is decided is settled once, when it is
-compiled (:func:`_compile_conjunct`), into typed fields, each ``None`` while
-its switch is off: ``kinds``, the term kinds a test of the variable's kind
-alone is true for, which decides every code without decoding it; ``keep``,
-an IRI equality or kinds whose codes run together, which the pushdown turns
-into a keep on the native match (:func:`.native.native_restriction`), so
-the rows that fail never cross into Python — a probed pattern carries a
-range into each probe and tests a code set on the rows the probe returns;
-and ``codes``, a predicate vortex-rdf answers over the distinct codes a
-query produced (:func:`.native.evaluate`, called from
-:func:`evaluate_column`), never over the whole dictionary, the codes it
-leaves undecided going down the two routes above. A variable's predicates
-that read the same codes are one native call (:class:`.native.AllOf`).
+compiled (:func:`_compile_conjunct`). Its ``decision`` splits the distinct
+codes a query produced into those that pass and those left to the two routes
+above (:func:`evaluate_column`): by the term kinds it holds for, by the codes
+of its IRIs, or as a predicate vortex-rdf answers over exactly those codes,
+never over the whole dictionary; a variable's predicates that read the same
+codes are one native call (:class:`.native.AllOf`). Its ``keep`` is what of
+the decision narrows a native match (:func:`.native.as_keep`): where the order
+of the codes settles it, a comparison with a number or a date say, the
+pushdown gives the match the code ranges that pass
+(:func:`.native.native_restriction`), so the rows that fail never cross into
+Python — a probed pattern carries the ranges into each probe and tests a code
+set on the rows the probe returns. Either is ``None`` while its switch is off.
 
 The modules: :mod:`.exprs` walks expression trees, :mod:`.values` holds
 SPARQL's value semantics over term views, :mod:`.compiler` compiles the fast
@@ -54,11 +54,12 @@ from rdflib.plugins.sparql.evalutils import _ebv as rdflib_ebv
 from rdflib.plugins.sparql.parserutils import CompValue
 from rdflib.plugins.sparql.sparql import FrozenBindings
 from rdflib.term import Variable
+from vortex_rdf import TermPredicate
 
 from .. import nodes
 from ..code_columns import code_column
 from ..settings import SETTINGS
-from ..terms import TermView, parse_spelling, view_of
+from ..terms import BLANK, IRI, LITERAL, TermView, parse_spelling, view_of
 from . import columns, compiler, exprs, native, values  # noqa: F401 - filters.values is public
 from .native import FilterCodes, IriIn, IriNotIn, Kinds
 from .values import ERROR, UNKNOWN
@@ -74,8 +75,8 @@ class Conjunct:
     ``decision`` over the codes a query produced — the term kinds a test of
     its kind alone holds for (``code_predicates``), an IRI equality or
     inequality (``native_filters`` and ``code_predicates``) or a predicate
-    ``filter_codes`` decides (``native_filters``) — and ``keep``, the one of
-    those a native match takes too (``native_filters``). For several
+    ``filter_codes`` decides (``native_filters``) — and ``keep``, what of
+    that narrows a native match (``native_filters``). For several
     variables, ``derived`` are the operands of one variable the fast route
     compiled apart (:class:`.compiler.Derived`), whose values a predicate
     over codes reads once per code (:func:`_code_env`), and ``compared`` is
@@ -90,7 +91,7 @@ class Conjunct:
     consts: dict = field(default_factory=dict)  # visible ctx-bound vars -> rdflib terms
     ctx: Any = None
     decision: Kinds | IriIn | IriNotIn | FilterCodes | None = None
-    keep: Kinds | IriIn | None = None
+    keep: Kinds | IriIn | TermPredicate | None = None
     derived: tuple = ()
     compared: compiler.Compared | None = None
 
@@ -172,7 +173,7 @@ def analyze_filter(expr, kept: frozenset | None, block_vars, ctx) -> FilterPlan:
 
 #: A view of each term kind, ``""`` (no term) included, for a predicate
 #: that reads its variable's kind alone.
-_KIND_VIEWS = tuple(TermView(kind, "") for kind in (*native.KIND_ORDER, ""))
+_KIND_VIEWS = tuple(TermView(kind, "") for kind in (LITERAL, IRI, BLANK, ""))
 
 
 def _compile_conjunct(expr, variables: tuple, consts: dict, ctx) -> Conjunct:
@@ -181,11 +182,10 @@ def _compile_conjunct(expr, variables: tuple, consts: dict, ctx) -> Conjunct:
     decides, by the switches, how it is answered: its fast route compiled
     over those constants (none when the fast routes are off, a constant has
     no term view or the expression is outside the whitelist); for a single
-    variable, the kinds it is true for when it reads the variable's kind
-    alone (evaluated once per kind), and its native decision — a keep (an
-    IRI equality, or kinds that run together), an IRI inequality, decided
-    by codes but no keep, or a ``filter_codes`` predicate
-    (:func:`.native.native_shape`)."""
+    variable, its decision — the kinds it is true for when it reads the
+    variable's kind alone (evaluated once per kind), or its native shape
+    (:func:`.native.native_shape`) — and what of that narrows a native match
+    (:func:`.native.as_keep`)."""
     derived: list = []
     fast = (
         compiler.compile_fast(expr, variables, consts, derived) if SETTINGS.fast_filters else None
@@ -194,16 +194,12 @@ def _compile_conjunct(expr, variables: tuple, consts: dict, ctx) -> Conjunct:
     if len(variables) == 1:
         if fast is not None and SETTINGS.code_predicates and compiler.is_kind_only(expr):
             decision = Kinds(frozenset(view.kind for view in _KIND_VIEWS if fast((view,)) is True))
-            if SETTINGS.native_filters and decision.one_range:
-                keep = decision
         elif SETTINGS.fast_filters and SETTINGS.native_filters:
             shape = native.native_shape(expr, variables[0], consts)
-            if isinstance(shape, FilterCodes):
+            if isinstance(shape, FilterCodes) or SETTINGS.code_predicates:
                 decision = shape
-            elif shape is not None and SETTINGS.code_predicates:
-                decision = shape
-                if isinstance(shape, IriIn):
-                    keep = shape
+        if SETTINGS.native_filters:
+            keep = native.as_keep(decision)
     compared = None if fast is None else compiler.compared(expr, variables, derived)
     return Conjunct(expr, variables, fast, consts, ctx, decision, keep, tuple(derived), compared)
 

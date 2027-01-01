@@ -1,12 +1,31 @@
-"""FILTER predicates evaluated by vortex-rdf over the codes a query produced.
+"""FILTER predicates vortex-rdf decides over term codes, no term decoded.
 
-A single-variable conjunct with a native shape (:func:`native_shape`)
-is answered by ``TermDict.filter_codes`` over the distinct codes its variable
-actually takes — the codes of a matched column, of the join step that binds
-the variable, or of the rows the probes reached — never over the whole
-dictionary, and nothing is remembered between calls. vortex-rdf answers each
-code passed, failed or undecided; the undecided ones go on to the Python
-routes (:func:`filters.evaluate_column`).
+A single-variable conjunct with a native shape (:func:`native_shape`) has a
+*decision*, which splits the codes a query produced into those it passes and
+those it leaves undecided (``split``), for the Python routes
+(:func:`filters.evaluate_column`):
+
+- a test of the term's kind alone holds for whole kinds, each one range of
+  codes (:class:`Kinds`);
+- an IRI equality (``?v = <iri>``, ``sameTerm``, ``?v IN (<iri>, ...)``) and
+  an IRI inequality (``?v != <iri>``, ``?v NOT IN (<iri>, ...)``) go by the
+  codes the dictionary gives their IRIs (:class:`IriIn`, :class:`IriNotIn`);
+- any other is a predicate of ``TermDict.filter_codes`` (:class:`FilterCodes`)
+  over the distinct codes its variable actually takes — the codes of a
+  matched column, of the join step that binds the variable, or of the rows
+  the probes reached — never over the whole dictionary, and nothing is
+  remembered between calls.
+
+Where the codes that pass are a few ranges, or the codes of a few IRIs, the
+decision is a *keep* as well (:func:`as_keep`): it narrows the native match of
+every pattern that binds the variable, so the rows that fail never reach
+Python (:func:`native_restriction`). Codes rank the literals by type and then
+by value, so that holds for a comparison with a number, a date or a dateTime,
+a test of the datatype or the language, and a prefix of ``STR(?v)``: one
+``TermDict.filter_ranges_all`` call gives the ranges of all a variable's
+predicates. What vortex-rdf leaves undecided, an integer past 64 bits say,
+the keep admits too, and the conjunct is then evaluated over the codes the
+match brings.
 
 A variable's predicates that read the same codes
 (:attr:`FilterCodes.partition`) are decided together, by one
@@ -14,17 +33,6 @@ A variable's predicates that read the same codes
 a code passes when every predicate passes it, fails when one fails it, and is
 otherwise left undecided, for every predicate's Python routes. That is what
 the calls one after another answer.
-
-Three kinds of decision never reach ``filter_codes``: a test of the term's
-kind alone is decided by the kinds it holds for (:class:`Kinds`), each code
-by its kind's range, and an IRI equality (``?v = <iri>``, ``sameTerm``,
-``?v IN (<iri>, ...)``) and an IRI inequality (``?v != <iri>``,
-``?v NOT IN (<iri>, ...)``) by the codes the dictionary gives their IRIs
-(:class:`IriIn`, :class:`IriNotIn`). The first two are keeps on the native
-match too — kinds whose codes run together are one code range —
-(:func:`keep_of`, :func:`native_restriction`). A conjunct's decision splits
-the codes a query produced into those it passes and those it leaves
-undecided (``split``).
 
 Each native kind reads some term kinds only, and rdflib's answer for the
 others needs no native call: the literal predicates fail every IRI and blank
@@ -35,9 +43,6 @@ reads are sent, sorted and unique as ``filter_codes`` requires. A code in
 none of the term kinds' ranges (the empty graph name, a code past the
 dictionary's end, a negative one) is no term: it is left undecided under every
 shape.
-
-Which conjuncts have a native shape is :func:`native_shape`; the keeps the
-native match takes, :func:`native_restriction`.
 """
 
 import re
@@ -61,7 +66,7 @@ from ..terms import (
     view_of,
 )
 from . import values
-from .values import NUMERIC_TYPES, RDF_NIL
+from .values import NUMERIC_TYPES, RDF_NIL, XSD_DATE, XSD_DATETIME
 
 
 class FilterCodes(NamedTuple):
@@ -85,7 +90,7 @@ class FilterCodes(NamedTuple):
         :func:`_partition` takes them: ``(as_str, passes_non_literals)``.
         Shapes with the same partition can be decided together
         (:class:`AllOf`)."""
-        return self.as_str, self.kind == "num_ne"
+        return self.as_str, self.kind.endswith("_ne")
 
     def split(self, store, codes: Collection[int]) -> tuple[set, list]:
         """The codes it passes and the codes it leaves undecided
@@ -176,9 +181,7 @@ class IriIn:
 class IriNotIn:
     """IRI inequality: true for every term but the IRIs ``spellings`` spell
     (``?v != <iri>``, ``<iri> != ?v``, ``?v NOT IN (<iri>, ...)``), literals
-    included, as RDFterm-equal is an error only between two literals. It is
-    no keep on the native match: it admits all but a few codes, which neither
-    a code set nor one code range holds."""
+    included, as RDFterm-equal is an error only between two literals."""
 
     spellings: tuple[str, ...]
     #: Its name in the query trace.
@@ -194,11 +197,6 @@ class IriNotIn:
         return set(codes).difference(_iri_codes(store, self.spellings), undecided), undecided
 
 
-#: The term kinds in the order their codes run (literals, IRIs, blank nodes:
-#: their spellings start ``"``, ``<``, ``_:``).
-KIND_ORDER = (LITERAL, IRI, BLANK)
-
-
 @dataclass(frozen=True, slots=True)
 class Kinds:
     """A test of a term's kind alone, decided by the kinds it holds for —
@@ -210,38 +208,10 @@ class Kinds:
     #: Its name in the query trace, as a keep.
     kind: ClassVar[str] = "kind_range"
 
-    @property
-    def one_range(self) -> bool:
-        """Whether the kinds are a run of :data:`KIND_ORDER`, so their codes
-        are one range: a keep on the native match. Not for kinds apart, for
-        none, or with ``""`` among them — the codes of no term, which no
-        kind's range holds."""
-        if not self.kinds or "" in self.kinds:
-            return False
-        positions = sorted(KIND_ORDER.index(kind) for kind in self.kinds)
-        return positions[-1] - positions[0] + 1 == len(positions)
-
     def split(self, store, codes: Collection[int]) -> tuple[set, list]:
         """The codes of its kinds; none is left undecided."""
         kind_of = store._opened().codes.kind_ranges.kind_of
         return {code for code in codes if kind_of(code) in self.kinds}, []
-
-
-#: The string functions; their text is ``?v`` under rdflib's ``string()``
-#: (string literals only) or, with ``as_str``, ``STR(?v)``.
-STRING_KINDS = frozenset({"regex", "contains", "strstarts", "strends"})
-
-
-def keep_of(store, keep: IriIn | Kinds):
-    """The keep a native match takes for ``keep``: the code range of its
-    kinds (:attr:`Kinds.one_range`), or the ascending codes of its IRIs
-    (:func:`boundary.codes_of`; an IRI the dictionary lacks or the native
-    parser refuses has no code, as it can match no stored term)."""
-    if isinstance(keep, Kinds):
-        ranges = store._opened().codes.kind_ranges
-        bounds = [ranges.range(kind) for kind in keep.kinds]
-        return min(lo for lo, _ in bounds), max(hi for _, hi in bounds)
-    return U64Column(sorted(_iri_codes(store, keep.spellings)))
 
 
 def _iri_codes(store, spellings: tuple[str, ...]) -> set[int]:
@@ -338,19 +308,16 @@ def _filter_codes(store, shape: FilterCodes | AllOf, inside: list, column, undec
     return yes_codes
 
 
-#: The relational operators as native numeric predicates, and the operator
-#: that reads the same comparison with its operands swapped.
-_NUM_KINDS = {
-    "<": "num_lt",
-    "<=": "num_le",
-    ">": "num_gt",
-    ">=": "num_ge",
-    "=": "num_eq",
-    "!=": "num_ne",
-}
+#: The relational operators as vortex-rdf names its comparisons, and the
+#: operator that reads the same comparison with its operands swapped.
+_COMPARISONS = {"<": "lt", "<=": "le", ">": "gt", ">=": "ge", "=": "eq", "!=": "ne"}
 
 
 _SWAPPED = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "=": "=", "!=": "!="}
+
+
+#: The family of native comparisons for a constant of each datatype.
+_FAMILIES = dict.fromkeys(NUMERIC_TYPES, "num") | {XSD_DATE: "date", XSD_DATETIME: "datetime"}
 
 
 #: Language ranges the native basic filtering (RFC 4647 §3.3.1) decides as
@@ -472,11 +439,10 @@ def _constant_term(node, consts: dict):
 
 def native_shape(expr, var, consts: dict) -> IriIn | IriNotIn | FilterCodes | None:
     """The native decision ``expr`` is as a test of ``var`` alone — any other
-    variable seen only through ``consts`` — an IRI equality as a keep on the
-    native match (:class:`IriIn`), an IRI inequality decided by its IRIs'
-    codes (:class:`IriNotIn`), a predicate ``filter_codes`` decides
-    (:class:`FilterCodes`), or ``None``. A test of the term's kind is
-    neither: its kinds are read off the compiled predicate
+    variable seen only through ``consts`` — an IRI equality (:class:`IriIn`),
+    an IRI inequality (:class:`IriNotIn`), a predicate ``filter_codes``
+    decides (:class:`FilterCodes`), or ``None``. A test of the term's kind is
+    none of these: its kinds are read off the compiled predicate
     (``filters._compile_conjunct``).
 
     The shapes: ``datatype(var) = <iri>`` and ``lang(var) = "tag"`` (either way round);
@@ -485,11 +451,11 @@ def native_shape(expr, var, consts: dict) -> IriIn | IriNotIn | FilterCodes | No
     ``STR(var)``, either under ``LCASE``/``UCASE``, with a constant pattern or
     string; ``var = <iri>``, ``<iri> = var``, ``sameTerm`` of ``var`` and an
     IRI, and ``var IN (<iri>, ...)``; ``var != <iri>``, ``<iri> != var`` and
-    ``var NOT IN (<iri>, ...)``; and ``var`` compared with a well-formed
-    numeric literal by any of ``< <= > >= = !=`` (either way round). vortex-rdf
-    answers each over the codes a query produced with rdflib's own rules
-    wherever it gives a definite answer (``tests/test_native_filters.py`` pins
-    that against rdflib's evaluator) and leaves every other code undecided.
+    ``var NOT IN (<iri>, ...)``; and ``var`` compared with a well-typed
+    number, date or dateTime by any of ``< <= > >= = !=`` (either way round).
+    vortex-rdf answers each as SPARQL 1.1 does wherever it gives a definite
+    answer (``tests/test_native_filters.py`` pins that) and leaves every
+    other code undecided.
     """
     if not isinstance(expr, CompValue):
         return None
@@ -543,37 +509,80 @@ def native_shape(expr, var, consts: dict) -> IriIn | IriNotIn | FilterCodes | No
         iri = _iri_equality(left, right, var, consts)
         if iri is not None:
             return IriNotIn(iri.spellings)
-    kind = _NUM_KINDS.get(op)
-    if kind is None:
-        return None
     if var_like(left) and left == var:
         constant = _constant_term(right, consts)
     elif var_like(right) and right == var:
-        constant = _constant_term(left, consts)
-        kind = _NUM_KINDS[_SWAPPED[op]]
+        constant, op = _constant_term(left, consts), _SWAPPED[op]
     else:
         return None
-    # A well-typed number: vortex-rdf compares it as XPath does, an xsd:float
-    # at single precision.
-    if (
-        term_class(constant) is not Literal
-        or str(constant.datatype) not in NUMERIC_TYPES
-        or values.numeric_value(view_of(constant)) is None
-    ):
+    # A well-typed constant: vortex-rdf compares numbers as XPath does, an
+    # xsd:float at single precision, and dates in XML Schema's partial order.
+    family = None if term_class(constant) is not Literal else _FAMILIES.get(str(constant.datatype))
+    if family is None or values.literal_value(view_of(constant)) is None:
         return None
-    return FilterCodes(kind, canonical_spelling(constant))
+    return FilterCodes(f"{family}_{_COMPARISONS[op]}", canonical_spelling(constant))
 
 
-def native_restriction(store, conjuncts: list) -> tuple:
-    """``(keep, residual)`` for one variable's conjuncts. ``keep`` admits
-    exactly the codes passing every conjunct with a keep
-    (``Conjunct.keep``, :func:`keep_of`) — ``None`` when there is none — and
-    ``residual`` are the other conjuncts, evaluated over the codes the query
-    produces (:func:`evaluate_column`)."""
-    parts, residual = [], []
-    for conjunct in conjuncts:
-        if conjunct.keep is None:
-            residual.append(conjunct)
-        else:
-            parts.append(keep_of(store, conjunct.keep))
-    return (keeps.intersect(parts) if parts else None), residual
+#: The ``filter_codes`` kinds the order of the codes decides: the codes that
+#: pass are a few ranges, found without reading a term per candidate.
+_ORDERED_KINDS = frozenset({"datatype", "lang", "lang_matches", "str_prefix"}) | {
+    f"{family}_{comparison}"
+    for family in set(_FAMILIES.values())
+    for comparison in _COMPARISONS.values()
+    if comparison != "ne"
+}
+
+
+def as_keep(
+    decision: Kinds | IriIn | IriNotIn | FilterCodes | None,
+) -> Kinds | IriIn | TermPredicate | None:
+    """What a conjunct's decision narrows a native match by: the kinds or the
+    IRIs it holds for, or the predicate whose ranges vortex-rdf finds by the
+    order of the codes. ``None`` for the others: ``!=`` admits nearly every
+    code, ``REGEX`` and the string functions read each candidate's text, and
+    an argument vortex-rdf refuses leaves its conjunct to the Python
+    routes."""
+    if isinstance(decision, FilterCodes):
+        return term_predicate(decision) if decision.kind in _ORDERED_KINDS else None
+    return None if isinstance(decision, IriNotIn) else decision
+
+
+def native_restriction(
+    store, conjuncts: list, standing: keeps.CodeRange
+) -> tuple[keeps.Keep | None, list]:
+    """``(keep, residual)`` for the conjuncts of one variable, which takes the
+    codes of ``standing``, those of the terms that can stand at its positions
+    (``KindRanges.standing_at``).
+
+    ``keep`` admits every code that passes all the conjuncts and no code that
+    fails one with a keep (``Conjunct.keep``); it is ``None`` where it would
+    admit all of ``standing``. ``residual`` are the conjuncts still to be
+    evaluated over the codes the match then brings
+    (:func:`filters.evaluate_column`): those without a keep and, where the
+    keep admits a code vortex-rdf leaves undecided, those it gave ranges
+    for."""
+    parts: list[keeps.Keep] = [standing]
+    parts += [_admitted(store, c.keep) for c in conjuncts if isinstance(c.keep, Kinds | IriIn)]
+    predicates = [c.keep for c in conjuncts if isinstance(c.keep, TermPredicate)]
+    settled = True
+    if predicates:
+        passed, undecided = boundary.term_dict(store).filter_ranges_all(predicates)
+        settled = keeps.is_empty(keeps.intersect([keeps.of_ranges(undecided), *parts]))
+        parts.append(keeps.of_ranges([*passed, *undecided]))
+    keep = keeps.intersect(parts)
+    residual = [
+        conjunct
+        for conjunct in conjuncts
+        if conjunct.keep is None or not settled and isinstance(conjunct.keep, TermPredicate)
+    ]
+    return None if keep == standing else keep, residual
+
+
+def _admitted(store, keep: Kinds | IriIn) -> keeps.Keep:
+    """The codes of the kinds or of the IRIs ``keep`` holds for. An IRI the
+    dictionary lacks or the native parser refuses has none (:func:`_iri_codes`),
+    and neither has ``""``, as no variable takes the empty graph name."""
+    if isinstance(keep, IriIn):
+        return U64Column(sorted(_iri_codes(store, keep.spellings)))
+    ranges = store._opened().codes.kind_ranges
+    return keeps.of_ranges(ranges.range(kind) for kind in keep.kinds if kind)

@@ -139,10 +139,10 @@ def test_a_count_of_an_object_alone_is_its_run_length(tmp_path, monkeypatch, in_
         # Repeated rows of the left side each join.
         f"SELECT (COUNT(*) AS ?n) WHERE {{ VALUES ?o {{ <{EX}o0> <{EX}o0> <{EX}o1> }} "
         f"?s <{EX}big> ?o }}",
-        # Keeps: a kind range rides each count; a code column, and a test
+        # Keeps: a code range rides each count; a code column, and a test
         # only the rows can pass, make the probes' rows (a keep-scan's match
         # takes them before its tally).
-        f"SELECT (COUNT(*) AS ?n) WHERE {{ {_JOIN} FILTER(isIRI(?s)) }}",
+        f'SELECT (COUNT(*) AS ?n) WHERE {{ {_JOIN} FILTER(STRSTARTS(STR(?s), "{EX}s1")) }}',
         f"SELECT (COUNT(*) AS ?n) WHERE {{ {_JOIN} FILTER(?s IN (<{EX}s0>, <{EX}s4>, <{EX}s1>)) }}",
         f'SELECT (COUNT(*) AS ?n) WHERE {{ {_JOIN} FILTER(STRENDS(STR(?s), "7")) }}',
         f"SELECT ?o (COUNT(*) AS ?n) WHERE {{ {_JOIN} FILTER(?o != <{EX}o1>) }} GROUP BY ?o",

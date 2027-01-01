@@ -111,6 +111,10 @@ _COMPARED = {
 }
 
 
+#: ``!=`` with a date or a dateTime constant on either side.
+_DATE_INEQUALITY = re.compile(r'\^\^xsd:date(?:Time)?\s*!=|!=\s*"[^"]*"\^\^xsd:date')
+
+
 def _left_open(spelling: str) -> bool:
     """A literal of an XML Schema type SPARQL 1.1 names no operator for."""
     typed = re.fullmatch(r'".*"\^\^<' + re.escape(XSD) + r"(\w+)>", spelling)
@@ -164,6 +168,19 @@ def _errs_on_empty_list(spelling: str) -> bool:
     return str(solution["r"]) == '"error"'
 
 
+def _unequal_but_unordered(sparql_expr: str, spelling: str) -> bool:
+    """Whether Oxigraph answers ``sparql_expr``, a variable ``!=`` a date or a
+    dateTime, true of a term it finds neither less than, equal to nor greater
+    than the constant: one of the two has a timezone, the other none, and
+    they lie within 14 hours of each other. XML Schema leaves such a pair
+    unordered, so every comparison of it is an error (the W3C suite's
+    open-world date-1 and date-2)."""
+    if not spec_answer(sparql_expr, {"v": spelling}):
+        return False
+    ordered = (sparql_expr.replace("!=", operator) for operator in "<=>")
+    return not any(spec_answer(comparison, {"v": spelling}) for comparison in ordered)
+
+
 def departs(sparql_expr: str, *spellings: str | None) -> str | None:
     """Why Oxigraph's answer to ``sparql_expr`` over terms spelled
     ``spellings`` is not SPARQL 1.1's, or ``None`` when it is."""
@@ -189,6 +206,12 @@ def departs(sparql_expr: str, *spellings: str | None) -> str | None:
             return "Oxigraph errs on a language-tagged string's effective boolean value"
         if _NOT_IN_NOTHING.search(sparql_expr) and _errs_on_empty_list(spelling):
             return "Oxigraph errs on IN () over a term with no effective boolean value"
+        if (
+            datatype in ("date", "dateTime")
+            and _DATE_INEQUALITY.search(sparql_expr)
+            and _unequal_but_unordered(sparql_expr, spelling)
+        ):
+            return "Oxigraph answers != between two dates that XML Schema leaves unordered"
         if _casts_a_spaced_string(sparql_expr, spelling):
             return "Oxigraph casts a string without collapsing its whitespace (XPath collapses it)"
     tags = [_tag(spelling) for spelling in spellings]

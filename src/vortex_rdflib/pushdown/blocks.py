@@ -68,12 +68,13 @@ class _Frame:
         ``pushed`` conjuncts), every row read, and its rows made."""
         return replace(self, limit=None, stream=False, counted=None, **changes)
 
-    def right(self, bound=frozenset()) -> "_Frame":
-        """The frame of an OPTIONAL's or a MINUS's right side: nothing
-        pushed — dropping one of its rows would change the answer — every
-        row read, and ``bound``, the variables rdflib binds row by row from
-        the left side, added to ``env``."""
-        return _Frame(self.scope, self.env | bound)
+    def right(self, bound=frozenset(), pushed: Pushed = NOTHING) -> "_Frame":
+        """The frame of an OPTIONAL's or a MINUS's right side: nothing from
+        above is pushed — dropping one of its rows would change the answer —
+        but ``pushed``, an OPTIONAL's own condition, every row is read, and
+        ``bound``, the variables rdflib binds row by row from the left side,
+        are added to ``env``."""
+        return _Frame(self.scope, self.env | bound, pushed)
 
 
 def _solve_block(ctx, store, node: Block, frame: _Frame) -> Relation:
@@ -762,8 +763,10 @@ def _solve_left_join(ctx, store, node: algebra.LeftJoin, frame: _Frame) -> Relat
     FILTER is analysed before either side is solved
     (:func:`_left_join_condition`): one that no pair can pass pads every left
     row without solving the right side, and one rdflib must evaluate hands the
-    OPTIONAL back before any native work. A right side of one pattern is
-    joined as :func:`_plan_side` plans."""
+    OPTIONAL back before any native work. Its conjuncts that narrow a match
+    narrow the right side's (:func:`_right_sides_own`); the others test the
+    joined rows. A right side of one pattern is joined as
+    :func:`_plan_side` plans."""
     p1, p2, expr = node.left, node.right, node.expr
     scope = frame.scope
     vars1, vars2 = algebra._scoped_vars(p1, scope), algebra._scoped_vars(p2, scope)
@@ -822,6 +825,7 @@ def _solve_left_join(ctx, store, node: algebra.LeftJoin, frame: _Frame) -> Relat
             )
         return Relation(left.schema + extra, None, rows, len(rows), nullable, applied=left.applied)
 
+    own, conjuncts = _right_sides_own(conjuncts, [v for v in extra if v not in p2.nullable])
     single = p2.single
     # A variable the left side may leave unbound (a VALUES table's UNDEF)
     # cannot key a probe: a right side over it is matched whole, and joined
@@ -831,7 +835,11 @@ def _solve_left_join(ctx, store, node: algebra.LeftJoin, frame: _Frame) -> Relat
         # Counted before it is matched: a selective left relation drives the
         # probes without the complete right match the probes exist to avoid.
         plan_started = trace.stopwatch()
-        pat, strategy = _plan_side(ctx, store, single, scope, left, left_rows)
+        pat, strategy = _plan_side(ctx, store, single, scope, left, left_rows, own)
+        # What vortex-rdf left undecided tests the joined rows too: a probe
+        # join tells a left row without a match by them.
+        conjuncts += [conjunct for undecided in pat.deferred.values() for conjunct in undecided]
+        pat.deferred = {}
         options: dict = {}
         if strategy == "probe":
             schema = left.schema + tuple(v for v in pat.varpos if v not in left.schema)
@@ -847,7 +855,8 @@ def _solve_left_join(ctx, store, node: algebra.LeftJoin, frame: _Frame) -> Relat
         right = side.right
         assert right is not None, "a side not probed is matched"
     else:
-        right = _solve_block(ctx, store, p2, frame.right(frozenset(vars1)))
+        pushed = Pushed(MappingProxyType(own))
+        right = _solve_block(ctx, store, p2, frame.right(frozenset(vars1), pushed))
     shared = [v for v in right.schema if v in left.schema]
     if any(v in right.nullable for v in shared):
         # A right row leaving a shared variable unbound needs the
@@ -886,6 +895,25 @@ def _left_join_condition(ctx, store, node: algebra.LeftJoin, scope) -> tuple | N
     if not all(filters.evaluate_constant(conjunct) for conjunct in plan.constant):
         return None
     return tuple(plan.row_conjuncts)
+
+
+def _right_sides_own(conjuncts, variables) -> tuple[dict, list]:
+    """An OPTIONAL's condition as the conjuncts that narrow its right side,
+    per variable, and the others. ``variables`` are those only that side
+    binds, in each of its rows: a conjunct over one of them passes or fails a
+    right row whatever left row it joins, and a right row that fails extends
+    none. It goes to that side where it narrows a native match
+    (``Conjunct.keep``); any other would be evaluated over codes no left row
+    joins."""
+    own: dict = {}
+    others = []
+    for conjunct in conjuncts:
+        var = conjunct.vars[0]
+        if conjunct.keep is not None and var in variables:
+            own.setdefault(var, []).append(conjunct)
+        else:
+            others.append(conjunct)
+    return own, others
 
 
 def _condition_preds(store, conjuncts, schema) -> tuple:

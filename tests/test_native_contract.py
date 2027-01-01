@@ -98,7 +98,13 @@ _SURFACE_0_17 = {
         "match_code_chunks",
         "match_column_chunks",
     ),
-    "TermDict": ("filter_codes", "filter_codes_all", "sections", "values_of_codes"),
+    "TermDict": (
+        "filter_codes",
+        "filter_codes_all",
+        "filter_ranges_all",
+        "sections",
+        "values_of_codes",
+    ),
     "TypeSections": ("section_of_code",),
     "TypeSection": ("column",),
     "CodeValues": ("format", "validity", "to_list"),
@@ -238,6 +244,109 @@ def test_a_term_predicate_refuses_what_filter_codes_refuses(contract_store):
         dictionary.filter_codes_all([lang], U64Column([code, code - 1]))
     with pytest.raises(ValueError):
         dictionary.filter_codes_all([], U64Column([code]))
+
+
+@pytest.fixture(scope="module", params=[(), ("secondary-by-copy",), ("secondary-by-reference",)])
+def valued_store(request, tmp_path_factory) -> str:
+    """Three subjects, each with numbers, dates, dateTimes, strings with and
+    without a language tag and an IRI, behind each kind of index or none."""
+    directory = tmp_path_factory.mktemp("valued")
+    terms = [
+        *(f'"{number}"^^<{XSD}integer>' for number in range(-3, 9)),
+        *(f'"{number}.5"^^<{XSD}decimal>' for number in range(4)),
+        f'"9223372036854775808"^^<{XSD}integer>',
+        *(f'"2008-04-{day:02}"^^<{XSD}date>' for day in range(1, 9)),
+        f'"2008-04-04Z"^^<{XSD}date>',
+        *(f'"2008-04-0{day}T12:00:00"^^<{XSD}dateTime>' for day in range(1, 5)),
+        *(f'"text {tag}"@{tag}' for tag in ("de", "en", "en-gb", "fr")),
+        '"text"',
+        "<http://ex.org/o>",
+    ]
+    nt = directory / "valued.nt"
+    nt.write_text(
+        "".join(
+            f"<http://ex.org/s{i % 3}> <http://ex.org/p> {term} .\n" for i, term in enumerate(terms)
+        ),
+        encoding="utf-8",
+    )
+    out = directory / "valued.vortex"
+    serialize_rdf(str(nt), str(out), layout="dictionary", indexes=list(request.param))
+    return str(out)
+
+
+#: Conjunctions of predicates the order of the codes decides.
+_RANGED: list[list[tuple[str, str, dict[str, Any]]]] = [
+    [("num_lt", f'"5"^^<{XSD}integer>', {})],
+    [("num_ge", f'"1.5"^^<{XSD}decimal>', {}), ("num_le", f'"5"^^<{XSD}integer>', {})],
+    [("num_eq", f'"2.0"^^<{XSD}double>', {})],
+    [("date_gt", f'"2008-04-02"^^<{XSD}date>', {}), ("date_lt", f'"2008-04-06"^^<{XSD}date>', {})],
+    [("datetime_le", f'"2008-04-03T12:00:00"^^<{XSD}dateTime>', {})],
+    [("lang", "en", {})],
+    [("lang_matches", "en", {})],
+    [("datatype", XSD + "date", {})],
+    [("str_prefix", "http://ex.org/s", {"as_str": True})],
+    [("datatype", XSD + "integer", {}), ("num_lt", f'"5"^^<{XSD}integer>', {})],
+    [("lang", "nl", {})],
+]
+
+
+def _in_ranges(ranges) -> list[int]:
+    return [code for lo, hi in ranges for code in range(lo, hi)]
+
+
+@pytest.mark.parametrize("predicates", _RANGED, ids=lambda p: "-".join(kind for kind, _, _ in p))
+def test_filter_ranges_all_answers_the_whole_dictionary(valued_store, predicates):
+    """What a condition kept inside a match relies on
+    (``filters.native.native_restriction``): the codes that pass every
+    predicate and the codes none of them settles, as two ascending lists of
+    half-open ranges; a code in neither fails one. A definite answer is the
+    one ``filter_codes_all`` gives the code as a candidate."""
+    dictionary = _dictionary(VortexRdfStore(valued_store))
+    built = [TermPredicate(kind, arg, **options) for kind, arg, options in predicates]
+    passed, undecided = map(_in_ranges, dictionary.filter_ranges_all(built))
+    every = list(range(len(dictionary)))
+    assert passed == sorted(set(passed)) and undecided == sorted(set(undecided))
+    assert not set(passed) & set(undecided) and {*passed, *undecided} <= set(every)
+    passes, unsettled = map(_codes, dictionary.filter_codes_all(built, U64Column(every)))
+    assert set(passed) <= set(passes)
+    assert {*passes, *unsettled} <= {*passed, *undecided, 0}
+
+
+@pytest.mark.parametrize("position", ["s", "o"])
+@pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
+def test_a_keep_of_ranges_narrows_every_native_call(valued_store, in_memory, position):
+    """A position's keep is one half-open range, or a list of them, the codes
+    of any: a match, a count, a batch of probes and a match in chunks return
+    the rows an unkept match holds for those codes, in its order."""
+    store = VortexRdfStore(valued_store, in_memory=in_memory)
+    pattern = (None, "<http://ex.org/p>", None, None)
+    column = "spo".index(position)
+    whole = list(zip(*_columns(store.match_codes(*pattern)), strict=True))
+    low, high = min(row[column] for row in whole), max(row[column] for row in whole) + 1
+    middle = (low + high) // 2
+    for ranges in (
+        (low, middle),
+        [(low, middle)],
+        [(low, low + 1), (middle, high)],
+        [(low, low + 1), (middle, middle + 1), (high - 1, high)],
+        [],
+    ):
+        admitted = set(_in_ranges([ranges] if isinstance(ranges, tuple) else ranges))
+        rows = [row for row in whole if row[column] in admitted]
+        keep: dict[str | int, Any] = {column: ranges}
+        matched = _columns(store.match_codes(*pattern, keep=keep))
+        assert list(zip(*matched, strict=True)) == rows
+        limited = _columns(store.match_codes(*pattern, keep=keep, limit=2))
+        assert list(zip(*limited, strict=True)) == rows[:2]
+        assert store.count_quads(*pattern, keep=keep) == len(rows)
+        probe = dict(zip("spog", pattern, strict=True), keep=keep)
+        assert store.count_quads_many([probe, probe]) == [len(rows)] * 2
+        for answer in store.match_codes_many([probe, probe]):
+            assert list(zip(*_columns(answer), strict=True)) == rows
+        chunks = store.match_code_chunks(*pattern, batch_rows=4, keep=keep)
+        assert chunks is not None
+        pulled = [row for chunk in chunks for row in zip(*_columns(chunk), strict=True)]
+        assert pulled == rows
 
 
 def test_an_empty_keep_matches_nothing(contract_store):

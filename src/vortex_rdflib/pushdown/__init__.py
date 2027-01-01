@@ -40,22 +40,24 @@ What runs in code space:
   emitter, and elsewhere the node goes back to rdflib, which offers the BGP
   below it alone, where tier 3 applies;
 - a ``Filter`` over a block is split into conjuncts (:mod:`vortex_rdflib.filters`):
-  those over one variable that are a kind test or an IRI equality (``=``,
-  ``sameTerm``, ``IN``) become a ``keep`` on the match of every pattern
-  binding the variable, so the rows that fail never leave it (a probed
-  pattern tests a code set on the rows each probe returns); the others over
-  one variable are evaluated once per distinct code of the variable, on the
-  pattern that binds it — over the pattern's whole column when it is
-  matched, over the codes the probes reach when it is probed — by
-  vortex-rdf when they have a native shape
-  (``TermDict.filter_codes`` over exactly those codes, :mod:`vortex_rdflib.filters.native`),
-  and the match is compacted natively to the rows that pass; the rest per
-  distinct code tuple, after the join (mid-join when that lets a later
-  pattern be probed, and as a test of one variable when the relation binds
-  all but one of its variables to single values); a whitelist of expression
-  shapes runs over the stored spellings, anything else (and any value
-  vortex-rdf or the whitelist leaves undecided) goes to rdflib's own
-  evaluator, per distinct value, not per row;
+  those over one variable that the order of the term codes settles — a kind
+  test, an IRI equality (``=``, ``sameTerm``, ``IN``), a comparison with a
+  number, a date or a dateTime, a test of the datatype, the language or a
+  prefix of ``STR(?v)`` — become a ``keep``, code ranges or a code set, on
+  the match of every pattern binding the variable, so the rows that fail
+  never leave it (a probed pattern tests a code set on the rows each probe
+  returns); the others over one variable are evaluated once per distinct
+  code of the variable, on the pattern that binds it — over the pattern's
+  whole column when it is matched, over the codes the probes reach when it is
+  probed — by vortex-rdf when they have a native shape
+  (``TermDict.filter_codes`` over exactly those codes,
+  :mod:`vortex_rdflib.filters.native`), and the match is compacted natively
+  to the rows that pass; the rest per distinct code tuple, after the join
+  (mid-join when that lets a later pattern be probed, and as a test of one
+  variable when the relation binds all but one of its variables to single
+  values); a whitelist of expression shapes runs over the stored spellings,
+  anything else (and any value vortex-rdf or the whitelist leaves undecided)
+  goes to rdflib's own evaluator, per distinct value, not per row;
 - group joins (``Join``), ``OPTIONAL`` (``LeftJoin``), ``MINUS`` and
   ``FILTER (NOT) EXISTS`` over blocks run as hash joins, left joins, anti-
   and semi-joins over code tuples, with a one-pattern inner side counted

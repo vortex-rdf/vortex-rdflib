@@ -147,7 +147,7 @@ def test_non_probe_filter_keeps_eager_route(tmp_path, monkeypatch):
 
 
 def test_native_probe_filter_evaluates_only_the_reached_code(tmp_path, capsys, monkeypatch):
-    """With the native predicate, the langMatches filter is answered by
+    """With the native predicate, a search of the name's text is answered by
     vortex-rdf over the one name the probe reached: no value goes to the
     Python routes."""
     graph = _graph(tmp_path)
@@ -168,12 +168,12 @@ def test_native_probe_filter_evaluates_only_the_reached_code(tmp_path, capsys, m
         graph.query("""SELECT ?s ?name WHERE {
         ?s <http://ex/anchor> "yes" .
         ?s <http://ex/name> ?name
-        FILTER(langMatches(lang(?name), "EN"))
+        FILTER(STRENDS(STR(?name), "-0"))
     }""")
     )
     payloads = trace_events(capsys.readouterr().err)
     assert rows == [(URIRef("http://ex/s0"), rows[0][1])]
-    assert [(kind, len(codes)) for kind, _, _, codes in recording.calls] == [("lang_matches", 1)]
+    assert [(kind, len(codes)) for kind, _, _, codes in recording.calls] == [("strends", 1)]
     assert decoded == [] and generic == []
     step = next(
         e

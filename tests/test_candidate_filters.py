@@ -1,9 +1,13 @@
-"""FILTER conjuncts with a native shape are evaluated by vortex-rdf over the
-codes the query produced: the distinct codes of a matched column, of the join
-step that binds the variable, or of the rows the probes reached — never over
-the whole dictionary, and nothing is remembered between calls. The codes it
-leaves undecided go on to the Python routes, and the match is compacted
-natively to the rows that pass."""
+"""FILTER conjuncts vortex-rdf decides by reading each candidate — a search of
+a term's text, ``!=`` — are evaluated over the codes the query produced: the
+distinct codes of a matched column, of the join step that binds the variable,
+or of the rows the probes reached — never over the whole dictionary, and
+nothing is remembered between calls. The codes it leaves undecided go on to
+the Python routes, and the match is compacted natively to the rows that pass.
+Those the order of the codes decides never get here: they narrow the match
+(tests/test_range_filters.py)."""
+
+import operator
 
 import pytest
 from rdflib import Graph, Literal, URIRef, Variable
@@ -32,15 +36,18 @@ from vortex_rdf import U64Column, serialize_rdf
 import vortex_rdflib.pushdown as pd
 from vortex_rdflib import VortexRdflibStore, filters, register_sparql_pushdown
 from vortex_rdflib.settings import SETTINGS
-from vortex_rdflib.terms import BLANK, IRI, parse_spelling
+from vortex_rdflib.terms import BLANK, IRI, LITERAL, parse_spelling
 
 XSD = "http://www.w3.org/2001/XMLSchema#"
-PRICE = "<http://ex.org/price>"
-#: BSBM Explore Q5's band: the anchor p0 costs 0, so the products under 100.
-BAND = f"""SELECT ?s ?v WHERE {{
-    <http://ex.org/p0> {PRICE} ?ref .
-    ?s {PRICE} ?v
-    FILTER(?v < ?ref + 100 && ?v > ?ref - 100) }}"""
+PRICE, LABEL = "<http://ex.org/price>", "<http://ex.org/label>"
+#: The products whose label has a 3 in it (:func:`_with_a_3`).
+WITH_A_3 = 'CONTAINS(?l, "3")'
+#: Two conditions that read the anchor's label, "product 9": each holds for
+#: products 9 and 90 to 99.
+LIKE_P9 = f"""SELECT ?s ?l WHERE {{
+    <http://ex.org/p9> {LABEL} ?ref .
+    ?s {LABEL} ?l
+    FILTER(CONTAINS(?l, STR(?ref)) && STRSTARTS(?l, STR(?ref))) }}"""
 S, X, Y, G = (Variable(name) for name in "sxyg")
 
 
@@ -48,29 +55,32 @@ def _price_code(store, i: int) -> int:
     return file_codes(store).term_dict.encode(f'"{(i * 37) % 1000}"^^<{XSD}integer>')
 
 
+def _label_code(store, i: int) -> int:
+    return file_codes(store).term_dict.encode(f'"product {i}"@{"en" if i % 2 else "fr"}')
+
+
 def _price_match(store):
     """The four code columns of every price quad."""
     return store._opened().native.match_codes(None, PRICE, None, None)
 
 
-def _under(limit: int) -> int:
-    return sum(1 for i in range(200) if (i * 37) % 1000 < limit)
+def _with_a_3() -> int:
+    return sum("3" in str(i) for i in range(200))
 
 
 @pytest.mark.parametrize("in_memory", [True, False], ids=["mem", "file"])
 def test_a_single_pattern_filter_is_evaluated_over_its_matched_codes(tmp_path, in_memory):
     graph = Graph(store=VortexRdflibStore(products_file(tmp_path), in_memory=in_memory))
     register_sparql_pushdown()
-    expected = sorted(_price_code(graph.store, i) for i in range(200))
+    expected = sorted(_label_code(graph.store, i) for i in range(200))
     spy = filter_spy(graph)
-    query = f"SELECT ?s ?v WHERE {{ ?s {PRICE} ?v FILTER(?v < 300) }}"
-    assert len(run(graph, query)) == _under(300)
+    query = f"SELECT ?s ?l WHERE {{ ?s {LABEL} ?l FILTER({WITH_A_3}) }}"
+    assert len(run(graph, query)) == _with_a_3()
     [(kind, arg, options, codes)] = predicate_calls(spy)
-    assert (kind, arg) == ("num_lt", f'"300"^^<{XSD}integer>')
+    assert (kind, arg) == ("contains", '"3"')
     assert options == {"flags": "", "case": None, "as_str": False}
-    assert codes == expected  # the 200 distinct prices, nothing dictionary-wide
-    # The comparison is its one call (vortex-rdf/vortex-rdf#141).
-    assert [call[0] for call in spy.calls] == ["num_lt"]
+    assert codes == expected  # the 200 distinct labels, nothing dictionary-wide
+    assert [call[0] for call in spy.calls] == ["contains"] and spy.ranged == []
     with_pushdown, without_pushdown = both_ways(graph, query)
     assert with_pushdown == without_pushdown
 
@@ -79,18 +89,18 @@ def test_a_single_pattern_filter_is_evaluated_over_its_matched_codes(tmp_path, i
 def test_a_join_step_evaluates_the_codes_it_binds(tmp_path, monkeypatch, fanout):
     """In a BGP of several patterns the conjunct waits for the step that binds
     its variable: a hash-joined pattern's matched column, or the rows a probed
-    pattern's probes reached — here every product, so 200 prices either way."""
+    pattern's probes reached — here every product, so 200 labels either way."""
     graph = Graph(store=VortexRdflibStore(products_file(tmp_path), in_memory=True))
     monkeypatch.setattr(SETTINGS, "probe_fanout", fanout)
     register_sparql_pushdown()
-    expected = sorted(_price_code(graph.store, i) for i in range(200))
+    expected = sorted(_label_code(graph.store, i) for i in range(200))
     spy = filter_spy(graph)
-    query = f"""SELECT ?s ?v WHERE {{
+    query = f"""SELECT ?s ?l WHERE {{
         ?s <http://ex.org/type> <http://ex.org/Product> .
-        ?s {PRICE} ?v FILTER(?v < 300) }}"""
-    assert len(run(graph, query)) == _under(300)
+        ?s {LABEL} ?l FILTER({WITH_A_3}) }}"""
+    assert len(run(graph, query)) == _with_a_3()
     [(kind, _, _, codes)] = predicate_calls(spy)
-    assert kind == "num_lt" and codes == expected
+    assert kind == "contains" and codes == expected
 
 
 def test_a_probe_join_evaluates_only_the_codes_its_probes_reached(tmp_path, monkeypatch):
@@ -99,12 +109,12 @@ def test_a_probe_join_evaluates_only_the_codes_its_probes_reached(tmp_path, monk
     monkeypatch.setattr(SETTINGS, "probe_fanout", 1)
     register_sparql_pushdown()
     spy = filter_spy(graph)
-    query = f"""SELECT ?s ?v WHERE {{
+    query = f"""SELECT ?s ?l WHERE {{
         VALUES ?s {{ <http://ex.org/p1> <http://ex.org/p2> <http://ex.org/p3> }}
-        ?s {PRICE} ?v FILTER(?v < 300) }}"""
+        ?s {LABEL} ?l FILTER({WITH_A_3}) }}"""
     rows = run(graph, query)
     [(_, _, _, codes)] = predicate_calls(spy)
-    assert codes == sorted(_price_code(store, i) for i in (1, 2, 3))
+    assert codes == sorted(_label_code(store, i) for i in (1, 2, 3))
     file_codes(store).term_dict = spy._inner
     with_pushdown, without_pushdown = both_ways(graph, query)
     assert rows == with_pushdown == without_pushdown
@@ -113,7 +123,7 @@ def test_a_probe_join_evaluates_only_the_codes_its_probes_reached(tmp_path, monk
 def test_undecided_codes_take_the_python_routes(tmp_path):
     """Whatever vortex-rdf leaves undecided, the fast route or rdflib answers,
     so the result stands — under predicates decided together, every
-    predicate's routes."""
+    predicate's routes, and where the order of the codes settles nothing."""
     store = VortexRdflibStore(products_file(tmp_path), in_memory=True)
     graph = Graph(store=store)
     register_sparql_pushdown()
@@ -127,32 +137,37 @@ def test_undecided_codes_take_the_python_routes(tmp_path):
             super().filter_codes_all(predicates, codes)
             return U64Column([]), codes
 
+        def filter_ranges_all(self, predicates):
+            passed, undecided = super().filter_ranges_all(predicates)
+            return [], [*passed, *undecided]
+
     spy = _Undecided(file_codes(store).term_dict)
     file_codes(store).term_dict = spy
     for query in (
+        f"SELECT ?s WHERE {{ ?s {LABEL} ?l FILTER({WITH_A_3}) }}",
         f"SELECT ?s WHERE {{ ?s {PRICE} ?v FILTER(?v < 300) }}",
         f"SELECT ?s WHERE {{ ?s {PRICE} ?v FILTER(?v < 300 && ?v >= 100) }}",
         'SELECT ?s WHERE { ?s <http://ex.org/label> ?l FILTER(langMatches(lang(?l), "en")) }',
     ):
         with_pushdown, without_pushdown = both_ways(graph, query)
         assert with_pushdown == without_pushdown
-    assert spy.calls and spy.batches
+    assert spy.calls and spy.batches and spy.ranged
 
 
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
-        (f"SELECT ?s WHERE {{ ?s {PRICE} ?v FILTER(?v < 300) }}", _under(300)),
-        (BAND, _under(100)),
+        (f"SELECT ?s WHERE {{ ?s {LABEL} ?l FILTER({WITH_A_3}) }}", _with_a_3()),
+        (LIKE_P9, 11),
     ],
-    ids=["single-pattern", "band"],
+    ids=["single-pattern", "specialized"],
 )
 def test_the_native_filters_switch_sends_no_candidates(
     tmp_path, monkeypatch, capsys, query, expected
 ):
     """VORTEX_RDF_NATIVE_FILTERS=0 is the A/B switch: nothing reaches
-    filter_codes — neither a pattern's own conjunct nor a band specialized
-    from a tuple conjunct — and the answer is rdflib's."""
+    filter_codes — neither a pattern's own conjunct nor one specialized from
+    a tuple conjunct — and the answer is rdflib's."""
     graph = Graph(store=VortexRdflibStore(products_file(tmp_path), in_memory=True))
     monkeypatch.setattr(SETTINGS, "native_filters", False)
     register_sparql_pushdown()
@@ -180,9 +195,9 @@ def test_a_restricted_match_stays_columnar(tmp_path, monkeypatch):
         pd.matching, "_rel_from_pattern", lambda pat: rels.append(original(pat)) or rels[-1]
     )
     register_sparql_pushdown()
-    assert len(run(graph, f"SELECT ?s WHERE {{ ?s {PRICE} ?v FILTER(?v < 300) }}")) == _under(300)
+    assert len(run(graph, f"SELECT ?s WHERE {{ ?s {LABEL} ?l FILTER({WITH_A_3}) }}")) == _with_a_3()
     [rel] = rels
-    assert rel.cols is not None and rel.preds == () and rel.nrows == _under(300)
+    assert rel.cols is not None and rel.preds == () and rel.nrows == _with_a_3()
 
 
 def test_count_over_a_candidate_filter_matches_once(tmp_path):
@@ -193,25 +208,23 @@ def test_count_over_a_candidate_filter_matches_once(tmp_path):
     register_sparql_pushdown()
     native = native_spy(graph)
     filtered = filter_spy(graph)
-    count = f"""PREFIX xsd: <{XSD}>
-        SELECT (COUNT(*) AS ?n) WHERE {{
-        ?s {PRICE} ?v FILTER(?v < 300 && datatype(?v) = xsd:integer) }}"""
-    assert run(graph, count) == [(Literal(_under(300)),)]
+    count = f"""SELECT (COUNT(*) AS ?n) WHERE {{
+        ?s {LABEL} ?l FILTER({WITH_A_3} && REGEX(?l, "^product")) }}"""
+    assert run(graph, count) == [(Literal(_with_a_3()),)]
     assert native.names().count("match_codes") == 1
     [(calls, codes)] = filtered.batches
-    assert [kind for kind, _, _ in calls] == ["num_lt", "datatype"]
+    assert [kind for kind, _, _ in calls] == ["contains", "regex"]
     assert len(codes) == 200 and filtered.calls == []
 
 
 @pytest.mark.parametrize("in_memory", [True, False], ids=["mem", "file"])
-def test_band_around_an_anchor_is_evaluated_over_the_price_codes(
+def test_conditions_on_an_anchors_label_are_evaluated_over_the_codes_they_test(
     tmp_path, monkeypatch, capsys, in_memory
 ):
-    """BSBM Explore Q5's band: once the anchor binds ?ref, the two-variable
-    conjuncts are tests of ?v alone, evaluated by vortex-rdf over the price
-    codes the scan brings, in one call for the band
-    (vortex-rdf/vortex-rdflib#32); decided there, the FILTER above evaluates
-    nothing."""
+    """Once the anchor binds ?ref, the two-variable conjuncts are tests of ?l
+    alone, evaluated by vortex-rdf over the label codes the scan brings, in
+    one call for both (vortex-rdf/vortex-rdflib#32); decided there, the
+    FILTER above evaluates nothing."""
     store = VortexRdflibStore(products_file(tmp_path), in_memory=in_memory)
     graph = Graph(store=store)
     built = []
@@ -223,37 +236,33 @@ def test_band_around_an_anchor_is_evaluated_over_the_price_codes(
     spy = filter_spy(graph)
     monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
     capsys.readouterr()
-    rows = run(graph, BAND)
+    rows = run(graph, LIKE_P9)
     trace = captured_trace(capsys)
-    integer = URIRef(XSD + "integer")
-    expected = sorted(
-        (URIRef(f"http://ex.org/p{i}"), Literal(str((i * 37) % 1000), datatype=integer))
-        for i in range(200)
-        if (i * 37) % 1000 < 100
-    )
-    assert sorted(rows) == expected
+    expected = {URIRef(f"http://ex.org/p{i}") for i in (9, *range(90, 100))}
+    assert {row[0] for row in rows} == expected and len(rows) == len(expected)
     specialized = [e for e in trace if e["event"] == "bgp_tuple_specialized"]
-    assert sorted(e["native_predicate"] for e in specialized) == ["num_gt", "num_lt"]
+    assert [e["native_predicate"] for e in specialized] == ["contains", "strstarts"]
     decided = [e for e in trace if e["event"] == "native_filter_complete"]
     [(calls, codes)] = spy.batches
-    assert [kind for kind, _, _ in calls] == ["num_lt", "num_gt"]
-    assert len(codes) == 200 and spy.calls == []
+    assert [kind for kind, _, _ in calls] == ["contains", "strstarts"]
+    assert len(codes) == 200 and spy.calls == [] and spy.ranged == []
     [call] = decided
-    assert (call["kind"], call["kinds"]) == ("all", ["num_lt", "num_gt"])
+    assert (call["kind"], call["kinds"]) == ("all", ["contains", "strstarts"])
     assert (call["candidate_codes"], call["passed_codes"]) == (200, len(expected))
     restriction = next(
-        e for e in trace if e["event"] == "bgp_restriction_complete" and e["variable"] == "v"
+        e for e in trace if e["event"] == "bgp_restriction_complete" and e["variable"] == "l"
     )
     assert (restriction["input_rows"], restriction["output_rows"]) == (200, len(expected))
     assert built == []
     monkeypatch.delenv("VORTEX_RDF_TRACE_QUERY")
     file_codes(store).term_dict = spy._inner
-    with_pushdown, without_pushdown = both_ways(graph, BAND)
+    with_pushdown, without_pushdown = both_ways(graph, LIKE_P9)
     assert with_pushdown == without_pushdown
 
 
-#: BAND with a group joined in beside its pattern pair: the band is
-#: specialized inside the left side of the join.
+#: BSBM Explore Q5's band around the anchor's price, 0, with a group joined
+#: in beside its pattern pair: the band is specialized inside the left side
+#: of the join.
 BAND_JOINED = f"""SELECT ?s ?v ?t WHERE {{
     {{ <http://ex.org/p0> {PRICE} ?ref . ?s {PRICE} ?v }}
     {{ ?s <http://ex.org/type> ?t }}
@@ -276,13 +285,13 @@ def test_a_band_applied_in_one_side_of_a_join_is_not_evaluated_again(tmp_path, m
     assert built == []
 
 
-def test_iri_equality_between_two_variables_is_evaluated_over_the_codes_it_reaches(
+def test_iri_equality_between_two_variables_narrows_the_pattern_it_tests(
     tmp_path, monkeypatch, capsys
 ):
     """Once an anchor binds ?y to one IRI, ``?y = ?w`` is a test of ?w alone:
-    the conjunct is specialized to the ``iri_in`` shape of that IRI, which
-    vortex-rdf decides over the codes the pattern binding ?w brings — the
-    literal "Carol" is no IRI — and the FILTER above evaluates nothing.
+    the conjunct is specialized to the ``iri_in`` shape of that IRI, whose
+    code narrows the match of the pattern binding ?w — the literal "Carol"
+    is no IRI — and the FILTER above evaluates nothing.
     That pattern shares ?y with the anchor: one that shares no variable
     with it is joined on the equality instead (tests/joins/test_join_equality.py)."""
     graph = Graph(store=VortexRdflibStore(store_file(tmp_path, [FIXTURE_NT]), in_memory=True))
@@ -301,10 +310,11 @@ def test_iri_equality_between_two_variables_is_evaluated_over_the_codes_it_reach
     assert rows == [(URIRef("http://ex.org/likes"), URIRef("http://ex.org/carol"))]
     specialized = [e for e in trace if e["event"] == "bgp_tuple_specialized"]
     assert [(e["variable"], e["native_predicate"]) for e in specialized] == [("w", "iri_in")]
-    restriction = next(
-        e for e in trace if e["event"] == "bgp_restriction_complete" and e["variable"] == "w"
-    )
-    assert restriction["output_rows"] == 4 < restriction["input_rows"]
+    [pushed] = [e for e in trace if e["event"] == "bgp_native_restriction"]
+    assert (pushed["variable"], pushed["keep"]) == ("w", {"2": {"codes": 1}})
+    match = native_call_events(trace, "match_codes")[-1]
+    assert match["keep"] == {"2": {"codes": 1}} and match["returned_rows"] == 4
+    assert not [e for e in trace if e["event"] == "bgp_restriction_complete"]
     assert built == []
     monkeypatch.delenv("VORTEX_RDF_TRACE_QUERY")
     with_pushdown, without_pushdown = both_ways(graph, sparql)
@@ -317,9 +327,9 @@ def test_both_restriction_modes_trace_the_same_fields(tmp_path, monkeypatch, cap
     graph = Graph(store=VortexRdflibStore(products_file(tmp_path), in_memory=True))
     register_sparql_pushdown()
     monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
-    query = f"""SELECT ?s ?v WHERE {{
+    query = f"""SELECT ?s ?l WHERE {{
         ?s <http://ex.org/type> <http://ex.org/Product> .
-        ?s {PRICE} ?v FILTER(?v < 300) }}"""
+        ?s {LABEL} ?l FILTER({WITH_A_3}) }}"""
     records = {}
     for mode, fanout in (("match", 10**9), ("probe", 0)):
         monkeypatch.setattr(SETTINGS, "probe_fanout", fanout)
@@ -343,11 +353,10 @@ def test_a_specialized_conjunct_compiles_as_analyze_expr_does():
     [analyzed] = filters.analyze_expr(expr, [V], CTX, {W: five}).per_var[V]
     assert proxy is not None and proxy.fast is not None and analyzed.fast is not None
     assert proxy.vars == analyzed.vars == (V,)
-    assert (proxy.keep, proxy.decision, proxy.consts) == (
-        analyzed.keep,
-        analyzed.decision,
-        analyzed.consts,
-    )
+    assert (proxy.decision, proxy.consts) == (analyzed.decision, analyzed.consts)
+    # Two alike TermPredicates are unequal: vortex-rdf compares them by identity.
+    fields = operator.attrgetter("kind", "arg", "flags", "case", "as_str")
+    assert fields(proxy.keep) == fields(analyzed.keep)
     for spelling in (
         typed("14", "integer"),
         typed("15", "integer"),
@@ -542,19 +551,19 @@ def test_values_only_rdflib_answers_are_decoded_in_one_batch(tmp_path, monkeypat
 
 def test_a_context_bound_operand_takes_the_fast_route(tmp_path, monkeypatch, capsys):
     """An operand that reads only context-bound variables is evaluated once,
-    for the fast route as for the native one: ``?v < ?w * 2`` with ``?w``
+    for the fast route as for the native one: ``?v != ?w * 2`` with ``?w``
     bound compiles to a fast predicate over the codes vortex-rdf leaves,
     where rdflib's evaluator took them before."""
     store = VortexRdflibStore(products_file(tmp_path), in_memory=True)
     graph = Graph(store=store)
     register_sparql_pushdown()
     store._union_has_repeats()  # the file's one-time bookkeeping is not a query's cost
-    query = "SELECT ?s WHERE { ?s <http://ex.org/price> ?v FILTER(?v < ?w * 2) }"
+    query = "SELECT ?s WHERE { ?s <http://ex.org/price> ?v FILTER(?v != ?w * 2) }"
     monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
     capsys.readouterr()
-    rows = list(graph.query(query, initBindings={"w": Literal(50)}))
+    rows = list(graph.query(query, initBindings={"w": Literal(37)}))
     events = captured_trace(capsys)
-    assert len(rows) == sum((i * 37) % 1000 < 100 for i in range(200))
+    assert len(rows) == 199  # all but p2, at 74
     [record] = [e for e in events if e["event"] == "bgp_restriction_complete"]
     assert record["native_predicate_count"] == 1
     assert (record["fast_predicate_count"], record["generic_only_predicate_count"]) == (1, 0)
@@ -594,9 +603,24 @@ def test_a_kind_union_gets_one_range_keep(tmp_path, monkeypatch, capsys):
     assert pushed["keep"] == {"2": {"range": [ranges.range(IRI)[0], ranges.range(BLANK)[1]]}}
 
 
-def test_kinds_that_are_no_range_are_decided_by_kind(tmp_path, monkeypatch, capsys):
+def test_kinds_apart_get_a_range_each(tmp_path, monkeypatch, capsys):
     """``isLiteral(?o) || isBlank(?o)`` holds for kinds whose codes do not
-    run together: no keep, each code decided by its kind alone."""
+    run together: two code ranges, one keep."""
+    store, (with_pushdown, without_pushdown), events = _kind_query(
+        tmp_path, monkeypatch, capsys, "isLiteral(?o) || isBlank(?o)"
+    )
+    assert with_pushdown == without_pushdown and len(with_pushdown) == 4
+    [pushed] = [e for e in events if e["event"] == "bgp_native_restriction"]
+    ranges = kind_ranges(store)
+    expected = [list(ranges.range(kind)) for kind in (LITERAL, BLANK)]
+    assert pushed["keep"] == {"2": {"ranges": expected}}
+    assert not [e for e in events if e["event"] == "bgp_restriction_complete"]
+
+
+def test_without_a_keep_each_code_is_decided_by_its_kind(tmp_path, monkeypatch, capsys):
+    """VORTEX_RDF_NATIVE_FILTERS=0 narrows no match: each code the match
+    brings is decided by the range it falls in, none decoded."""
+    monkeypatch.setattr(SETTINGS, "native_filters", False)
     _, (with_pushdown, without_pushdown), events = _kind_query(
         tmp_path, monkeypatch, capsys, "isLiteral(?o) || isBlank(?o)"
     )

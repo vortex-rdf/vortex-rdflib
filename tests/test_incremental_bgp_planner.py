@@ -212,7 +212,7 @@ def test_incremental_probe_preserves_deferred_filter(tmp_path):
         graph.query("""SELECT ?s ?name WHERE {
         ?s <http://ex/anchor> "yes" .
         ?s <http://ex/name> ?name
-        FILTER(langMatches(lang(?name), "EN"))
+        FILTER(REGEX(?name, "0$"))
     }""")
     )
     assert len(rows) == 1
@@ -362,8 +362,15 @@ def test_disconnected_pattern_uses_complete_match(tmp_path, monkeypatch, capsys)
 def test_native_filter_narrows_every_pattern_it_reaches(tmp_path, monkeypatch, capsys, fanout):
     """A filter the native layer decides — a kind test here — is a keep on
     the native match of every pattern binding its variable, counted and
-    matched (or probed) narrowed: nothing is evaluated in Python."""
-    graph = graph_of(tmp_path)
+    matched (or probed) narrowed: nothing is evaluated in Python. A blank
+    node is an anchor with a name too."""
+    graph = graph_from(
+        tmp_path,
+        "blank-anchor",
+        '<http://ex/s0> <http://ex/anchor> "yes" .\n_:b <http://ex/anchor> "yes" .\n'
+        '_:b <http://ex/name> "blank"@en .\n'
+        + "".join(f'<http://ex/s{i}> <http://ex/name> "name-{i}"@en .\n' for i in range(300)),
+    )
     monkeypatch.setattr(SETTINGS, "probe_fanout", fanout)
     seen = []
     original = filters.evaluate_column
@@ -389,6 +396,7 @@ def test_native_filter_narrows_every_pattern_it_reaches(tmp_path, monkeypatch, c
     pushed = [e for e in payloads if e["event"] == "bgp_native_restriction"]
     assert sorted(e["original_pattern_index"] for e in pushed) == [0, 1]
     assert all(e["residual_predicate_count"] == 0 for e in pushed)
+    assert all(list(e["keep"]) == ["0"] for e in pushed)
 
 
 def indexed_graph_of(tmp_path, anchors=1, size=300, in_memory=True):

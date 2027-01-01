@@ -222,6 +222,7 @@ def test_an_untraced_query_builds_no_trace_payload(traced_graph, monkeypatch):
     queries = [
         "SELECT ?s ?d WHERE { ?s <http://ex.org/date> ?d } ORDER BY ?d LIMIT 3",
         "SELECT ?s WHERE { ?s <http://ex.org/date> ?d FILTER(?d > 30) }",
+        'SELECT ?s WHERE { ?s <http://ex.org/name> ?n FILTER(CONTAINS(?n, "3")) }',
         """SELECT ?s ?n WHERE {
             ?s <http://ex.org/date> 3
             OPTIONAL { ?s <http://ex.org/name> ?n } }""",

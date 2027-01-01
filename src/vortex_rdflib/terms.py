@@ -13,7 +13,7 @@ a term's kind a range test on its code.
 """
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import rdflib.term
 from rdflib.term import BNode, Literal, Node, URIRef
@@ -358,6 +358,14 @@ class KindRanges:
         """The half-open code range of ``kind``: ``LITERAL``, ``IRI`` or
         ``BLANK``."""
         return self._ranges[kind]
+
+    def standing_at(self, positions: Sequence[int]) -> tuple[int, int]:
+        """The half-open code range of the terms that can stand at every one
+        of a quad's ``positions``: a predicate (1) is an IRI, and only an
+        object (2) can be a literal. The kinds' ranges are adjacent, so it is
+        one range, without the default graph's empty name."""
+        low = self._literal_lo if all(position == 2 for position in positions) else self._iri_lo
+        return low, self._iri_hi if 1 in positions else self._blank_hi
 
     def kind_of(self, code: int) -> str:
         """The kind of the term ``code`` stands for, without decoding it;

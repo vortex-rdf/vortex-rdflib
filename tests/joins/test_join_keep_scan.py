@@ -302,16 +302,16 @@ def test_an_over_budget_keep_scan_needing_whole_columns_goes_back(graph, monkeyp
 
 
 def test_an_over_budget_keep_scan_with_a_deferred_restriction_goes_back(graph, monkeypatch, capsys):
-    """A FILTER over `?f` alone restricts the keep-scanned pattern over its
-    whole match, which chunks do not carry: come back full at a budget of
-    10, the last step goes back, and with the conjunct pushed into the block
+    """A FILTER that reads the text of `?f` restricts the keep-scanned
+    pattern over its whole match, which chunks do not carry: come back full
+    at a budget of 10, the last step goes back, and with the conjunct pushed into the block
     the FILTER's pattern goes back to rdflib, the hook filtering its rows.
     rdflib offers the block alone, whose keep-scan, full again, streams from
     chunks."""
     monkeypatch.setattr(SETTINGS, "pair_budget", 10)
     sparql = (
         _PREFIX + "SELECT ?k ?f ?p WHERE { :c0 :has ?k . ?f ?p ?k "
-        f'FILTER(STRSTARTS(STR(?f), "{EX}f")) }}'
+        f'FILTER(CONTAINS(STR(?f), "{EX}f")) }}'
     )
     (with_pushdown, without_pushdown), events = _traced_both_ways(
         graph, monkeypatch, capsys, sparql
@@ -321,6 +321,31 @@ def test_an_over_budget_keep_scan_with_a_deferred_restriction_goes_back(graph, m
     assert {over["strategy"] for over in _fields(events, "bgp_over_budget")} == {"keep_scan"}
     assert _fields(events, "filter_over_rdflib_rows")
     assert [step["feed"] for step in _streams(events)] == ["chunks"]
+
+
+def test_an_over_budget_keep_scan_streams_with_the_ranges_of_a_condition(
+    graph, monkeypatch, capsys
+):
+    """A prefix of `?f` is a range of codes: it rides the chunks beside the
+    keys' codes, so at a budget its nine rows fill the last step streams
+    them, and only them."""
+    monkeypatch.setattr(SETTINGS, "pair_budget", 5)
+    register_sparql_pushdown()
+    spy = native_spy(graph)
+    sparql = (
+        _PREFIX + "SELECT ?k ?f ?p WHERE { :c0 :has ?k . ?f ?p ?k "
+        f'FILTER(STRSTARTS(STR(?f), "{EX}f")) }}'
+    )
+    (with_pushdown, without_pushdown), events = _traced_both_ways(
+        graph, monkeypatch, capsys, sparql
+    )
+    assert with_pushdown == without_pushdown
+    assert len(with_pushdown) == 9
+    [step] = _streams(events)
+    assert step["feed"] == "chunks"
+    [chunked] = [options for name, options in spy.calls if name == "match_code_chunks"]
+    assert set(chunked["keep"]) == {0, 2} and isinstance(chunked["keep"][0], tuple)
+    assert not _fields(events, "bgp_restriction_complete")
 
 
 def test_keep_scan_does_not_memoize_its_match(graph, monkeypatch, capsys):

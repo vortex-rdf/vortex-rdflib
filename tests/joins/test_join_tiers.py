@@ -160,7 +160,7 @@ def test_tier2_counts_the_pairs_of_a_memoised_match(graph, monkeypatch):
 
 @pytest.mark.parametrize("budget", [119, 60])
 def test_tier2_undoes_what_a_put_back_step_specialized(graph, monkeypatch, capsys, budget):
-    """The FILTER is specialized onto pattern 0 as a prefix test of `?c`, and
+    """The FILTER is specialized onto pattern 0 as a test of `?c`'s text, and
     that step's 120 pairs are over the budget: by one pair at 119, by sixty at
     60, and the count the trace carries is the whole one either way. Going
     back, the step takes the specialization with it: the test is pending

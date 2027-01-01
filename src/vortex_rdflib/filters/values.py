@@ -60,10 +60,10 @@ XSD_BOOLEAN = _XSD + "boolean"
 _XSD_INTEGER = _XSD + "integer"
 
 
-_XSD_DATETIME = _XSD + "dateTime"
+XSD_DATETIME = _XSD + "dateTime"
 
 
-_XSD_DATE = _XSD + "date"
+XSD_DATE = _XSD + "date"
 
 
 RDF_LANGSTRING = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"
@@ -751,8 +751,8 @@ def _boolean_value(view: TermView):
 _SPACES = {
     XSD_STRING: (_STRING, _lexical_form),
     XSD_BOOLEAN: (_BOOLEAN, _boolean_value),
-    _XSD_DATETIME: (_DATETIME, _datetime_value),
-    _XSD_DATE: (_DATE, _date_value),
+    XSD_DATETIME: (_DATETIME, _datetime_value),
+    XSD_DATE: (_DATE, _date_value),
     **dict.fromkeys(NUMERIC_TYPES, (_NUMERIC, numeric_operand)),
 }
 
@@ -955,7 +955,7 @@ def logical_not(value):
 #: The types SPARQL 1.1's casting table casts to, the casts rdflib's
 #: evaluator registers (``default_cast``).
 CAST_TYPES = frozenset(
-    {XSD_STRING, FLOAT, _DOUBLE, _DECIMAL, _XSD_INTEGER, XSD_BOOLEAN, _XSD_DATETIME}
+    {XSD_STRING, FLOAT, _DOUBLE, _DECIMAL, _XSD_INTEGER, XSD_BOOLEAN, XSD_DATETIME}
 )
 
 
@@ -1019,7 +1019,7 @@ def cast(target: str, a: TermView):
         return _cast_number(target, *value)
     if space == _BOOLEAN:
         return _cast_number(target, INTEGER_RANK, int(value))
-    if target != _XSD_DATETIME or space == _LANG:
+    if target != XSD_DATETIME or space == _LANG:
         return ERROR
     return a if space == _DATETIME else _midnight(a)
 
@@ -1030,8 +1030,8 @@ def _cast_lexical(target: str, text: str):
     if target == XSD_BOOLEAN:
         value = _BOOLEAN_LEX.get(text)
         return ERROR if value is None else TRUE if value else FALSE
-    if target == _XSD_DATETIME:
-        view = TermView(LITERAL, text, dt=_XSD_DATETIME)
+    if target == XSD_DATETIME:
+        view = TermView(LITERAL, text, dt=XSD_DATETIME)
         return view if _datetime_value(view) is not None else ERROR
     value = _parsed_number(target, text)
     return ERROR if value is None else number_term((_CAST_RANK[target], value))
@@ -1105,7 +1105,7 @@ def _midnight(date: TermView):
     if m is None:  # literal_value reads no other date
         return ERROR
     year, month, day, tz = m.groups()
-    return TermView(LITERAL, f"{year}-{month}-{day}T00:00:00{tz or ''}", dt=_XSD_DATETIME)
+    return TermView(LITERAL, f"{year}-{month}-{day}T00:00:00{tz or ''}", dt=XSD_DATETIME)
 
 
 # --- REGEX: XPath's flags and metacharacters ---------------------------------
