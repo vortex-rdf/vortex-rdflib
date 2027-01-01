@@ -6,8 +6,9 @@ import sys
 from dataclasses import replace
 
 import pytest
+from rdflib import Graph
 from rdflib.term import Variable
-from tests.support import file_codes, store_file
+from tests.support import file_codes, native_spy, store_file
 
 from vortex_rdflib.pushdown.relation import Relation
 
@@ -83,33 +84,50 @@ _UNCAPPED: dict = {}
 _CAPPED = {"limit": 1}
 _KEPT = {"keep": {0: (1, 5)}, "limit": 1}
 
-#: Whether 1, 2, 3, 255 and 256 probes batch, file-backed and in memory:
-#: probes that scan, and lookups that read their rows by reference, from two
-#: on a file and three in memory; other lookups that read rows from 256 on a
-#: file, never in memory; counts an index answers from its run alone, never.
+#: Whether 1, 2, 3, 255 and 256 probes go in one batch from the first on,
+#: file-backed and in memory: probes that scan, and lookups that read their
+#: rows by reference, from two on a file and three in memory; other lookups
+#: never, as they start one by one.
 _LIKE_SCANS = {False: [False, True, True, True, True], True: [False, False, True, True, True]}
-_CHEAP = {False: [False, False, False, False, True], True: [False] * 5}
-_NEVER = {False: [False] * 5, True: [False] * 5}
+_ONE_BY_ONE = {False: [False] * 5, True: [False] * 5}
 
 #: Each kind of probe, by its store's indexes, its quad pattern, whether it
 #: counts or reads its rows, its narrowing, and how it batches.
 _PROBE_KINDS = [
     ((), _BY_OBJECT, False, _UNCAPPED, _LIKE_SCANS),  # a scan
-    ((), _BY_SUBJECT, False, _UNCAPPED, _CHEAP),  # a bound subject
-    ((), _BY_SUBJECT, True, _CAPPED, _CHEAP),  # a bound subject's rows, searched
-    (("secondary-by-copy",), _BY_OBJECT, False, _UNCAPPED, _CHEAP),  # a copy's run
-    (("secondary-by-copy",), _BY_OBJECT, True, _CAPPED, _NEVER),  # a copy's run, its length
-    (("secondary-by-copy",), _BY_OBJECT, True, _UNCAPPED, _NEVER),  # a copy's run, its length
-    (("secondary-by-copy",), _BY_OBJECT, True, _KEPT, _CHEAP),  # its rows, tested
+    ((), _BY_SUBJECT, False, _UNCAPPED, _ONE_BY_ONE),  # a bound subject
+    ((), _BY_SUBJECT, True, _CAPPED, _ONE_BY_ONE),  # a bound subject's rows, searched
+    (("secondary-by-copy",), _BY_OBJECT, False, _UNCAPPED, _ONE_BY_ONE),  # a copy's run
+    (("secondary-by-copy",), _BY_OBJECT, True, _CAPPED, _ONE_BY_ONE),  # a copy's run, its length
+    (("secondary-by-copy",), _BY_OBJECT, True, _UNCAPPED, _ONE_BY_ONE),  # a copy's run, its length
+    (("secondary-by-copy",), _BY_OBJECT, True, _KEPT, _ONE_BY_ONE),  # its rows, tested
     (("secondary-by-reference",), _BY_OBJECT, False, _UNCAPPED, _LIKE_SCANS),  # rows read by id
     (("secondary-by-reference",), _OBJECT_ALONE, False, _UNCAPPED, _LIKE_SCANS),  # rows read by id
     (("secondary-by-reference",), _BY_OBJECT, True, _CAPPED, _LIKE_SCANS),  # rows read by id
     (("secondary-by-reference",), _BY_OBJECT, True, _UNCAPPED, _LIKE_SCANS),  # checks every row
-    (("secondary-by-reference",), _OBJECT_ALONE, True, _CAPPED, _NEVER),  # its run's length
-    (("secondary-by-reference",), _OBJECT_ALONE, True, _UNCAPPED, _NEVER),  # its run's length
-    (("secondary-by-reference",), _BY_SUBJECT, False, _UNCAPPED, _CHEAP),  # the base's own order
-    (("secondary-by-copy", "secondary-by-reference"), _BY_OBJECT, False, _UNCAPPED, _CHEAP),  # copy
-    (("secondary-by-copy", "secondary-by-reference"), _BY_OBJECT, True, _CAPPED, _NEVER),  # copy
+    (("secondary-by-reference",), _OBJECT_ALONE, True, _CAPPED, _ONE_BY_ONE),  # its run's length
+    (("secondary-by-reference",), _OBJECT_ALONE, True, _UNCAPPED, _ONE_BY_ONE),  # its run's length
+    (
+        ("secondary-by-reference",),
+        _BY_SUBJECT,
+        False,
+        _UNCAPPED,
+        _ONE_BY_ONE,
+    ),  # the base's own order
+    (
+        ("secondary-by-copy", "secondary-by-reference"),
+        _BY_OBJECT,
+        False,
+        _UNCAPPED,
+        _ONE_BY_ONE,
+    ),  # copy
+    (
+        ("secondary-by-copy", "secondary-by-reference"),
+        _BY_OBJECT,
+        True,
+        _CAPPED,
+        _ONE_BY_ONE,
+    ),  # copy
 ]
 
 
@@ -129,19 +147,17 @@ def _kind_stores(tmp_path, in_memory: bool) -> dict:
 
 @pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
 def test_probes_batch_by_their_kind(tmp_path, in_memory):
-    """How many of a join's probes go through one batch call rather than
-    plain calls (``_batches``), by their kind. A batch pays a fixed cost
-    before its probes run concurrently: probes that scan repay it from two
-    on a file and three in memory, and so do lookups through a
+    """How many probes a join needs to send them all in one batch call
+    (``_batches``), by their kind. A batch pays a fixed cost before its
+    probes run concurrently: probes that scan repay it from two on a file
+    and three in memory, and so do lookups through a
     ``secondary-by-reference`` index that read each row from the base at
     its id — a match, and a count binding predicate and object, which
     checks one on the rows of the other's run, capped at one row (as
-    ``FILTER EXISTS`` probes) or not. Another lookup that reads rows — a
-    bound subject's, or a ``secondary-by-copy`` run's (the index that serves
-    first when a file holds both) for a match or a count a keep narrows —
-    repays it only on a file and from 256 on. A count an index answers
-    from its run alone — a copy's run, or one bound slot by reference,
-    capped or not: its length — never does."""
+    ``FILTER EXISTS`` probes) or not. Another lookup — a bound subject's, a
+    ``secondary-by-copy`` run's (the index that serves first when a file
+    holds both), a count an index answers from its run's length — starts
+    one by one, however many there are."""
     from vortex_rdflib.pushdown.probes import _batches
 
     stores = _kind_stores(tmp_path, in_memory)
@@ -167,6 +183,79 @@ def test_the_probe_batch_switch_batches_every_probe(tmp_path, monkeypatch, in_me
     stores = _kind_stores(tmp_path, in_memory)
     for indexes, n3, count, narrowing, _ in _PROBE_KINDS:
         assert _batches(stores[indexes], [(n3, narrowing)], count), (indexes, n3, count)
+
+
+#: The subjects of :func:`forty`'s statements, each looked up by its code.
+_LOOKUPS = 40
+
+#: The first of forty lookups to wait for the disk (``None``: none does),
+#: and how many are asked one by one: four, twice as many, four times as
+#: many, and the rest, unless a run of them waited.
+_DISK_WAITS = [(None, 40), (1, 4), (4, 4), (5, 12), (12, 12), (13, 28), (28, 28), (29, 40)]
+
+
+@pytest.fixture(scope="module")
+def forty(tmp_path_factory) -> str:
+    """A store of forty subjects, the first of them with two objects."""
+    lines = [f"<http://ex.org/s{i}> <http://ex.org/p> <http://ex.org/o{i}> .\n" for i in range(40)]
+    lines.append("<http://ex.org/s0> <http://ex.org/p> <http://ex.org/o1> .\n")
+    return store_file(tmp_path_factory.mktemp("forty"), lines)
+
+
+def _looked_up(path: str, monkeypatch, in_memory: bool, count: bool, disk_reads):
+    """Every subject's rows of `p`, or their number, as ``_run_probes``
+    answers the forty lookups with ``disk_reads`` for ``_disk_reads`` (called
+    with the native calls made so far); and the native calls it makes, each
+    with the probes it carries."""
+    from vortex_rdflib import VortexRdflibStore
+    from vortex_rdflib.pushdown import probes
+
+    graph = Graph(store=VortexRdflibStore(path, in_memory=in_memory))
+    encode = file_codes(graph.store).term_dict.encode
+    subjects = [encode(f"<http://ex.org/s{i}>") for i in range(_LOOKUPS)]
+    spy = native_spy(graph)
+    monkeypatch.setattr(probes, "_disk_reads", lambda: disk_reads(len(spy.calls)))
+    asked = [([subject, "<http://ex.org/p>", None, None], {}) for subject in subjects]
+    answers = list(probes._run_probes(graph.store, asked, count).source)
+    if not count:
+        answers = [memoryview(columns[2]).cast("Q").tolist() for columns in answers]
+    calls = [
+        (name, len(args[0]) if name.endswith("_many") else 1)
+        for name, args in zip(spy.names(), spy.args, strict=True)
+    ]
+    return answers, calls
+
+
+@pytest.mark.parametrize("count", [False, True], ids=["match", "count"])
+@pytest.mark.parametrize(("waits", "one_by_one"), _DISK_WAITS)
+def test_lookups_go_in_a_batch_once_one_waited_for_the_disk(
+    forty, monkeypatch, count, waits, one_by_one
+):
+    """Point lookups on a file-backed store run one by one while the file is
+    in the page cache, where a loop of them beats a batch at any count. Once
+    one had to read from the disk, the rest go in one batch call, which
+    overlaps their reads. The answers are the same, in the same order."""
+
+    def disk_reads(calls: int) -> int:
+        return int(waits is not None and calls >= waits)
+
+    answers, calls = _looked_up(forty, monkeypatch, False, count, disk_reads)
+    plain, batch = (
+        ("count_quads", "count_quads_many") if count else ("match_codes", "match_codes_many")
+    )
+    rest = _LOOKUPS - one_by_one
+    assert calls == [(plain, 1)] * one_by_one + [(batch, rest)] * bool(rest)
+    assert answers == _looked_up(forty, monkeypatch, True, count, lambda calls: 0)[0]
+    assert [n if count else len(n) for n in answers] == [2] + [1] * 39
+
+
+@pytest.mark.parametrize("count", [False, True], ids=["match", "count"])
+def test_lookups_in_memory_never_ask_for_the_disk(forty, monkeypatch, count):
+    """A store held in memory waits for no disk: its point lookups all run
+    one by one, whatever pages the process reads meanwhile."""
+    answers, calls = _looked_up(forty, monkeypatch, True, count, pytest.fail)
+    assert calls == [("count_quads" if count else "match_codes", 1)] * _LOOKUPS
+    assert len(answers) == _LOOKUPS
 
 
 def test_a_left_probe_join_takes_no_deferred_restriction():

@@ -142,14 +142,14 @@ FORCINGS = {
     # Every probe a scan, through the batch calls in batches of three, a lone
     # probe included; a BGP step keep-scans instead.
     "batched_scans": Forcing(
-        {"probe_fanout": 0, "probe_batch": 3, "scan_batch_min": 1, "memory_scan_batch_min": 1},
+        {"probe_fanout": 0, "probe_batch": 3, "batch_every_probe": True},
         _FILE,
         point=False,
     ),
     # Every probe a point lookup, through the batch calls in batches of
     # three, a lone probe included: BGP steps probe and batch too.
     "batched_points": Forcing(
-        {"probe_fanout": 0, "probe_batch": 3, "cheap_batch_min": 1}, _FILE, point=True
+        {"probe_fanout": 0, "probe_batch": 3, "batch_every_probe": True}, _FILE, point=True
     ),
     # COUNT(DISTINCT) groups from the distinct (key, value) pairs rather than
     # one native gather per group.

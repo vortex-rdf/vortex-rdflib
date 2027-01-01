@@ -212,7 +212,7 @@ The head is what rdflib puts above a block:
 rdflib solutions, lazily:
 
 - It reads the rows in chunks that grow from 64 to 4096 rows
-  ([`SETTINGS.chunk_start`](../src/vortex_rdflib/settings.py#L231)), and checks the
+  ([`SETTINGS.chunk_start`](../src/vortex_rdflib/settings.py#L224)), and checks the
   query's cancel token before each one.
 - For each chunk, it decodes the codes the query's cache does not hold yet in
   one `TermDict.decode_many` call.
@@ -339,7 +339,7 @@ the join from the pattern sizes:
    FILTER's `?a = ?b` links to it, see [Equality joins](#equality-joins), or
    else the smallest one overall, for a cross product; an uncounted pattern
    ranks last) and joins it in one of three ways:
-   - **Probe join** ([`_probe_join`](../src/vortex_rdflib/pushdown/probes.py#L284)),
+   - **Probe join** ([`_probe_join`](../src/vortex_rdflib/pushdown/probes.py#L316)),
      when the relation is at least
      [`SETTINGS.probe_fanout`](../src/vortex_rdflib/settings.py#L180) (100) times
      smaller than the pattern's count and each probe is a point lookup (a
@@ -347,29 +347,32 @@ the join from the pattern sizes:
      [`OpenFile.point_lookup`](../src/vortex_rdflib/open_file.py#L101)). The pattern is
      never matched as a whole. Instead, each row's codes are filled into the
      pattern's variables, and that narrower pattern of codes (a **probe**) is
-     matched; a row holding a constant the store lacks has none. Probes are
-     sent one by one, except where a batch pays
-     ([`_batches`](../src/vortex_rdflib/pushdown/probes.py#L104)). Probes that
-     return rows read by reference batch as probes that scan do, from two on
-     a file-backed store and three in memory: a `secondary-by-reference`
-     index, on a file with no `secondary-by-copy` one, lists the matched
-     rows' ids, and each row is read from the base at its id
+     matched; a row holding a constant the store lacks has none. Probes that
+     return rows read by reference go in one batch, as probes that scan do,
+     from two on a file-backed store and three in memory
+     ([`_batches`](../src/vortex_rdflib/pushdown/probes.py#L111)): a
+     `secondary-by-reference` index, on a file with no `secondary-by-copy`
+     one, lists the matched rows' ids, and each row is read from the base at
+     its id
      ([`OpenFile.reads_by_reference`](../src/vortex_rdflib/open_file.py#L107)).
      So do the counts by reference that bind both predicate and object: each
      checks one on the rows of the other's run, read from the base at their
      ids, every row for a COUNT's last join and up to the first that passes
      for an `EXISTS` probe capped at one row
-     ([`_reads_by_reference`](../src/vortex_rdflib/pushdown/probes.py#L130)).
-     A count with its subject free and no keep, which an index answers from
-     its run alone (a `secondary-by-copy` run's length, or a run's by
-     reference of predicate or object alone), reads no row a batch could
-     overlap, and is never batched
-     ([`SETTINGS.index_count_batch_min`](../src/vortex_rdflib/settings.py#L213)).
-     Other point lookups batch only on a file-backed store, from 256 on. A
+     ([`_reads_by_reference`](../src/vortex_rdflib/pushdown/probes.py#L131)).
+     Other probes are sent one by one: while the file is in the page cache,
+     and always in memory, a loop of them takes less time than a batch at any
+     count. Once one had to wait for the disk, the rest go in one batch, which
+     overlaps their reads
+     ([`_until_the_disk`](../src/vortex_rdflib/pushdown/probes.py#L200)). The
+     process's count of major page faults tells, looked at after the first
+     [`SETTINGS.first_lookups`](../src/vortex_rdflib/settings.py#L206) (4)
+     probes, then after 8 more, 16 more, and so on; Windows has no such
+     count, and there all go one by one. A
      batch is one `match_codes_many` call (`count_quads_many` for counts),
      which runs its probes concurrently and whose answers are pulled as the
      join reaches them
-     ([`_run_probes`](../src/vortex_rdflib/pushdown/probes.py#L174)). A probe with
+     ([`_run_probes`](../src/vortex_rdflib/pushdown/probes.py#L175)). A probe with
      no free variable is a count capped at one row, and its row stands once
      when the triple is there: in a single graph, and under a union default
      graph, which is a set of triples however many graphs hold one. A probe
@@ -497,7 +500,7 @@ goes to the first of three tiers that takes it.
    fewest unbound terms first
    ([`_most_bound_first`](../src/vortex_rdflib/pushdown/solutions.py#L97)). It reads
    them through `Store.triples`, which reads a pattern of more than
-   [`SETTINGS.triples_chunk_rows`](../src/vortex_rdflib/settings.py#L246) (65,536) rows
+   [`SETTINGS.triples_chunk_rows`](../src/vortex_rdflib/settings.py#L239) (65,536) rows
    from vortex-rdf in chunks of that many. Tier 3 has conditions, below.
 
 ### Streamed rows
@@ -540,9 +543,9 @@ it finds one. By reference, where it binds predicate and object, it reads rows
 from the base at their ids until one passes, so those batch as reads by
 reference do. A batch of probes
 that each scan is given a lookahead of
-[`SETTINGS.scan_lookahead`](../src/vortex_rdflib/settings.py#L224) (one per core,
+[`SETTINGS.scan_lookahead`](../src/vortex_rdflib/settings.py#L217) (one per core,
 eight at most): the native layer runs at most twice that many ahead of the
-pulls ([`_probe_lookahead`](../src/vortex_rdflib/pushdown/probes.py#L94)). A batch
+pulls ([`_in_a_batch`](../src/vortex_rdflib/pushdown/probes.py#L235)). A batch
 of point lookups, by reference too, names no lookahead and runs under the
 binding's default (twice the machine's parallelism, and at least 64).
 
@@ -1165,7 +1168,7 @@ SELECT ?p (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p
   read: the group keys and the variables the COUNTs name. A join whose last
   pattern binds none of them weighs each row it joins by the rows it would
   make, instead of making them. A probe per row becomes an uncapped count
-  ([`_probe_counts`](../src/vortex_rdflib/pushdown/probes.py#L36)), with the
+  ([`_probe_counts`](../src/vortex_rdflib/pushdown/probes.py#L53)), with the
   pattern's code ranges narrowing it as they narrow a match; a side matched
   whole is tallied by the one variable it shares (`value_counts`,
   [`_key_weights`](../src/vortex_rdflib/pushdown/blocks.py#L1055)). The
@@ -1194,7 +1197,7 @@ SELECT ?p (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p
   `value_counts` of the key column gives every group and its size. For
   `COUNT(DISTINCT ?v)`, each group's rows are gathered natively
   (`join_indices`, `take`, `distinct`) when there are few groups
-  ([`SETTINGS.native_groups_max`](../src/vortex_rdflib/settings.py#L236)), and read
+  ([`SETTINGS.native_groups_max`](../src/vortex_rdflib/settings.py#L229)), and read
   from the distinct (key, value) pairs otherwise. The codes a fold reads
   come grouped the same way: the key column's native `groups().gather`
   gives each folded column group by group, each group's codes in row order,
@@ -2063,7 +2066,7 @@ the block:
 - When the body is a single pattern and the block is much smaller than the
   pattern's count (counted only up to the block's rows × `SETTINGS.probe_fanout` + 1),
   each row is probed instead, with `count_quads(..., limit=1)` sent in batches
-  ([`_probe_exists`](../src/vortex_rdflib/pushdown/probes.py#L18)) — unless a
+  ([`_probe_exists`](../src/vortex_rdflib/pushdown/probes.py#L35)) — unless a
   variable the block does not bind takes two positions of the pattern, which a
   count cannot test: the pattern is then keep-scanned, matched once narrowed to
   the codes the block binds.
@@ -2409,7 +2412,7 @@ vortex-rdf opens a file-backed store memory-mapped.
 | Primitive | Where it is used |
 | --- | --- |
 | `match_codes`, `count_quads` | Every pattern match and count. |
-| `count_quads_many`, `match_codes_many` | Counting several scanning patterns at once ([`_count_patterns`](../src/vortex_rdflib/pushdown/planner.py#L30)); batched probes for joins, `OPTIONAL` and `EXISTS` ([`_run_probes`](../src/vortex_rdflib/pushdown/probes.py#L174)), whose answers are pulled one at a time as the join reaches them ([`_batch_answers`](../src/vortex_rdflib/pushdown/probes.py#L259)). `lookahead=` sets how far ahead of the pulls a batch of scanning probes runs; a batch of point lookups keeps the binding's default ([`_probe_lookahead`](../src/vortex_rdflib/pushdown/probes.py#L94)). |
+| `count_quads_many`, `match_codes_many` | Counting several scanning patterns at once ([`_count_patterns`](../src/vortex_rdflib/pushdown/planner.py#L30)); batched probes for joins, `OPTIONAL` and `EXISTS` ([`_run_probes`](../src/vortex_rdflib/pushdown/probes.py#L175)), whose answers are pulled one at a time as the join reaches them ([`_batch_answers`](../src/vortex_rdflib/pushdown/probes.py#L294)). `lookahead=` sets how far ahead of the pulls a batch of scanning probes runs; a batch of point lookups keeps the binding's default ([`_in_a_batch`](../src/vortex_rdflib/pushdown/probes.py#L235)). |
 | `match_code_chunks` | The chunks a streamed join step is fed from ([`_streamed_step`](../src/vortex_rdflib/pushdown/streaming.py#L90)), and the chunks `Store.triples` reads a large pattern in ([`_code_matches`](../src/vortex_rdflib/store.py#L502)). |
 | `keep=` on a match or count | Kind tests and IRI equality ([`native_restriction`](../src/vortex_rdflib/filters/native.py#L582)), dropping the default graph under `GRAPH ?g` ([`_exclude_default_graph`](../src/vortex_rdflib/pushdown/matching.py#L350)), the codes a keep-scan joins on ([`_keep_scan`](../src/vortex_rdflib/pushdown/planner.py#L731)), exact `ASK` and `COUNT` answers. |
 | `limit=` on a match or count | `LIMIT` over a single pattern ([`_limit_reaches_match`](../src/vortex_rdflib/pushdown/matching.py#L244)), `ASK`, `EXISTS` probes, the existence probes of a join in a fixed graph, the counts that only decide probe or match ([`_count_pattern`](../src/vortex_rdflib/pushdown/matching.py#L121)), a keep-scan's match (one row past the budget) and `Store.triples`' first match of a pattern (one row past a chunk). `offset=` is not used: an `OFFSET` is applied to the code rows. |
@@ -2440,7 +2443,7 @@ Every variable is read in [`settings.py`](../src/vortex_rdflib/settings.py),
 which says when, by one parser per kind of value: an on/off switch takes `1`,
 `true`, `yes` or `on`, and `0`, `false`, `no` or `off`; a size takes an
 integer in ASCII digits. Nothing is read on import. Each time a store is constructed or the
-hook registered, [`apply_switches`](../src/vortex_rdflib/settings.py#L296)
+hook registered, [`apply_switches`](../src/vortex_rdflib/settings.py#L289)
 reads every switch but the trace — the README lists the ablation and debugging
 ones too — before it changes any setting; each moves a setting away from its
 default and never back, and a value it refuses raises `ValueError` naming the

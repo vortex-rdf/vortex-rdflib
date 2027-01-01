@@ -324,7 +324,7 @@ def test_traced_batch_does_not_pull_ahead(file_graph, monkeypatch, capsys):
     monkeypatch.setattr(SETTINGS, "probe_fanout", 0)
     monkeypatch.setattr(SETTINGS, "probe_batch", 3)
     monkeypatch.setattr(OpenFile, "point_lookup", lambda opened, n3: True)
-    monkeypatch.setattr(SETTINGS, "cheap_batch_min", 1)
+    monkeypatch.setattr(SETTINGS, "batch_every_probe", True)
     native = _PullCountingNative(file_graph.store._opened().native)
     file_graph.store._union_has_repeats()  # the file's one-time bookkeeping is not a query's cost
     file_graph.store._opened().native = native

@@ -5,7 +5,7 @@ join they make (:func:`_probe_join`), the rows it would make, counted
 ``FILTER (NOT) EXISTS``.
 """
 
-from collections.abc import Generator, Iterator, Sequence
+from collections.abc import Generator, Iterable, Iterator, Sequence
 from itertools import islice
 
 from .. import boundary, filters, trace, union
@@ -13,6 +13,23 @@ from ..settings import SETTINGS
 from ..terms import is_range
 from . import matching
 from .matching import Pattern
+
+try:
+    from resource import RUSAGE_SELF, getrusage
+except ImportError:  # Windows
+
+    def _disk_reads() -> int:
+        """How often this process has waited for the disk so far: unknown,
+        so never."""
+        return 0
+else:
+
+    def _disk_reads() -> int:
+        """How often this process has waited for the disk so far to reach a
+        page of memory (its major page faults). vortex-rdf maps a store file
+        into memory, so a lookup whose rows are not in the page cache adds
+        to it."""
+        return getrusage(RUSAGE_SELF).ru_majflt
 
 
 def _probe_exists(store, schema, rows, pat: Pattern) -> list:
@@ -91,40 +108,24 @@ def _substituted_patterns(rows, pat: Pattern, bound) -> list:
     return patterns
 
 
-def _probe_lookahead(store, batch_n3: Sequence[Sequence[int | str | None]]) -> int | None:
-    """The ``lookahead`` of one batch call over these probes' quad patterns:
-    ``None``, the binding's default, when every probe is a point lookup
-    (``OpenFile.point_lookup``), else ``SETTINGS.scan_lookahead``."""
-    point_lookup = store._opened().point_lookup
-    if all(point_lookup(n3) for n3 in batch_n3):
-        return None
-    return SETTINGS.scan_lookahead
-
-
 def _batches(store, probes, count: bool) -> bool:
     """Whether :func:`_run_probes` sends a join's ``(n3, narrowing)``
-    probes — of one shape (:func:`_probe_shape`) and one narrowing, so all
-    or none of them scan — through one batch call, by how many there are.
-    Probes that scan, and point lookups that read their rows by reference
-    (:func:`_reads_by_reference`), batch from ``SETTINGS.scan_batch_min`` on
-    a file-backed store and from ``SETTINGS.memory_scan_batch_min`` in
-    memory. A count with its subject free and no keep, which an index
-    answers from its run alone — a ``secondary-by-copy`` run's length, or a
-    run's by reference of predicate or object alone — batches from
-    ``SETTINGS.index_count_batch_min``: never, unless it is set. Other point
-    lookups — a bound subject, a ``secondary-by-copy`` run's rows for a
-    match or a count a keep narrows — batch from ``SETTINGS.cheap_batch_min``
-    on a file-backed store and from ``SETTINGS.memory_cheap_batch_min`` in
-    memory: never, unless it is set."""
+    probes — of one shape (:func:`_probe_shape`), so all or none of them
+    scan — through one batch call from the first on. Probes that scan, and
+    point lookups that read their rows by reference
+    (:func:`_reads_by_reference`), do from ``SETTINGS.scan_batch_min`` of
+    them on a file-backed store and ``SETTINGS.memory_scan_batch_min`` in
+    memory. Other point lookups start one by one, however many there are
+    (:func:`_until_the_disk`)."""
+    if SETTINGS.batch_every_probe:
+        return True
     opened = store._opened()
-    first, narrowing = probes[0]
-    if not opened.point_lookup(first) or _reads_by_reference(opened, first, count):
-        minimum = SETTINGS.memory_scan_batch_min if opened.in_memory else SETTINGS.scan_batch_min
-    elif count and first[0] is None and "keep" not in narrowing:
-        minimum = SETTINGS.index_count_batch_min
-    else:
-        minimum = SETTINGS.memory_cheap_batch_min if opened.in_memory else SETTINGS.cheap_batch_min
-    return minimum is not None and len(probes) >= minimum
+    first, _ = probes[0]
+    if opened.point_lookup(first) and not _reads_by_reference(opened, first, count):
+        return False
+    return len(probes) >= (
+        SETTINGS.memory_scan_batch_min if opened.in_memory else SETTINGS.scan_batch_min
+    )
 
 
 def _reads_by_reference(opened, n3, count: bool) -> bool:
@@ -149,8 +150,8 @@ def _reads_by_reference(opened, n3, count: bool) -> bool:
 class _Answers:
     """A batch of probes' answers, in order (``source``, an iterator the
     join pulls), and how many of the probes have reached the native layer
-    (``sent``): every count, made at once; a batch call's matches, all at
-    its first pull; plain matches, one per pull. The answers count
+    (``sent``): a batch call's, all at once; counts asked one by one, a run
+    of them at a time; plain matches, one per pull. The answers count
     themselves as they are made, so a pull costs no more than the
     iterator's own."""
 
@@ -173,36 +174,54 @@ class _Answers:
 
 def _run_probes(store, probes, count: bool) -> _Answers:
     """Native answers to ``(n3, narrowing)`` probes (see :func:`_narrowing`),
-    in order: counts, all made at once, or code columns, each made as it is
-    pulled.
+    in order, made as they are pulled: counts, or code columns.
 
-    A join's probes go through one ``count_quads_many`` or
-    ``match_codes_many`` call where :func:`_batches` says — every probe
-    parsed before any runs, running as far ahead on the native runtime as
-    :func:`_probe_lookahead` lets them, a file-backed store overlapping their
-    reads, the matches checked as they are pulled (:func:`_batch_answers`)
-    — and through plain calls otherwise. The native boundary is taken once
-    (:mod:`vortex_rdflib.boundary`), so the query's cancel token is read
+    A join's probes go through one batch call where :func:`_batches` says
+    (:func:`_in_a_batch`), and through plain calls otherwise: in memory all
+    of them (:func:`_one_by_one`), on a file-backed store until one waits
+    for the disk (:func:`_until_the_disk`). The native boundary is taken
+    once (:mod:`vortex_rdflib.boundary`), so the query's cancel token is read
     once: a batch call races it, a plain call races or checks it as the
     boundary's policy says.
     """
     answers = _Answers()
-    native = boundary.native(store)
-    batched = bool(probes) and _batches(store, probes, count)
-    if count:
-        if batched:
-            counts = native.count_quads_many(
-                [_batch_probe(*probe) for probe in probes],
-                lookahead=_probe_lookahead(store, [n3 for n3, _ in probes]),
-            )
+    if probes:
+        native = boundary.native(store)
+        if _batches(store, probes, count):
+            source = _in_a_batch(store, native, probes, count, answers)
+        elif store._opened().in_memory:
+            source = _one_by_one(native, probes, count, answers)
         else:
-            counts = [native.count_quads(*n3, **narrowing) for n3, narrowing in probes]
-        answers.source, answers.sent = iter(counts), len(probes)
-    elif batched:
-        answers.source = _batch_answers(store, native, probes, answers)
-    else:
-        answers.source = _plain_matches(native, probes, answers)
+            source = _until_the_disk(store, native, probes, count, answers)
+        answers.source = iter(source)
     return answers
+
+
+def _until_the_disk(store, native, probes, count: bool, answers: _Answers) -> Iterator:
+    """The answers of point lookups on a file-backed store. While the file is
+    in the page cache, a loop of them takes less time than a batch at any
+    count, so they start one by one; once one had to wait for the disk
+    (:func:`_disk_reads`), the rest go in one batch call, which overlaps
+    their reads. That is looked at after the first ``SETTINGS.first_lookups``,
+    then after twice as many more, and so on: a dozen times for thousands."""
+    start, run = 0, SETTINGS.first_lookups
+    while start + run < len(probes):
+        waits = _disk_reads()
+        yield from _one_by_one(native, probes[start : start + run], count, answers)
+        start, run = start + run, 2 * run
+        if _disk_reads() > waits:
+            yield from _in_a_batch(store, native, probes[start:], count, answers)
+            return
+    yield from _one_by_one(native, probes[start:], count, answers)
+
+
+def _one_by_one(native, probes, count: bool, answers: _Answers) -> Iterable:
+    """The answers of plain calls, one per probe: counts all made at once,
+    code columns each as it is pulled."""
+    if not count:
+        return _plain_matches(native, probes, answers)
+    answers.sent += len(probes)
+    return [native.count_quads(*n3, **narrowing) for n3, narrowing in probes]
 
 
 def _plain_matches(native, probes, answers: _Answers) -> Iterator:
@@ -211,6 +230,22 @@ def _plain_matches(native, probes, answers: _Answers) -> Iterator:
     for n3, narrowing in probes:
         answers.sent += 1
         yield native.match_codes(*n3, **narrowing)
+
+
+def _in_a_batch(store, native, probes, count: bool, answers: _Answers) -> Iterable:
+    """The answers of one batch call over ``probes``, every probe parsed
+    before any runs and a file-backed store overlapping their reads:
+    ``count_quads_many``, made at once, or ``match_codes_many``, which the
+    first pull makes (:func:`_batch_answers`). Point lookups run under the
+    binding's default ``lookahead`` (``None``), probes that scan under
+    ``SETTINGS.scan_lookahead``."""
+    first, _ = probes[0]
+    lookahead = None if store._opened().point_lookup(first) else SETTINGS.scan_lookahead
+    asked = [_batch_probe(*probe) for probe in probes]
+    if not count:
+        return _batch_answers(native, asked, lookahead, answers)
+    answers.sent += len(asked)
+    return native.count_quads_many(asked, lookahead=lookahead)
 
 
 def _batch_probe(n3, narrowing):
@@ -256,18 +291,15 @@ def _checked_batch(answers, total: int) -> Generator:
             close()
 
 
-def _batch_answers(store, native, probes, answers: _Answers) -> Iterator:
+def _batch_answers(native, asked, lookahead: int | None, answers: _Answers) -> Iterator:
     """The code columns of every probe, in order, from one
     ``match_codes_many`` call the first pull makes — every probe counted on
     ``answers`` as sent — checked (:func:`_checked_batch`): each waited for
-    as it is pulled, while the probes run as far ahead as
-    :func:`_probe_lookahead` lets them."""
-    batch = native.match_codes_many(
-        [_batch_probe(*probe) for probe in probes],
-        lookahead=_probe_lookahead(store, [n3 for n3, _ in probes]),
-    )
-    answers.sent = len(probes)
-    yield from _checked_batch(batch, len(probes))
+    as it is pulled, while the probes run as far ahead as ``lookahead`` lets
+    them."""
+    batch = native.match_codes_many(asked, lookahead=lookahead)
+    answers.sent += len(asked)
+    yield from _checked_batch(batch, len(asked))
 
 
 def _probe_shape(pat: Pattern, shared: Sequence) -> list:
@@ -300,7 +332,7 @@ def _probe_join(
     probes go to the native layer in batches (``match_codes_many``, or
     ``count_quads_many`` for an existence probe, a pattern with no free
     position): one call each, a batch's probes running as far ahead as
-    :func:`_probe_lookahead` lets them. An existence probe keeps its row
+    :func:`_in_a_batch` lets them. An existence probe keeps its row
     once when its triple is there: the quads are unique, and the union over
     every graph is a set, so its count stops at one row. The answer of a
     probe of a ``distinct`` pattern (the union over the graphs of a store

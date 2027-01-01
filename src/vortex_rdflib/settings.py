@@ -188,29 +188,22 @@ class Settings:
 
     #: Probes per native batch call: bounds the columns one batch holds.
     probe_batch: int = 4096
-    #: A batch call (``count_quads_many``/``match_codes_many``) pays a fixed
-    #: cost of native task scheduling before its probes run concurrently.
-    #: That pays off for probes that scan the store, and for point lookups
-    #: that read their rows by reference (``OpenFile.reads_by_reference``:
-    #: through a ``secondary-by-reference`` index, which reads each row from
-    #: the base at its id), which batch as scans do. It does not for a
-    #: handful of cheap point lookups that read rows — a bound subject's, a
-    #: ``secondary-by-copy`` run's for a match or a count a keep narrows —
-    #: which plain calls in a loop answer in less time than the batch costs
-    #: while the file is in the page cache. Those are batched on a
-    #: file-backed store from this many on, where overlapping their reads
-    #: wins when it is not.
-    cheap_batch_min: int = 256
-    #: In memory, cheap point lookups are never batched (``None``): a loop
-    #: of them takes less time than a batch at any count.
-    memory_cheap_batch_min: int | None = None
-    #: A count that an index answers from its run alone — a
-    #: ``secondary-by-copy`` run's length, or a run's by reference where the
-    #: count binds predicate or object alone — reads no row a batch could
-    #: overlap, so it is never batched (``None``), on a file or in memory.
-    #: A loop of them takes 0.3–0.8 of a batch's time at 8 to 1,000 probes,
-    #: with the file in the page cache or not.
-    index_count_batch_min: int | None = None
+    #: Every probe step goes through batch calls, a lone probe too
+    #: (``VORTEX_RDF_PROBE_BATCH``, an ablation). A batch call
+    #: (``count_quads_many``/``match_codes_many``) pays a fixed cost of
+    #: native task scheduling before its probes run concurrently. By default
+    #: only probes that repay it are batched: those that scan the store, and
+    #: point lookups that read their rows by reference
+    #: (``OpenFile.reads_by_reference``: through a ``secondary-by-reference``
+    #: index, which reads each row from the base at its id).
+    batch_every_probe: bool = False
+    #: Other point lookups — a bound subject's, a ``secondary-by-copy`` run's,
+    #: a count an index answers from its run's length — run one by one: a
+    #: loop of them takes 0.5 to 0.9 of a batch's time at any count, while
+    #: the file is in the page cache. On a file-backed store this many run
+    #: before the first look at whether one had to wait for the disk. If so,
+    #: the rest go in a batch, which overlaps their reads.
+    first_lookups: int = 4
     #: Scanning probes batch from two on a file-backed store, whose scans
     #: overlap their reads.
     scan_batch_min: int = 2
@@ -319,9 +312,7 @@ def apply_switches(target: Settings | None = None) -> None:
         target.chunk_start = target.chunk_max = decode_chunk
     if probe_batch is not None:  # this many probes a call, every step batched
         target.probe_batch = probe_batch
-        target.cheap_batch_min = target.memory_cheap_batch_min = 1
-        target.index_count_batch_min = 1
-        target.scan_batch_min = target.memory_scan_batch_min = 1
+        target.batch_every_probe = True
 
 
 def in_memory_by_default() -> bool:

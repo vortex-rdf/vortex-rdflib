@@ -194,7 +194,7 @@ def test_a_probe_step_over_budget_discards_its_rows(file_graph, monkeypatch, cap
     monkeypatch.setattr(SETTINGS, "probe_fanout", 0)
     monkeypatch.setattr(SETTINGS, "probe_batch", 3)
     monkeypatch.setattr(OpenFile, "point_lookup", lambda opened, n3: True)
-    monkeypatch.setattr(SETTINGS, "cheap_batch_min", 1)
+    monkeypatch.setattr(SETTINGS, "batch_every_probe", True)
     watched = _WatchedBatches(file_graph.store._opened().native)
     file_graph.store._union_has_repeats()  # the file's one-time bookkeeping is not a query's cost
     file_graph.store._opened().native = watched
@@ -320,7 +320,7 @@ def test_probe_batches_name_their_lookahead(file_graph, monkeypatch):
     of an EXISTS, each binding only its object (a join keep-scans instead).
     The planning counts name none either."""
     monkeypatch.setattr(SETTINGS, "probe_fanout", 0)
-    monkeypatch.setattr(SETTINGS, "cheap_batch_min", 1)
+    monkeypatch.setattr(SETTINGS, "batch_every_probe", True)
     register_sparql_pushdown()
     spy = native_spy(file_graph)
     scans = min(os.cpu_count() or 1, 8)

@@ -52,9 +52,8 @@ FANNED = _PREFIX + "SELECT ?s ?x ?z WHERE { ?s :p ?x . ?s :r ?z }"
 #: fits, so rdflib finishes the last two per row of the first (tier 3).
 TIERED = _PREFIX + "SELECT ?s ?x ?y ?v WHERE { ?s :p ?x . ?s :q ?y . ?s :u ?v }"
 #: Three picked subjects, each probed for its `r` objects with a point
-#: lookup: with every cheap probe batched (`SETTINGS.cheap_batch_min` of 1),
-#: one batch of matches on a file-backed store. In memory no point lookup is
-#: batched.
+#: lookup: with every probe batched (`SETTINGS.batch_every_probe`), one
+#: batch of matches.
 OPTIONAL_PROBED = _PREFIX + "SELECT ?s ?z WHERE { :c1 :pick ?s OPTIONAL { ?s :r ?z } }"
 #: Three picked `r` objects, each probed for the subjects that have it with
 #: an existence count that scans the store: one batch of counts.
@@ -145,7 +144,7 @@ SHAPES = {
     "tier3": (TIERED, {"pair_budget": 0}, _call("match_codes", f"<{EX}s0>", f"<{EX}u>"), "point"),
     "batched-matches": (
         OPTIONAL_PROBED,
-        {"cheap_batch_min": 1},
+        {"batch_every_probe": True},
         _call("match_codes_many"),
         "wait",
     ),
