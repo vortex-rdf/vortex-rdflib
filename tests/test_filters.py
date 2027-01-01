@@ -8,18 +8,28 @@ row predicate applied to joined rows). No value is left to rdflib."""
 import math
 import random
 import struct
-from decimal import Decimal, localcontext
+import sys
+from decimal import Decimal
 from fractions import Fraction
 
 import pytest
 import rdflib
 from rdflib import Graph
 from rdflib.term import Literal, URIRef, Variable
-from tests.corpus import SPELLINGS
+from tests.corpus import CAST_SPELLINGS, FLOAT_NUMERALS, SPELLINGS
 from tests.oracle import bound_value, departs, spec_answer
-from tests.support import V, W, file_codes, filter_expr, store_file, typed
+from tests.support import (
+    CTX,
+    CountingTermDict,
+    V,
+    W,
+    file_codes,
+    filter_expr,
+    store_file,
+    typed,
+)
 
-from vortex_rdflib import VortexRdflibStore, filters
+from vortex_rdflib import VortexRdflibStore, filters, query_scope
 from vortex_rdflib.terms import (
     BLANK,
     IRI,
@@ -33,6 +43,7 @@ from vortex_rdflib.terms import (
 )
 
 XSD = "http://www.w3.org/2001/XMLSchema#"
+_BSBM_USD = "http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/USD"
 
 
 EXPRESSIONS = [
@@ -471,6 +482,86 @@ def test_numbers_of_one_kind_are_compared_without_the_predicate(tmp_path, monkey
     assert decided == mixed
 
 
+#: Conjuncts of one variable: each decision a code can take — an IRI
+#: equality and inequality, a term kind, a predicate vortex-rdf decides —
+#: and two it takes none of, a fast route alone and rdflib's evaluator alone.
+ONE_VARIABLE = [
+    "?v = <http://ex.org/s0>",
+    "?v != <http://ex.org/s0>",
+    "isIRI(?v)",
+    "?v > 5",
+    "?v + 1 > 5",
+    "STRLEN(STR(?v)) > 3",
+]
+
+
+@pytest.mark.parametrize("sparql_expr", ONE_VARIABLE)
+def test_a_condition_on_one_variable_keeps_the_rows_its_predicate_keeps(tmp_path, sparql_expr):
+    """A conjunct of one variable is decided over the codes its column
+    holds: rows of every spelling, of an unbound value and of terms the
+    query made, each met twice, are kept as its predicate keeps them, in
+    order."""
+    store, codes = spelling_codes(tmp_path, [*SPELLINGS, "<http://ex.org/s0>", "_:b"])
+    made = [Literal(7), Literal("5"), Literal("x", lang="en"), URIRef("http://ex.org/made")]
+    conjunct = filters._compile_conjunct(filter_expr(sparql_expr), (V,), {}, CTX)
+    token = query_scope.enter(query_scope.QueryScope())
+    try:
+        codes += [store._foreign_code(term) for term in made]
+        rows = list(enumerate(codes * 2))
+        predicate = filters.tuple_predicate(store, conjunct, [1])
+        expected = [row for row in rows if predicate(row)]
+        assert filters.filter_rows(store, rows, [conjunct], [[1]], {}) == expected
+    finally:
+        query_scope.leave(token)
+
+
+@pytest.mark.parametrize(
+    "sparql_expr", ["?v != <http://ex.org/s0>", "isIRI(?v)", "?v > 5", "?v = <http://ex.org/s0>"]
+)
+def test_a_condition_vortex_rdf_decides_reads_no_term_of_the_rows(tmp_path, sparql_expr):
+    """BSBM BI Q2's ``FILTER(?otherProduct != <product>)`` over the rows of
+    a join: a conjunct of one variable that vortex-rdf decides by code
+    decodes no term."""
+    spellings = [typed(str(n), "integer") for n in range(20)]
+    store, codes = spelling_codes(tmp_path, spellings + ["<http://ex.org/s0>", "<http://ex.org/a>"])
+    counting = CountingTermDict(file_codes(store).term_dict)
+    file_codes(store).term_dict = counting
+    conjunct = filters._compile_conjunct(filter_expr(sparql_expr), (V,), {}, None)
+    rows = [(code,) for code in codes]
+    kept = filters.filter_rows(store, rows, [conjunct], [[0]], {})
+    assert 0 < len(kept) < len(rows)
+    assert counting.decoded == 0
+
+
+@pytest.mark.parametrize(
+    ("sparql_expr", "datatype", "ill_typed"),
+    [
+        ("?v < ?w", f"{XSD}integer", "abc"),
+        ("?v < ?w", f"{XSD}decimal", "abc"),
+        ("xsd:float(?v) < xsd:double(?w)", f"{XSD}integer", "1.5"),
+        ("xsd:float(xsd:string(?v)) < xsd:float(STR(?w))", _BSBM_USD, "n/a"),
+    ],
+)
+def test_a_comparison_of_numbers_decodes_none(tmp_path, sparql_expr, datatype, ill_typed):
+    """A comparison over rows reads its operands' numbers from the
+    dictionary's value columns (vortex-rdflib#69) and decodes no term; one
+    that holds no number there is decoded, and it alone is decided by its
+    terms."""
+    numbers = [f'"{n}"^^<{datatype}>' for n in range(20)]
+    store, codes = spelling_codes(tmp_path, [*numbers, f'"{ill_typed}"^^<{datatype}>'])
+    counting = CountingTermDict(file_codes(store).term_dict)
+    file_codes(store).term_dict = counting
+    conjunct = filters._compile_conjunct(filter_expr(sparql_expr), (V, W), {}, None)
+    *numbers, other = codes
+    rows = [(a, b) for a in numbers for b in numbers]
+    kept = [(a, b) for i, a in enumerate(numbers) for b in numbers[i + 1 :]]
+    assert filters.filter_rows(store, rows, [conjunct], [[0, 1]], {}) == kept
+    assert counting.decoded == 0
+    rows.append((other, numbers[3]))
+    assert filters.filter_rows(store, rows, [conjunct], [[0, 1]], {}) == kept
+    assert 0 < counting.decoded <= 3  # the other term's number, and its row's two terms
+
+
 @pytest.mark.parametrize(
     ("sparql_expr", "compared"),
     [
@@ -644,6 +735,51 @@ def test_float_sums_round_at_each_addition(numbers):
     assert values.uniform_sum(rank, segments) == (rank, expected)
 
 
+#: Numbers whose sum depends on what it adds, and in which order: signed
+#: zeros, the special values, each rank's largest number, and magnitudes so
+#: far apart that most additions round.
+_SPECIAL = [-0.0, 0.0, math.inf, -math.inf, math.nan, 1.0, -1.0]
+SELECTED_SUMS = {
+    "zeros": [-0.0, -0.0, 0.0],
+    "infinities": [1.0, math.inf, 2.0, -math.inf],
+    "a-nan": [1.0, math.nan, 2.0],
+    "special": _SPECIAL,
+    "largest-floats": [_LARGEST_FLOAT, _LARGEST_FLOAT, -_LARGEST_FLOAT],
+    "largest-doubles": [sys.float_info.max, sys.float_info.max, -sys.float_info.max],
+    "magnitudes": [random.Random(69).uniform(-1, 1) * 10.0 ** (i % 13 - 6) for i in range(200)],
+}
+
+
+@pytest.mark.parametrize("datatype", ["float", "double"])
+@pytest.mark.parametrize("numbers", SELECTED_SUMS.values(), ids=SELECTED_SUMS.keys())
+def test_selected_sums_add_as_one_sum_each(numbers, datatype):
+    """``selected_sums`` adds the floats or doubles of each selection, or all
+    but those, as ``uniform_sum`` adds those numbers in order: the same bits,
+    a NaN's sum NaN."""
+    values = filters.values
+    rank = values.numeric_operand(parse_spelling(typed("1", datatype)))[0]
+    if datatype == "float":
+        numbers = [values._single(number) for number in numbers]
+    rng = random.Random(len(numbers))
+    size = len(numbers)
+    selections = [[], list(range(size)), [0], [size - 1]]
+    selections += [sorted(rng.sample(range(size), rng.randrange(size))) for _ in range(20)]
+
+    def bits(totals):
+        return ["NaN" if math.isnan(n) else struct.pack("<d", n) for _, n in totals]
+
+    for all_but in (False, True):
+        kept = [
+            [n for i, n in enumerate(numbers) if (i in selected) is not all_but]
+            for selected in selections
+        ]
+        expected = [values.uniform_sum(rank, [segment]) for segment in kept]
+        found = values.selected_sums(rank, numbers, selections, all_but)
+        assert [r for r, _ in found] == [rank] * len(selections)
+        assert bits(found) == bits(expected)
+    assert values.selected_sums(rank, numbers, [], True) == []
+
+
 def _nearest_float(text: str) -> float:
     """The float nearest the unsigned decimal ``text``, from its exact value:
     ties to even, and infinity from the largest float's half step past it
@@ -657,65 +793,6 @@ def _nearest_float(text: str) -> float:
     step = Fraction(2) ** (max(exponent, -126) - 23)
     nearest = round(exact / step) * step  # a Fraction rounds half to even
     return math.inf if nearest >= 2**128 else float(nearest)
-
-
-def _plain(number: Fraction) -> str:
-    """The decimal numeral, digits and a point, of a number whose decimal
-    expansion ends."""
-    with localcontext(prec=4000):
-        return format(Decimal(number.numerator) / Decimal(number.denominator), "f")
-
-
-def _float_at(bits: int) -> float:
-    return struct.unpack("<f", struct.pack("<I", bits))[0]
-
-
-def _halfway_numerals() -> list[str]:
-    """Plain numerals at each halfway point between two neighbouring floats
-    of several magnitudes, and a hair above and below it: so near that their
-    nearest double is the halfway point, which rounding to single again
-    would round to even, the wrong way for one of the two."""
-    numerals = []
-    for bits in (
-        0x3F800000,  # 1
-        0x41A1C28F,  # 20.22, a price
-        0x449A51EC,  # 1234.56
-        0x4B7FFFFF,  # 16777215, the last float of its binade
-        0x4B800000,  # 2**24
-        0x00800000,  # the smallest normal float
-        0x007FFFFF,  # the largest subnormal one
-        0x00000001,  # the smallest
-        0x7F7FFFFE,  # next to the largest float
-    ):
-        low, high = Fraction(_float_at(bits)), Fraction(_float_at(bits + 1))
-        half = (low + high) / 2
-        hair = half / 10**60
-        numerals += [_plain(half), _plain(half + hair), _plain(half - hair)]
-    return numerals
-
-
-_LARGEST = Fraction(2**24 - 1) * 2**104
-#: Plain numerals read as xsd:float: halfway points, the edges of the float
-#: range, zeros, long numerals and prices. The general lexical forms ride
-#: along.
-FLOAT_NUMERALS = [
-    *_halfway_numerals(),
-    _plain(_LARGEST),
-    _plain(_LARGEST + 2**103 - 1),  # below the half step past it: the largest
-    _plain(_LARGEST + 2**103),  # the half step: infinite
-    _plain(Fraction(2) ** 128),
-    "0",
-    "0.0",
-    "000.000",
-    "0.",
-    ".5",
-    "1.",
-    "16777217",
-    "0." + "0" * 44 + "7",  # a subnormal float
-    "0." + "0" * 46 + "1",  # under half the smallest float: zero
-    "123456789012345678901234567890.123456789012345678901234567890",
-    *(f"{n // 100}.{n % 100:02d}" for n in random.Random(103).sample(range(10**7), 2000)),
-]
 
 
 @pytest.mark.parametrize("dt", [XSD + "float", XSD + "double"])
@@ -921,33 +998,6 @@ SPELLED_CASTS = [
     for string in ("xsd:string", "STR")
 ]
 
-#: Spellings a cast of a string reads besides the corpus's: XML Schema's
-#: whitespace around a value, the edges of the lexical spaces, values past
-#: a float's range, an unknown datatype as BSBM writes prices, a tag, dates,
-#: IRIs whose string is or is not a number, and a tab the spelling escapes.
-CAST_SPELLINGS = [
-    '" 12 "',
-    '"1."',
-    '".5"',
-    '"-.5e-3"',
-    '"1e"',
-    '"+INF"',
-    '"inf"',
-    '"-0"',
-    '"0001"',
-    '"3.4028235e38"',
-    '"1e400"',
-    '"10.11"^^<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/USD>',
-    '"1"@en',
-    '"true"',
-    '"2008-04-26T00:00:00Z"',
-    '"2008-04-26"',
-    "<1>",
-    "<http://ex.org/1>",
-    "<urn:x:2>",
-    '"\\t5"',
-]
-
 
 def _seen(value):
     """A value as SPARQL sees it: a term view's kind, datatype, tag and
@@ -974,60 +1024,6 @@ def test_a_cast_of_a_string_is_read_from_the_spelling(cast):
         else:
             expected = value((parse_spelling(spelling),))
             assert _seen(read) == _seen(expected), (cast, spelling, read, expected)
-
-
-def _plain_string(spelling: str) -> str | None:
-    """A term's string — a literal's lexical form, an IRI — where it is a
-    plain numeral, digits with at most one point, and the spelling escapes
-    no character; ``None`` otherwise."""
-    if "\\" in spelling:
-        return None
-    try:
-        view = parse_spelling(spelling)
-    except ValueError:
-        return None
-    if view.kind == BLANK:
-        return None
-    digits = view.lex.replace(".", "", 1)
-    return view.lex if digits.isascii() and digits.isdigit() else None
-
-
-_BSBM_USD = "http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/USD"
-
-
-@pytest.mark.parametrize("target", ["float", "double", "integer", "decimal"])
-def test_a_batch_reads_plain_numerals_as_the_cast_does(target):
-    """A cast of a string to a float or a double reads, in one batch, the
-    number of each spelling whose string is a plain numeral, as the cast of
-    that spelling alone reads it, with no term view (vortex-rdflib#110): the
-    float numerals' halfway points, edges, long numerals and prices, written
-    as BSBM writes a price, as simple literals, tagged and as IRIs. It reads
-    no other spelling, which the cast of the spelling alone reads; and for
-    another target it reads none."""
-    spelled = filters.compiler.spelled_value(
-        filter_expr(f"xsd:{target}(xsd:string(?v)) = 1").expr, V
-    )
-    assert spelled is not None
-    forms = (f'"{{}}"^^<{_BSBM_USD}>', '"{}"', '"{}"@en', "<{}>")
-    plain = [form.format(text) for text in FLOAT_NUMERALS for form in forms]
-    others = [s for s in SPELLINGS if s is not None] + CAST_SPELLINGS
-    spellings = plain + others
-    numbers = spelled.numbers(spellings)
-    assert len(numbers) == len(spellings)
-    if target in ("integer", "decimal"):
-        assert numbers == [None] * len(spellings)
-        return
-    read = 0
-    for spelling, number in zip(spellings, numbers, strict=True):
-        if _plain_string(spelling) is None:
-            assert number is None, spelling
-        else:
-            alone = spelled(spelling)
-            assert isinstance(alone, TermView), spelling
-            assert number == filters.values.numeric_operand(alone), spelling
-            assert type(number[1]) is float, spelling
-            read += 1
-    assert read >= len(plain)
 
 
 @pytest.mark.parametrize(

@@ -77,7 +77,7 @@ def _having(ctx, store, part) -> Iterator | None:
     or binds a variable the query's ``initBindings`` bind, or binds a
     variable twice; a context binding more than the ``initBindings``, which
     rdflib's ``HAVING`` does not read; and a result whose code would not be
-    the term rdflib carries (``aggregate._result_codes``)."""
+    the term rdflib carries (:meth:`.answers.Answer.codes`)."""
     steps, below = renames._chain(ctx, field(part, "p"))
     if getattr(below, "name", None) != "AggregateJoin":
         return None
@@ -108,19 +108,19 @@ def _having(ctx, store, part) -> Iterator | None:
     try:
         answer = aggregate._answer(ctx, store, below)
         started = trace.stopwatch()
-        size, codes = aggregate._result_codes(ctx, store, answer, wanted)
+        codes = answer.codes(ctx, store, wanted)
     except NotImplementedError:
         return None
     columns = {var: codes[origin[var]] for var in read if var in origin}
-    picks = subselect._having_picks(store, plan, size, columns)
+    picks = subselect._having_picks(store, plan, answer.size, columns)
     trace.event(
         "having_over_codes",
-        groups=size,
-        kept=size if picks is None else len(picks),
+        groups=answer.size,
+        kept=answer.size if picks is None else len(picks),
         results_read=len(wanted),
         elapsed_ns=started(),
     )
-    solutions = aggregate._solutions_of(ctx, store, answer, picks)
+    solutions = (answer if picks is None else answer.picked(picks)).solutions(ctx, store)
     return renames._renamed(ctx, solutions, steps) if steps else solutions
 
 

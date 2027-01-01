@@ -228,10 +228,12 @@ class Settings:
     #: ``decode_many`` calls.
     chunk_start: int = 64
     chunk_max: int = 4096
-    #: Groups up to which COUNT(DISTINCT) gathers each group's rows natively
-    #: (one ``join_indices`` over the key column per group); past it, one
-    #: pass over the distinct (key, value) pairs.
-    native_groups_max: int = 64
+    #: The rows of a streamed join an aggregate holds before it makes those
+    #: that hold the same codes one (``pushdown.partition.held_rows``): 2 MB
+    #: a column it reads. Two million rows of 1,000 distinct take 17 ms at
+    #: 2^18, 15 ms at 2^16 and 23 ms at 2^12; of 50,000 distinct 56, 141 and
+    #: 109 ms.
+    held_rows: int = 1 << 18
     #: The most rows ``VortexRdflibStore.triples`` takes from vortex-rdf at a
     #: time. Codes: a pattern of up to this many is read as one match, and a
     #: larger one, which the match finds out by asking for one row more,

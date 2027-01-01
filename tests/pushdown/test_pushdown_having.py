@@ -19,7 +19,7 @@ from tests.support import both_ways, captured_trace
 from vortex_rdf import serialize_rdf
 
 from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
-from vortex_rdflib.pushdown import aggregate
+from vortex_rdflib.pushdown import folding
 from vortex_rdflib.settings import SETTINGS
 
 _XSD = "http://www.w3.org/2001/XMLSchema#"
@@ -201,13 +201,13 @@ def test_a_having_the_route_leaves_is_not_decided_over_the_codes(
 def _literals(monkeypatch) -> list:
     """The literal made of each computed number, in order."""
     made: list = []
-    number_literal = aggregate._number_literal
+    number_literal = folding._number_literal
 
     def spy(view):
         made.append(literal := number_literal(view))
         return literal
 
-    monkeypatch.setattr(aggregate, "_number_literal", spy)
+    monkeypatch.setattr(folding, "_number_literal", spy)
     return made
 
 
@@ -221,42 +221,45 @@ def test_literals_are_made_for_the_groups_kept_alone(quads_file, monkeypatch):
     assert set(made) == {row[1] for row in answer}
 
 
-def _sums(monkeypatch) -> list:
-    """Each group's SUM or AVG folded, by whether it is an average."""
+def _folds(monkeypatch) -> list[str]:
+    """The name of each aggregate folded, over every group, in order."""
     folded: list = []
-    fold = aggregate._sum
+    original = folding._folded
 
-    def spy(entries, average):
-        folded.append(average)
-        return fold(entries, average)
+    def spy(ctx, store, fold, groups, column):
+        folded.append(fold.agg.name.removeprefix("Aggregate_"))
+        return original(ctx, store, fold, groups, column)
 
-    monkeypatch.setattr(aggregate, "_sum", spy)
+    monkeypatch.setattr(folding, "_folded", spy)
     return folded
 
 
 @pytest.mark.parametrize(
-    "sparql, groups, sums",
-    [(HAVING["average"], 5, 0), (HAVING["q6"], 5, 0), (FLOATS["twice-no-having"], 4, 4)],
+    "sparql, folds",
+    [
+        (HAVING["average"], ["Avg"]),
+        (HAVING["q6"], ["Avg", "Min"]),
+        (FLOATS["twice-no-having"], ["Avg", "Sum"]),
+    ],
     ids=["average", "q6", "twice-no-having"],
 )
-def test_an_aggregate_written_twice_is_folded_once(quads_file, monkeypatch, sparql, groups, sums):
+def test_an_aggregate_written_twice_is_folded_once(quads_file, monkeypatch, sparql, folds):
     """An average in the SELECT and the HAVING, or twice in the SELECT, is
-    folded once per group, and so is a sum written twice (the answers are
-    checked above)."""
+    folded once, and so is a sum written twice (the answers are checked
+    above)."""
     dataset = _dataset(quads_file)
-    folded = _sums(monkeypatch)
+    folded = _folds(monkeypatch)
     _rows(dataset, sparql)
-    assert folded.count(True) == groups
-    assert folded.count(False) == sums
+    assert sorted(folded) == folds
 
 
 def test_distinct_and_plain_averages_are_folded_apart(quads_file, monkeypatch):
     """``AVG(DISTINCT ?s)`` and ``AVG(?s)`` are folded apart, and the
-    HAVING's ``AVG(?s)`` is the SELECT's: two folds per group, not three."""
+    HAVING's ``AVG(?s)`` is the SELECT's: two folds, not three."""
     dataset = _dataset(quads_file)
-    folded = _sums(monkeypatch)
+    folded = _folds(monkeypatch)
     _rows(dataset, HAVING["distinct-and-plain"])
-    assert folded.count(True) == 10
+    assert folded == ["Avg", "Avg"]
 
 
 def test_a_having_under_init_bindings_is_decided_over_the_codes(quads_file, monkeypatch, capsys):

@@ -78,11 +78,11 @@ What runs in code space:
   decoded once per query and ranked by rdflib's comparison) and sorts the
   code rows, a top-k when a LIMIT follows;
 - ``COUNT`` aggregates (``COUNT(*)``, ``COUNT(?v)``, ``COUNT(DISTINCT ?v)``,
-  with or without ``GROUP BY`` variables) are computed over the code
-  columns — a column at a time by the native ``value_counts`` and
-  ``distinct`` where the body is columnar — decoding only the group keys,
-  and a ``COUNT(*)`` over one pattern (under a FILTER the native match
-  decides, too) is answered by ``count_quads`` without matching a row;
+  with or without ``GROUP BY`` variables) are computed over the block's rows
+  as native columns of codes, by ``group_ids`` and ``fold_by_group``,
+  decoding only the group keys, and a ``COUNT(*)`` over one pattern (under a
+  FILTER the native match decides, too) is answered by ``count_quads``
+  without matching a row;
 - solutions are decoded lazily in growing chunks, each distinct code once
   per query through the query's term cache (:mod:`vortex_rdflib.query_scope`), and built
   directly as ``FrozenBindings``, the row shape every rdflib operator above
@@ -144,7 +144,12 @@ The modules, from the hook down:
 
 - :mod:`.hook` — registration, the query scope, dispatch to the handlers;
 - :mod:`.head` — the head above a block: projection, DISTINCT, ORDER BY, LIMIT;
-- :mod:`.aggregate` — ``COUNT`` aggregates;
+- :mod:`.aggregate` — aggregates: a ``Group``'s block solved and answered;
+- :mod:`.grouping` — the groups of its rows, and their counts;
+- :mod:`.partition` — rows in groups as native columns;
+- :mod:`.folding` — ``SUM``, ``AVG``, ``MIN``, ``MAX`` and ``SAMPLE`` of a group;
+- :mod:`.product_folds` — the same over a cross product never made;
+- :mod:`.answers` — an aggregate's answer, as solutions or as codes;
 - :mod:`.blocks` — FILTER, joins, OPTIONAL, MINUS, EXISTS, VALUES, GRAPH;
 - :mod:`.pushed` — the FILTER conjuncts a FILTER hands down into its block;
 - :mod:`.bgp` — basic graph patterns;
@@ -172,13 +177,18 @@ from . import (  # noqa: F401
     aggregate,
     algebra,
     aliasing,
+    answers,
     bgp,
     blocks,
+    folding,
+    grouping,
     head,
     hook,
     matching,
+    partition,
     planner,
     probes,
+    product_folds,
     pushed,
     relation,
     solutions,

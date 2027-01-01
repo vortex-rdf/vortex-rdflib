@@ -14,15 +14,18 @@ import math
 import re
 import struct
 from array import array
+from collections.abc import Callable
 from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Context, Decimal, InvalidOperation, localcontext
 from fractions import Fraction
-from typing import NamedTuple
+from itertools import accumulate, chain
+from typing import Any, NamedTuple
 
 import rdflib
 from rdflib.plugins.sparql.datatypes import XSD_DTs
 from rdflib.plugins.sparql.parserutils import CompValue
 from rdflib.plugins.sparql.sparql import SPARQLError
 from rdflib.term import Literal, URIRef
+from vortex_rdf import sum_selections
 
 from ..nodes import field, term_class, var_like
 from ..terms import IRI, LITERAL, UNREAD, TermView, view_of
@@ -129,13 +132,13 @@ _FLOAT_LEX = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]
 #: The ranks of XPath's numeric type promotion (F&O §B.1): an operation on
 #: two numbers promotes both to the wider type, integer < decimal < float <
 #: double. Every type derived from xsd:integer ranks as xsd:integer.
-_INTEGER_RANK, _DECIMAL_RANK, _FLOAT_RANK, _DOUBLE_RANK = range(4)
+INTEGER_RANK, DECIMAL_RANK, FLOAT_RANK, DOUBLE_RANK = range(4)
 
 
-_RANK = dict.fromkeys(_INT_LIKE, _INTEGER_RANK) | {
-    _DECIMAL: _DECIMAL_RANK,
-    FLOAT: _FLOAT_RANK,
-    _DOUBLE: _DOUBLE_RANK,
+_RANK = dict.fromkeys(_INT_LIKE, INTEGER_RANK) | {
+    _DECIMAL: DECIMAL_RANK,
+    FLOAT: FLOAT_RANK,
+    _DOUBLE: DOUBLE_RANK,
 }
 
 
@@ -146,7 +149,7 @@ NUMERIC_TYPES = frozenset(_RANK)
 #: the decimal it equals, and a float the double it equals — so two numbers
 #: of one kind compare as their values do; from an integer or a decimal to a
 #: float or a double it rounds.
-BINARY_RANKS = frozenset({_FLOAT_RANK, _DOUBLE_RANK})
+BINARY_RANKS = frozenset({FLOAT_RANK, DOUBLE_RANK})
 
 
 #: Exact decimal arithmetic: xsd:decimal has no precision limit.
@@ -278,15 +281,15 @@ def _promote(value, rank: int, to: int):
     """A number of one rank as the wider type ``to`` holds it: an integer
     becomes a decimal exactly, and an integer or a decimal the nearest float
     or double; a float is already a double."""
-    if rank == to or to == _DOUBLE_RANK and rank == _FLOAT_RANK:
+    if rank == to or to == DOUBLE_RANK and rank == FLOAT_RANK:
         return value
-    if to == _DECIMAL_RANK:
+    if to == DECIMAL_RANK:
         return Decimal(value)
     try:
         double = float(value)
     except OverflowError:  # an integer past the double range
         double = math.copysign(math.inf, value)
-    return _nearest_single(double, lambda: value) if to == _FLOAT_RANK else double
+    return _nearest_single(double, lambda: value) if to == FLOAT_RANK else double
 
 
 def _common(a: tuple, b: tuple):
@@ -303,10 +306,10 @@ def add(a: tuple, b: tuple, subtract: bool) -> tuple:
     gives the single-precision sum)."""
     rank = max(a[0], b[0])
     x, y = _common(a, b)
-    if rank == _DECIMAL_RANK:
+    if rank == DECIMAL_RANK:
         return rank, _EXACT.subtract(x, y) if subtract else _EXACT.add(x, y)
     total = x - y if subtract else x + y
-    return rank, _single(total) if rank == _FLOAT_RANK else total
+    return rank, _single(total) if rank == FLOAT_RANK else total
 
 
 def multiply(a: tuple, b: tuple) -> tuple:
@@ -316,10 +319,10 @@ def multiply(a: tuple, b: tuple) -> tuple:
     rounding it once gives the single-precision product)."""
     rank = max(a[0], b[0])
     x, y = _common(a, b)
-    if rank == _DECIMAL_RANK:
+    if rank == DECIMAL_RANK:
         return rank, _EXACT.multiply(x, y)
     product = x * y
-    return rank, _single(product) if rank == _FLOAT_RANK else product
+    return rank, _single(product) if rank == FLOAT_RANK else product
 
 
 def divide(a: tuple, b: tuple):
@@ -331,8 +334,8 @@ def divide(a: tuple, b: tuple):
     the quotient's sign, NaN for a zero or NaN dividend (IEEE 754); a float
     quotient is computed in double precision and rounded once, which gives
     the single-precision quotient."""
-    rank = max(a[0], b[0], _DECIMAL_RANK)
-    if rank == _DECIMAL_RANK:
+    rank = max(a[0], b[0], DECIMAL_RANK)
+    if rank == DECIMAL_RANK:
         x, y = a[1], b[1]
         if y == 0:
             return ERROR
@@ -346,7 +349,7 @@ def divide(a: tuple, b: tuple):
             return rank, math.nan
         return rank, math.copysign(math.inf, x) * math.copysign(1.0, y)
     quotient = x / y
-    return rank, _single(quotient) if rank == _FLOAT_RANK else quotient
+    return rank, _single(quotient) if rank == FLOAT_RANK else quotient
 
 
 def numeric_sum(operands: list) -> tuple:
@@ -356,10 +359,10 @@ def numeric_sum(operands: list) -> tuple:
     single precision at each addition, a double sum in IEEE order. Python
     adds a list of one type in one call; a mixed list promotes as it goes."""
     if not operands:
-        return _INTEGER_RANK, 0
+        return INTEGER_RANK, 0
     rank = max(r for r, _ in operands)
     if any(r != rank for r, _ in operands):
-        total = (_INTEGER_RANK, 0)
+        total = (INTEGER_RANK, 0)
         for operand in operands:
             total = add(total, operand, False)
         return total
@@ -370,12 +373,12 @@ def uniform_sum(rank: int, segments: list) -> tuple:
     """:func:`numeric_sum` of operands all of the rank ``rank``, given by
     their values, a segment (a sequence) after another: one sum, in order,
     across the segments."""
-    if rank == _INTEGER_RANK:
+    if rank == INTEGER_RANK:
         return rank, sum([sum(segment) for segment in segments])
-    if rank == _DECIMAL_RANK:
+    if rank == DECIMAL_RANK:
         with localcontext(_EXACT):
             return rank, sum([sum(segment, Decimal(0)) for segment in segments], Decimal(0))
-    if rank == _FLOAT_RANK:
+    if rank == FLOAT_RANK:
         # An array item holds what it is given at single precision, rounded
         # as `_single` rounds it — a C cast, infinite past the largest float
         # — in one step, where `_single` packs and unpacks.
@@ -405,11 +408,34 @@ def _single_sum(segments: list) -> float:
     return total
 
 
+def selected_sums(rank: int, numbers: list, selections: list, all_but: bool) -> list[tuple]:
+    """:func:`uniform_sum` of the numbers at each of ``selections``, or with
+    ``all_but`` of all the others: one native call
+    (``vortex_rdf.sum_selections``) over ``numbers``, floats or doubles of
+    the rank ``rank``. A selection is a sequence of ascending positions;
+    ``None`` among the numbers is a position no sum reads."""
+    held = array(
+        "f" if rank == FLOAT_RANK else "d",
+        [0.0 if number is None else number for number in numbers],
+    )
+    rows = array("Q", chain.from_iterable(selections))
+    offsets = array("Q", accumulate(map(len, selections), initial=0))
+    found = sum_selections(held, rows, offsets, all_but=all_but)
+    sums = found.sums
+    assert sums is not None, "floats and doubles have sums"
+    # vortex-rdf takes a NaN for a null, and adds it nowhere.
+    skipped = memoryview(found.nulls).cast("Q")
+    return [
+        (rank, math.nan if nans else total)
+        for total, nans in zip(sums.to_list(), skipped, strict=True)
+    ]
+
+
 def sums_exactly(rank: int) -> bool:
     """Whether numbers of the rank ``rank`` add up exactly — integers and
     decimals — so that their sum is the same in any order, and a total less
     some of its operands is the sum of the others."""
-    return rank <= _DECIMAL_RANK
+    return rank <= DECIMAL_RANK
 
 
 class ExactSums:
@@ -428,7 +454,7 @@ class ExactSums:
         self.rank = rank
         self.numbers = numbers
         present = [number for number in numbers if number is not None]
-        self._decimal = rank == _DECIMAL_RANK
+        self._decimal = rank == DECIMAL_RANK
         self._exponents: dict = {}
         if self._decimal:
             for number in present:
@@ -496,10 +522,10 @@ def numeric_average(total: tuple, count: int) -> tuple:
     decimal (28 digits, :data:`_QUOTIENT`), a float's a float rounded once to
     single precision, a double's a double."""
     rank, value = total
-    if rank <= _DECIMAL_RANK:
-        return _DECIMAL_RANK, _QUOTIENT.divide(Decimal(value), Decimal(count))
+    if rank <= DECIMAL_RANK:
+        return DECIMAL_RANK, _QUOTIENT.divide(Decimal(value), Decimal(count))
     quotient = value / count
-    if rank == _FLOAT_RANK:
+    if rank == FLOAT_RANK:
         return rank, _nearest_single(quotient, lambda: Fraction(value) / count)
     return rank, quotient
 
@@ -530,11 +556,11 @@ RESULT_TYPES = frozenset(_RANK_TYPE)
 def _number_spelling(operand: tuple) -> str:
     """The lexical form rdflib writes for a number of a rank."""
     rank, value = operand
-    if rank == _INTEGER_RANK:
+    if rank == INTEGER_RANK:
         return str(value)
-    if rank == _DECIMAL_RANK:
+    if rank == DECIMAL_RANK:
         return format(value, "f")
-    return _float_spelling(value, rank == _FLOAT_RANK)
+    return _float_spelling(value, rank == FLOAT_RANK)
 
 
 class _NumberView(TermView):
@@ -579,16 +605,16 @@ def written_number(number: TermView) -> TermView:
     lex, dt, operand = number.lex, number.dt, number.operand
     assert isinstance(operand, tuple) and dt is not None, "a computed number is typed and known"
     rank = operand[0]
-    if rank >= _FLOAT_RANK and rdflib.NORMALIZE_LITERALS:
+    if rank >= FLOAT_RANK and rdflib.NORMALIZE_LITERALS:
         double = float(lex)
         lex = repr(double)
         if math.isinf(double) or math.isnan(double):
             operand = None
-        elif rank == _FLOAT_RANK:
+        elif rank == FLOAT_RANK:
             operand = rank, _nearest_single(double, lambda: Decimal(lex))
         else:
             operand = rank, double
-    elif rank != _INTEGER_RANK:
+    elif rank != INTEGER_RANK:
         # A decimal, and a float or a double rdflib leaves as it is spelled.
         value = _parsed_number(dt, lex)
         operand = None if value is None else (rank, value)
@@ -935,11 +961,18 @@ CAST_TYPES = frozenset(
 
 #: The rank of each numeric type a cast can target.
 _CAST_RANK = {
-    _XSD_INTEGER: _INTEGER_RANK,
-    _DECIMAL: _DECIMAL_RANK,
-    FLOAT: _FLOAT_RANK,
-    _DOUBLE: _DOUBLE_RANK,
+    _XSD_INTEGER: INTEGER_RANK,
+    _DECIMAL: DECIMAL_RANK,
+    FLOAT: FLOAT_RANK,
+    _DOUBLE: DOUBLE_RANK,
 }
+
+
+def binary_rank(target: str) -> int | None:
+    """The rank of ``target``, the type a cast makes, where it is xsd:float
+    or xsd:double (:data:`BINARY_RANKS`), else ``None``."""
+    rank = _CAST_RANK.get(target)
+    return rank if rank in BINARY_RANKS else None
 
 
 #: XML Schema's whitespace. A cast from a string collapses it first, and no
@@ -985,7 +1018,7 @@ def cast(target: str, a: TermView):
     if space == _NUMERIC:
         return _cast_number(target, *value)
     if space == _BOOLEAN:
-        return _cast_number(target, _INTEGER_RANK, int(value))
+        return _cast_number(target, INTEGER_RANK, int(value))
     if target != _XSD_DATETIME or space == _LANG:
         return ERROR
     return a if space == _DATETIME else _midnight(a)
@@ -1004,7 +1037,7 @@ def _cast_lexical(target: str, text: str):
     return ERROR if value is None else number_term((_CAST_RANK[target], value))
 
 
-def spelled_cast(target: str) -> "SpelledCast":
+def spelled_cast(target: str) -> Callable[[str], Any]:
     """The cast to ``target``, one of :data:`CAST_TYPES` but xsd:string, of a
     term's string (``STR``, or the cast to xsd:string), read from the term's
     spelling, as the dictionary holds it, without the term's view: a
@@ -1014,9 +1047,15 @@ def spelled_cast(target: str) -> "SpelledCast":
     blank node, which has no string. ``None`` for a spelling that escapes a
     character, whose lexical form its view unescapes, and for one
     ``terms.parse_spelling`` rejects: the caller reads those from their
-    views. To a float or a double, the cast also reads a batch of spellings
-    to numbers (:meth:`SpelledCast.numbers`)."""
-    return SpelledCast(target)
+    views."""
+
+    def value(spelling: str):
+        text = _spelled_string(spelling)
+        if text is None or text is ERROR:
+            return text
+        return _cast_lexical(target, text.strip(_XML_SPACE))
+
+    return value
 
 
 def _spelled_string(spelling: str):
@@ -1042,65 +1081,6 @@ def _spelled_string(spelling: str):
     return ERROR if spelling.startswith("_:") else None
 
 
-class SpelledCast:
-    """The cast of a term's string to ``target``, read from the term's
-    spelling (:func:`spelled_cast`): called on one spelling, its value.
-    ``rank`` is the rank of the numbers :meth:`numbers` reads, ``None``
-    where the target is neither a float nor a double and it reads none."""
-
-    __slots__ = ("target", "rank")
-
-    def __init__(self, target: str) -> None:
-        self.target = target
-        rank = _CAST_RANK.get(target)
-        self.rank = rank if rank in BINARY_RANKS else None
-
-    def __call__(self, spelling: str):
-        text = _spelled_string(spelling)
-        if text is None or text is ERROR:
-            return text
-        return _cast_lexical(self.target, text.strip(_XML_SPACE))
-
-    def numbers(self, spellings: list) -> list:
-        """The number, ``(rank, value)``, of each spelling whose string is a
-        plain numeral, digits with at most one point, where the target is a
-        float or a double: the value the cast of that spelling alone reads
-        (:func:`_parsed_number`), read in one batch with no term view
-        (vortex-rdflib#110). ``None`` for every other spelling, and for
-        every spelling where the target is another type: the caller casts
-        those one at a time."""
-        found: list = [None] * len(spellings)
-        rank = self.rank
-        if rank is None:
-            return found
-        at, texts = [], []
-        for k, spelling in enumerate(spellings):
-            text = _spelled_string(spelling)
-            if text is not None and text is not ERROR:
-                digits = text.replace(".", "", 1)
-                if digits.isascii() and digits.isdigit():
-                    at.append(k)
-                    texts.append(text)
-        doubles = list(map(float, texts))
-        if rank == _DOUBLE_RANK:
-            for k, double in zip(at, doubles, strict=True):
-                found[k] = (rank, double)
-            return found
-        # Every double rounded to single precision at once, and its bits,
-        # which tell where the rounding needs _nearest_single's care.
-        singles = array("f", doubles)
-        bits = array("Q", array("d", doubles).tobytes())
-        for k, text, double, single, low in zip(at, texts, doubles, singles, bits, strict=True):
-            if single != double and (
-                low & _BELOW_SINGLE == _HALFWAY
-                or math.isinf(single)
-                or abs(double) < _SMALLEST_NORMAL_SINGLE
-            ):
-                single = _nearest_single(double, lambda text=text: Decimal(text))
-            found[k] = (rank, single)
-        return found
-
-
 def _cast_number(target: str, rank: int, value):
     """XPath's cast of a number of ``rank`` (a boolean is 1 or 0): to a
     boolean, false for zero and NaN; to a number, the target type's value —
@@ -1113,9 +1093,9 @@ def _cast_number(target: str, rank: int, value):
     to = _CAST_RANK.get(target)
     if to is None:
         return ERROR
-    if to <= _DECIMAL_RANK and rank >= _FLOAT_RANK and not math.isfinite(value):
+    if to <= DECIMAL_RANK and rank >= FLOAT_RANK and not math.isfinite(value):
         return ERROR
-    return number_term((to, int(value) if to == _INTEGER_RANK else _promote(value, rank, to)))
+    return number_term((to, int(value) if to == INTEGER_RANK else _promote(value, rank, to)))
 
 
 def _midnight(date: TermView):

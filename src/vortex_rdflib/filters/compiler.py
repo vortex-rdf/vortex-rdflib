@@ -7,7 +7,7 @@ names no operator for) is left ``UNKNOWN`` for rdflib's evaluator.
 
 from collections.abc import Callable
 from functools import partial
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from rdflib.plugins.sparql import operators as sparql_operators
 from rdflib.plugins.sparql.parserutils import CompValue
@@ -15,7 +15,7 @@ from rdflib.term import Literal, URIRef
 
 from ..nodes import field, term_class, var_like
 from ..terms import BLANK, IRI, LITERAL, TermView, view_of
-from . import exprs, values
+from . import columns, exprs, values
 from .values import (
     ERROR,
     FALSE,
@@ -45,13 +45,15 @@ class Derived(NamedTuple):
     no operand does, an env that carries the operands' values needs no view
     at ``index``. ``spelled`` is the subexpression's value at a term's
     spelling, without its view, where :func:`spelled_value` reads it, else
-    ``None``."""
+    ``None``, and ``read`` how the dictionary's value columns hold it, where
+    :func:`number_read` reads it there, else ``None``."""
 
     index: int
     key: tuple
     value: Callable
     viewed: bool = True
-    spelled: values.SpelledCast | None = None
+    spelled: Callable[[str], Any] | None = None
+    read: columns.NumberRead | None = None
 
 
 class _Slots(dict):
@@ -184,7 +186,8 @@ def _derive(node, var, slots: _Slots, consts: dict):
             return _as_term(inner(alone))
 
         at = slots.width + len(derived)
-        derived.append(Derived(index, key, value, spelled=spelled_value(node, var)))
+        spelled, read = spelled_value(node, var), number_read(node, var)
+        derived.append(Derived(index, key, value, spelled=spelled, read=read))
     else:
         value = derived[at - slots.width].value
     return lambda env: env[at] if len(env) > at else value((env[index],))
@@ -501,25 +504,54 @@ def _cast_target(node) -> str | None:
     return str(iri)
 
 
-def spelled_value(node, var) -> values.SpelledCast | None:
-    """The value of ``node``, an expression of the variable ``var``, at a term
-    of ``var``'s, read from the term's spelling without its view
-    (vortex-rdflib#94), where ``node`` casts ``var``'s string:
-    ``T(xsd:string(var))`` or ``T(STR(var))``, ``T`` a cast but to
-    xsd:string (:func:`.values.spelled_cast`), as BSBM BI Q5 and Q8 read a
-    price; ``None`` for any other expression. Each cast is rdflib's own
+def _variable_cast(node, var) -> tuple[str, bool] | None:
+    """``(target, of_string)`` where ``node`` casts the variable ``var`` to
+    the type ``target``, any of :data:`.values.CAST_TYPES` but xsd:string, or
+    casts its string, ``STR(var)`` or ``xsd:string(var)`` (``of_string``);
+    ``None`` for any other expression. Each cast is rdflib's own
     (:func:`_cast_target`), as the compiled expression reads it."""
     target = _cast_target(node)
     if target is None or target == values.XSD_STRING:
         return None
-    (string,) = field(node, "expr")
-    if getattr(string, "name", None) == "Builtin_STR":
-        of = field(string, "arg")
-    elif _cast_target(string) == values.XSD_STRING:
-        (of,) = field(string, "expr")
+    (of,) = field(node, "expr")
+    of_string = True
+    if getattr(of, "name", None) == "Builtin_STR":
+        of = field(of, "arg")
+    elif _cast_target(of) == values.XSD_STRING:
+        (of,) = field(of, "expr")
     else:
+        of_string = False
+    return (target, of_string) if var_like(of) and of == var else None
+
+
+def spelled_value(node, var) -> Callable[[str], Any] | None:
+    """The value of ``node``, an expression of the variable ``var``, at a term
+    of ``var``'s, read from the term's spelling without its view
+    (vortex-rdflib#94), where ``node`` casts ``var``'s string
+    (:func:`_variable_cast`): ``T(xsd:string(var))`` or ``T(STR(var))``
+    (:func:`.values.spelled_cast`), as BSBM BI Q5 and Q8 read a price;
+    ``None`` for any other expression."""
+    found = _variable_cast(node, var)
+    if found is None:
         return None
-    return values.spelled_cast(target) if var_like(of) and of == var else None
+    target, of_string = found
+    return values.spelled_cast(target) if of_string else None
+
+
+def number_read(node, var) -> columns.NumberRead | None:
+    """How the dictionary's value columns answer ``node``, an expression of
+    the variable ``var`` read as a number (:func:`.columns.column_numbers`,
+    vortex-rdflib#69): ``var`` itself, or a cast to xsd:float or xsd:double
+    of it or of its string (:func:`_variable_cast`); ``None`` for any other
+    expression, which is computed from the term."""
+    if var_like(node):
+        return columns.NumberRead() if node == var else None
+    found = _variable_cast(node, var)
+    if found is None:
+        return None
+    target, of_string = found
+    rank = values.binary_rank(target)
+    return None if rank is None else columns.NumberRead(rank, of_string)
 
 
 def compile_fast(

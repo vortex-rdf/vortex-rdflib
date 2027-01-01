@@ -6,13 +6,57 @@ are both ``42``), so DISTINCT, grouping and distinct counts merge them
 """
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 
 import rdflib.term
 from rdflib.term import Literal
+from vortex_rdf import U64Column
 
 from .. import boundary
+from ..code_columns import code_column, column_codes
 from ..terms import CANONICAL_INTEGER, INTEGER_SUFFIX, LITERAL, canonical_spelling
+from .partition import Partition
+
+
+def _groups_of_terms(
+    store, rows: int, keys: Sequence[U64Column], weights: U64Column | None = None
+) -> tuple[Partition, list[list]]:
+    """The groups of ``rows`` rows whose codes in the columns ``keys`` are
+    equal terms (:meth:`.partition.Partition.of`, which groups equal codes),
+    and the codes each group's first row holds there, a list a key."""
+    groups, firsts = Partition.of(rows, keys, weights)
+    codes = [column_codes(key.take(firsts)) for key in keys]
+    terms = _term_columns(store, codes)
+    if terms is None:
+        return groups, codes
+    merged, firsts = Partition.of(groups.size, terms)
+    first = column_codes(firsts)
+    return groups.merged(merged), [[held[g] for g in first] for held in codes]
+
+
+def _distinct_terms(
+    store, groups: Partition, columns: Sequence[U64Column]
+) -> tuple[Partition, list[U64Column]]:
+    """Of the rows of a group whose codes in ``columns`` are equal terms,
+    the first alone (:meth:`.partition.Partition.distinct`, which compares
+    the codes): those rows, in the same groups, and their ``columns``."""
+    distinct, firsts = groups.distinct(columns)
+    held = [column.take(firsts) for column in columns]
+    terms = _term_columns(store, [column_codes(column) for column in held])
+    if terms is not None:
+        distinct, firsts = distinct.distinct(terms)
+        held = [column.take(firsts) for column in held]
+    return distinct, held
+
+
+def _term_columns(store, codes: list[list]) -> list[U64Column] | None:
+    """``codes``, a list a column, as native columns in which equal terms
+    have one code; ``None`` where each code is its own term's already."""
+    aliases: dict = {}
+    _alias_codes(store, {code for held in codes for code in held}, aliases)
+    if not aliases:
+        return None
+    return [code_column([aliases.get(code, code) for code in held]) for held in codes]
 
 
 def _alias_codes(store, codes, aliases: dict) -> None:
