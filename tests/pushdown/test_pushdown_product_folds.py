@@ -18,7 +18,7 @@ from vortex_rdf import serialize_rdf
 
 from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
 from vortex_rdflib.filters import values
-from vortex_rdflib.pushdown import aggregate, planner
+from vortex_rdflib.pushdown import planner, product_folds
 from vortex_rdflib.settings import SETTINGS
 
 _XSD = "http://www.w3.org/2001/XMLSchema#"
@@ -551,13 +551,13 @@ def _kept_reads(monkeypatch) -> list:
     """The value rows' entries read for the key rows one at a time: a list
     that grows by one per read."""
     reads: list = []
-    select = aggregate._Kept.select
+    select = product_folds._Kept.select
 
     def spy(self, column, member):
         reads.append(member)
         return select(self, column, member)
 
-    monkeypatch.setattr(aggregate._Kept, "select", spy)
+    monkeypatch.setattr(product_folds._Kept, "select", spy)
     return reads
 
 
@@ -650,7 +650,7 @@ def test_float_sums_add_as_over_the_made_product(weighed_file, monkeypatch, weig
     batches = _native_sums(monkeypatch)
     folded = _rows(_dataset(weighed_file), sparql)
     assert batches
-    monkeypatch.setattr(aggregate, "_product_fold", lambda *args: None)
+    monkeypatch.setattr(product_folds, "_product_fold", lambda *args: None)
     assert folded == _rows(_dataset(weighed_file), sparql)
     assert len(folded) == 12
 

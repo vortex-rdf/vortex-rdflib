@@ -2,7 +2,7 @@
 (vortex-rdflib#65, #74): the value side, which binds every variable the
 aggregate folds, and the key side, which share no variable. Each side may
 bind group keys, or neither. The aggregate folds the value rows each key
-row keeps into its groups (``aggregate._fold_product``), and the pairs are
+row keeps into its groups (``product_folds._fold_product``), and the pairs are
 never made.
 
 A ``FILTER`` over the product is answered as the block solver answers it

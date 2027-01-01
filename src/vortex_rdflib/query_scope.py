@@ -73,7 +73,7 @@ class QueryTerms:
     ``values`` holds, per expression of one variable the fast route computes
     (by ``filters.exprs.value_key``), its value at each code it was
     computed for, which every FILTER operand and aggregate argument of that
-    expression reads (``filters._code_env``, ``pushdown.aggregate._arguments``);
+    expression reads (``filters._code_env``, ``pushdown.folding._arguments``);
     ``numbers`` holds, per such expression that casts its variable's string
     to a float or a double, its number at each code whose string is a plain
     numeral, read in one batch with no term view (``filters.operand_numbers``),

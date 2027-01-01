@@ -19,7 +19,7 @@ from tests.support import both_ways, captured_trace
 from vortex_rdf import serialize_rdf
 
 from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
-from vortex_rdflib.pushdown import aggregate
+from vortex_rdflib.pushdown import folding
 from vortex_rdflib.settings import SETTINGS
 
 _XSD = "http://www.w3.org/2001/XMLSchema#"
@@ -201,13 +201,13 @@ def test_a_having_the_route_leaves_is_not_decided_over_the_codes(
 def _literals(monkeypatch) -> list:
     """The literal made of each computed number, in order."""
     made: list = []
-    number_literal = aggregate._number_literal
+    number_literal = folding._number_literal
 
     def spy(view):
         made.append(literal := number_literal(view))
         return literal
 
-    monkeypatch.setattr(aggregate, "_number_literal", spy)
+    monkeypatch.setattr(folding, "_number_literal", spy)
     return made
 
 
@@ -224,13 +224,13 @@ def test_literals_are_made_for_the_groups_kept_alone(quads_file, monkeypatch):
 def _sums(monkeypatch) -> list:
     """Each group's SUM or AVG folded, by whether it is an average."""
     folded: list = []
-    fold = aggregate._sum
+    fold = folding._sum
 
     def spy(entries, average):
         folded.append(average)
         return fold(entries, average)
 
-    monkeypatch.setattr(aggregate, "_sum", spy)
+    monkeypatch.setattr(folding, "_sum", spy)
     return folded
 
 

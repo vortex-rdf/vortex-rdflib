@@ -145,7 +145,10 @@ The modules, from the hook down:
 
 - :mod:`.hook` — registration, the query scope, dispatch to the handlers;
 - :mod:`.head` — the head above a block: projection, DISTINCT, ORDER BY, LIMIT;
-- :mod:`.aggregate` — ``COUNT`` aggregates;
+- :mod:`.aggregate` — aggregates: a ``Group``'s block solved and answered;
+- :mod:`.grouping` — the groups of its rows, counted, and their solutions;
+- :mod:`.folding` — ``SUM``, ``AVG``, ``MIN``, ``MAX`` and ``SAMPLE`` of a group;
+- :mod:`.product_folds` — the same over a cross product never made;
 - :mod:`.blocks` — FILTER, joins, OPTIONAL, MINUS, EXISTS, VALUES, GRAPH;
 - :mod:`.pushed` — the FILTER conjuncts a FILTER hands down into its block;
 - :mod:`.bgp` — basic graph patterns;
@@ -175,11 +178,14 @@ from . import (  # noqa: F401
     aliasing,
     bgp,
     blocks,
+    folding,
+    grouping,
     head,
     hook,
     matching,
     planner,
     probes,
+    product_folds,
     pushed,
     relation,
     solutions,

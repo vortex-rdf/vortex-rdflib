@@ -65,7 +65,7 @@ class Relation:
     join whose last pattern binds only such variables makes one, under an
     aggregate that only counts its rows (``_Frame.counted``): it counts
     that pattern per row instead of matching it. Only the aggregate reads
-    it (:func:`aggregate._aggregate_rows`); every other reader of a body
+    it (:func:`grouping._aggregate_rows`); every other reader of a body
     refuses it.
     """
 
