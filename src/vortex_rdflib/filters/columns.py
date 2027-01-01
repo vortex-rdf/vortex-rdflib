@@ -12,11 +12,13 @@ call.
 
 import sys
 from array import array
+from collections.abc import Iterable
 from typing import NamedTuple
 
-from vortex_rdf import CodeValues, U64Column
+from vortex_rdf import CodeValues, GroupFold, U64Column, fold_by_group
 
 from .. import boundary
+from ..code_columns import code_column, first_stored
 from ..terms import IRI
 from .values import DECIMAL_RANK, DOUBLE_RANK, FLOAT_RANK, INTEGER_RANK
 
@@ -67,7 +69,22 @@ class Numbers(NamedTuple):
         """Each row's number, ``None`` where it holds none."""
         if isinstance(self.values, CodeValues):
             return self.values.to_list()
+        if 0 not in self.valid:
+            return self.values.tolist()
         return [n if ok else None for n, ok in zip(self.values, self.valid, strict=True)]
+
+    def at(self, rows: Iterable[int]) -> list:
+        """The numbers at ``rows``, which hold one each: integers, floats or
+        doubles."""
+        held = self.values
+        raw = memoryview(held).cast(held.format) if isinstance(held, CodeValues) else held
+        return [raw[row] for row in rows]
+
+    def fold(self, ids: U64Column, groups: int) -> GroupFold:
+        """The numbers of each of ``groups`` groups, ``ids`` each row's, folded
+        by vortex-rdf (``fold_by_group``): a row without one is a null."""
+        valid = None if isinstance(self.values, CodeValues) else self.valid
+        return fold_by_group(self.values, ids, groups, validity=valid)
 
 
 def column_numbers(codes, read: NumberRead, column: U64Column) -> Numbers | None:
@@ -82,10 +99,7 @@ def column_numbers(codes, read: NumberRead, column: U64Column) -> Numbers | None
     dictionary's (negative in two's complement: the query's own code or an
     unbound value), or where rounding its double to an xsd:float might miss
     the nearest float (:func:`_doubtful_rows`)."""
-    if not len(column):
-        return None
-    signed = memoryview(column).cast("q")
-    first = next((code for code in signed if code >= 0), None)
+    first = first_stored(column)
     section = None if first is None else codes.sections.section_of_code(first)
     name = None if section is None else section.column
     if name is None or name not in _ANSWERED_BY[read]:
@@ -95,6 +109,7 @@ def column_numbers(codes, read: NumberRead, column: U64Column) -> Numbers | None
         held = dictionary.values_of_codes(name, column)
     except ValueError:  # a code that is not the dictionary's: read as one without a number
         iri, _ = codes.kind_ranges.range(IRI)
+        signed = memoryview(column).cast("q")
         held = dictionary.values_of_codes(
             name, array("q", [code if code >= 0 else iri for code in signed])
         )
@@ -109,6 +124,21 @@ def column_numbers(codes, read: NumberRead, column: U64Column) -> Numbers | None
     for row in _doubtful_rows(doubles):
         valid[row] = 0
     return Numbers(rank, array("f", doubles), valid)
+
+
+def numbers_by_code(codes, read: NumberRead, given: Iterable) -> tuple[int, dict]:
+    """The numbers ``read`` reads of the terms of ``given``, codes or ``None``
+    for an unbound value, that one value column holds
+    (:func:`column_numbers`): their type's rank, and the number at each code
+    it holds one of."""
+    listed = [code for code in given if code is not None]
+    found = column_numbers(codes, read, code_column(listed))
+    if found is None:
+        return INTEGER_RANK, {}
+    numbers = zip(listed, found.to_list(), strict=True)
+    if 0 in found.valid:
+        return found.rank, {code: number for code, number in numbers if number is not None}
+    return found.rank, dict(numbers)
 
 
 #: Where a double keeps, in the host's byte order, the bytes of its

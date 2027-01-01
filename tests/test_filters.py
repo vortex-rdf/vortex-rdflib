@@ -18,9 +18,18 @@ from rdflib import Graph
 from rdflib.term import Literal, URIRef, Variable
 from tests.corpus import CAST_SPELLINGS, FLOAT_NUMERALS, SPELLINGS
 from tests.oracle import bound_value, departs, spec_answer
-from tests.support import V, W, file_codes, filter_expr, store_file, typed
+from tests.support import (
+    CTX,
+    CountingTermDict,
+    V,
+    W,
+    file_codes,
+    filter_expr,
+    store_file,
+    typed,
+)
 
-from vortex_rdflib import VortexRdflibStore, filters
+from vortex_rdflib import VortexRdflibStore, filters, query_scope
 from vortex_rdflib.terms import (
     BLANK,
     IRI,
@@ -34,6 +43,7 @@ from vortex_rdflib.terms import (
 )
 
 XSD = "http://www.w3.org/2001/XMLSchema#"
+_BSBM_USD = "http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/USD"
 
 
 EXPRESSIONS = [
@@ -470,6 +480,86 @@ def test_numbers_of_one_kind_are_compared_without_the_predicate(tmp_path, monkey
     mixed = [(a, b) for a in exact_codes for b in binary_codes] + [(string, exact_codes[0])]
     filters.filter_rows(store, one_kind + mixed, [conjunct], [[0, 1]], {})
     assert decided == mixed
+
+
+#: Conjuncts of one variable: each decision a code can take — an IRI
+#: equality and inequality, a term kind, a predicate vortex-rdf decides —
+#: and two it takes none of, a fast route alone and rdflib's evaluator alone.
+ONE_VARIABLE = [
+    "?v = <http://ex.org/s0>",
+    "?v != <http://ex.org/s0>",
+    "isIRI(?v)",
+    "?v > 5",
+    "?v + 1 > 5",
+    "STRLEN(STR(?v)) > 3",
+]
+
+
+@pytest.mark.parametrize("sparql_expr", ONE_VARIABLE)
+def test_a_condition_on_one_variable_keeps_the_rows_its_predicate_keeps(tmp_path, sparql_expr):
+    """A conjunct of one variable is decided over the codes its column
+    holds: rows of every spelling, of an unbound value and of terms the
+    query made, each met twice, are kept as its predicate keeps them, in
+    order."""
+    store, codes = spelling_codes(tmp_path, [*SPELLINGS, "<http://ex.org/s0>", "_:b"])
+    made = [Literal(7), Literal("5"), Literal("x", lang="en"), URIRef("http://ex.org/made")]
+    conjunct = filters._compile_conjunct(filter_expr(sparql_expr), (V,), {}, CTX)
+    token = query_scope.enter(query_scope.QueryScope())
+    try:
+        codes += [store._foreign_code(term) for term in made]
+        rows = list(enumerate(codes * 2))
+        predicate = filters.tuple_predicate(store, conjunct, [1])
+        expected = [row for row in rows if predicate(row)]
+        assert filters.filter_rows(store, rows, [conjunct], [[1]], {}) == expected
+    finally:
+        query_scope.leave(token)
+
+
+@pytest.mark.parametrize(
+    "sparql_expr", ["?v != <http://ex.org/s0>", "isIRI(?v)", "?v > 5", "?v = <http://ex.org/s0>"]
+)
+def test_a_condition_vortex_rdf_decides_reads_no_term_of_the_rows(tmp_path, sparql_expr):
+    """BSBM BI Q2's ``FILTER(?otherProduct != <product>)`` over the rows of
+    a join: a conjunct of one variable that vortex-rdf decides by code
+    decodes no term."""
+    spellings = [typed(str(n), "integer") for n in range(20)]
+    store, codes = spelling_codes(tmp_path, spellings + ["<http://ex.org/s0>", "<http://ex.org/a>"])
+    counting = CountingTermDict(file_codes(store).term_dict)
+    file_codes(store).term_dict = counting
+    conjunct = filters._compile_conjunct(filter_expr(sparql_expr), (V,), {}, None)
+    rows = [(code,) for code in codes]
+    kept = filters.filter_rows(store, rows, [conjunct], [[0]], {})
+    assert 0 < len(kept) < len(rows)
+    assert counting.decoded == 0
+
+
+@pytest.mark.parametrize(
+    ("sparql_expr", "datatype", "ill_typed"),
+    [
+        ("?v < ?w", f"{XSD}integer", "abc"),
+        ("?v < ?w", f"{XSD}decimal", "abc"),
+        ("xsd:float(?v) < xsd:double(?w)", f"{XSD}integer", "1.5"),
+        ("xsd:float(xsd:string(?v)) < xsd:float(STR(?w))", _BSBM_USD, "n/a"),
+    ],
+)
+def test_a_comparison_of_numbers_decodes_none(tmp_path, sparql_expr, datatype, ill_typed):
+    """A comparison over rows reads its operands' numbers from the
+    dictionary's value columns (vortex-rdflib#69) and decodes no term; one
+    that holds no number there is decoded, and it alone is decided by its
+    terms."""
+    numbers = [f'"{n}"^^<{datatype}>' for n in range(20)]
+    store, codes = spelling_codes(tmp_path, [*numbers, f'"{ill_typed}"^^<{datatype}>'])
+    counting = CountingTermDict(file_codes(store).term_dict)
+    file_codes(store).term_dict = counting
+    conjunct = filters._compile_conjunct(filter_expr(sparql_expr), (V, W), {}, None)
+    *numbers, other = codes
+    rows = [(a, b) for a in numbers for b in numbers]
+    kept = [(a, b) for i, a in enumerate(numbers) for b in numbers[i + 1 :]]
+    assert filters.filter_rows(store, rows, [conjunct], [[0, 1]], {}) == kept
+    assert counting.decoded == 0
+    rows.append((other, numbers[3]))
+    assert filters.filter_rows(store, rows, [conjunct], [[0, 1]], {}) == kept
+    assert 0 < counting.decoded <= 3  # the other term's number, and its row's two terms
 
 
 @pytest.mark.parametrize(
@@ -934,60 +1024,6 @@ def test_a_cast_of_a_string_is_read_from_the_spelling(cast):
         else:
             expected = value((parse_spelling(spelling),))
             assert _seen(read) == _seen(expected), (cast, spelling, read, expected)
-
-
-def _plain_string(spelling: str) -> str | None:
-    """A term's string — a literal's lexical form, an IRI — where it is a
-    plain numeral, digits with at most one point, and the spelling escapes
-    no character; ``None`` otherwise."""
-    if "\\" in spelling:
-        return None
-    try:
-        view = parse_spelling(spelling)
-    except ValueError:
-        return None
-    if view.kind == BLANK:
-        return None
-    digits = view.lex.replace(".", "", 1)
-    return view.lex if digits.isascii() and digits.isdigit() else None
-
-
-_BSBM_USD = "http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/USD"
-
-
-@pytest.mark.parametrize("target", ["float", "double", "integer", "decimal"])
-def test_a_batch_reads_plain_numerals_as_the_cast_does(target):
-    """A cast of a string to a float or a double reads, in one batch, the
-    number of each spelling whose string is a plain numeral, as the cast of
-    that spelling alone reads it, with no term view (vortex-rdflib#110): the
-    float numerals' halfway points, edges, long numerals and prices, written
-    as BSBM writes a price, as simple literals, tagged and as IRIs. It reads
-    no other spelling, which the cast of the spelling alone reads; and for
-    another target it reads none."""
-    spelled = filters.compiler.spelled_value(
-        filter_expr(f"xsd:{target}(xsd:string(?v)) = 1").expr, V
-    )
-    assert spelled is not None
-    forms = (f'"{{}}"^^<{_BSBM_USD}>', '"{}"', '"{}"@en', "<{}>")
-    plain = [form.format(text) for text in FLOAT_NUMERALS for form in forms]
-    others = [s for s in SPELLINGS if s is not None] + CAST_SPELLINGS
-    spellings = plain + others
-    numbers = spelled.numbers(spellings)
-    assert len(numbers) == len(spellings)
-    if target in ("integer", "decimal"):
-        assert numbers == [None] * len(spellings)
-        return
-    read = 0
-    for spelling, number in zip(spellings, numbers, strict=True):
-        if _plain_string(spelling) is None:
-            assert number is None, spelling
-        else:
-            alone = spelled(spelling)
-            assert isinstance(alone, TermView), spelling
-            assert number == filters.values.numeric_operand(alone), spelling
-            assert type(number[1]) is float, spelling
-            read += 1
-    assert read >= len(plain)
 
 
 @pytest.mark.parametrize(

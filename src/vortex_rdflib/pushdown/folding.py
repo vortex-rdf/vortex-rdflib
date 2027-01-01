@@ -1,6 +1,7 @@
-"""``SUM``, ``AVG``, ``MIN``, ``MAX`` and ``SAMPLE`` folded over each
-group's codes, their argument evaluated once per distinct code
-(:class:`_Fold`).
+"""``SUM``, ``AVG``, ``MIN``, ``MAX`` and ``SAMPLE`` folded over each group's
+codes (:class:`_Fold`): by vortex-rdf over the numbers its dictionary keeps
+by code, and over the terms where it keeps none, the argument evaluated once
+per distinct code.
 """
 
 from collections.abc import Callable
@@ -12,10 +13,11 @@ from rdflib.plugins.sparql.evalutils import _eval
 from rdflib.plugins.sparql.parserutils import CompValue
 from rdflib.plugins.sparql.sparql import FrozenBindings
 from rdflib.term import Identifier, Literal, URIRef, Variable
-from vortex_rdf import U64Column
+from vortex_rdf import GroupFold, U64Column
 
 from .. import filters, nodes
-from ..filters import compiler, exprs, values
+from ..code_columns import column_codes
+from ..filters import columns, compiler, exprs, values
 from ..settings import SETTINGS
 from ..terms import TermView, view_of
 from . import aliasing
@@ -59,7 +61,11 @@ class _Fold:
     #: The expression's value at a term's spelling, without its view, where
     #: :func:`~vortex_rdflib.filters.compiler.spelled_value` reads it, else
     #: ``None``.
-    spelled: values.SpelledCast | None = None
+    spelled: Callable[[str], Any] | None = None
+    #: How the dictionary's value columns hold the argument's number
+    #: (:func:`~vortex_rdflib.filters.compiler.number_read`), ``None`` where
+    #: they do not.
+    read: columns.NumberRead | None = None
 
     @property
     def res(self) -> Variable:
@@ -80,7 +86,7 @@ def _fold(ctx, agg) -> _Fold:
     if nodes.var_like(arg):
         if ctx[arg] is not None:
             raise NotImplementedError
-        return _Fold(agg, arg)
+        return _Fold(agg, arg, read=columns.NumberRead())
     if agg.name == "Aggregate_Sample" or not SETTINGS.fast_filters:
         raise NotImplementedError
     if not isinstance(arg, CompValue) or exprs.is_impure(arg) or exprs.has_exists(arg):
@@ -92,7 +98,14 @@ def _fold(ctx, agg) -> _Fold:
     value = compiler.compile_value(arg, (var,), {})
     if value is None:
         raise NotImplementedError
-    return _Fold(agg, var, value, exprs.value_key(arg, var), compiler.spelled_value(arg, var))
+    return _Fold(
+        agg,
+        var,
+        value,
+        exprs.value_key(arg, var),
+        compiler.spelled_value(arg, var),
+        compiler.number_read(arg, var),
+    )
 
 
 #: The folds whose value over no value is ``"0"^^xsd:integer`` (§18.5.1).
@@ -131,29 +144,103 @@ def _reads_every_row(fold: _Fold) -> bool:
 def _folded(ctx, store, fold: _Fold, groups: Partition, column: U64Column) -> list:
     """The aggregate ``fold`` (:class:`_Fold`) of each of ``groups``, over
     the codes its rows hold in ``column``: a term a group, ``None`` where it
-    is unbound. The fold's argument is evaluated once per distinct code
-    (:func:`_arguments`); the codes are decoded in batches, the terms
-    rdflib's folds and the answers need last."""
-    if fold.distinct:
-        groups, [column] = aliasing._distinct_terms(store, groups, [column])
-    seqs = groups.gather(column, range(groups.size))
-    table, results = _arguments(ctx, store, fold, {code for seq in seqs for code in seq})
-    answer: list = [None] * groups.size
+    is unbound. A group whose numbers the dictionary's value columns hold is
+    folded by vortex-rdf (:func:`_fold_numbers`), any other over its terms
+    (:func:`_fold_terms`)."""
     name = fold.agg.name
-    # MIN, MAX and SAMPLE answer a code, whose term is decoded below.
-    picked: list = []
-    for i, seq in enumerate(seqs):
-        if name in _SUMS:
-            if fold.distinct:
-                seq = _distinct(seq, fold, {}, results)
-            answer[i] = _sum([table[code] for code in seq], name == "Aggregate_Avg")
-        elif name == "Aggregate_Sample":
-            code = next((code for code in seq if code is not None), _NONE)
-            picked.append((i, code, None))
-        else:
-            picked.append((i, _extremum(seq, table, fold), seq))
-    _answer_picked(ctx, store, fold, picked, results, answer)
+    if name == "Aggregate_Sample":
+        return _terms_at(store, groups.first_bound(column))
+    if fold.distinct and name in _SUMS:  # a repeated value moves no extremum
+        groups, [column] = aliasing._distinct_terms(store, groups, [column])
+    every = range(groups.size)
+    answer = _fold_numbers(store, fold, groups, column)
+    left = [group for group in every if group not in answer]
+    if left:
+        answer |= _fold_terms(ctx, store, fold, left, groups.gather(column, left))
+    return [answer[group] for group in every]
+
+
+def _fold_numbers(store, fold: _Fold, groups: Partition, column: U64Column) -> dict:
+    """``fold`` of each group it can fold natively (``fold_by_group``,
+    vortex-rdflib#69), by the group's number: those whose every row holds a
+    number in the value column that holds the argument
+    (:func:`~vortex_rdflib.filters.columns.column_numbers`), their sum one of
+    64 bits. No term is decoded but the one a ``MIN`` or a ``MAX`` answers.
+
+    Two folds read the terms whatever the column: a sum of decimals, written
+    with as many digits as its operands are, which a column does not keep;
+    and a sum of an expression's ``DISTINCT`` results, which the codes do not
+    tell apart."""
+    summed = fold.agg.name in _SUMS
+    if fold.read is None or (summed and fold.distinct and fold.value is not None):
+        return {}
+    numbers = columns.column_numbers(store._opened().codes, fold.read, column)
+    if numbers is None or (summed and numbers.rank == values.DECIMAL_RANK):
+        return {}
+    found = numbers.fold(groups.row_groups(), groups.size)
+    if summed:
+        return _native_sums(fold, numbers.rank, found)
+    ends = found.greatest if fold.agg.name == "Aggregate_Max" else found.least
+    nulls = _items(found.nulls)
+    rows = {group: row for group, row in enumerate(_items(ends)) if not nulls[group]}
+    if fold.value is None:
+        terms = _terms_at(store, column_codes(column.take(list(rows.values()))))
+    else:
+        terms = [values.number_term((numbers.rank, n)) for n in numbers.at(rows.values())]
+    return dict(zip(rows, terms, strict=True))
+
+
+def _native_sums(fold: _Fold, rank: int, found: GroupFold) -> dict:
+    """The SUM or AVG ``fold`` of the numbers of the rank ``rank`` that
+    vortex-rdf folded, by group: none for one with a row that holds no
+    number, or whose integers add up past 64 bits."""
+    average = fold.agg.name == "Aggregate_Avg"
+    assert found.sums is not None, "numbers have sums"
+    groups = zip(
+        found.sums.to_list(),
+        _items(found.counts),
+        _items(found.nulls),
+        found.overflowed,
+        strict=True,
+    )
+    answer = {}
+    for group, (number, count, nulls, wrapped) in enumerate(groups):
+        if not nulls and not wrapped:
+            total = (rank, number)
+            answer[group] = values.number_term(
+                values.numeric_average(total, count) if average else total
+            )
     return answer
+
+
+def _items(column: U64Column) -> memoryview:
+    """The items of a native column."""
+    return memoryview(column).cast("Q")
+
+
+def _fold_terms(ctx, store, fold: _Fold, groups: list[int], seqs: list[list]) -> dict:
+    """``fold`` of each of ``groups``, the codes of whose rows ``seqs`` holds,
+    over their terms, by the group's number. The fold's argument is evaluated
+    once per distinct code (:func:`_arguments`); the codes are decoded in
+    batches, the terms rdflib's folds and the answers need last."""
+    table, results = _arguments(ctx, store, fold, {code for seq in seqs for code in seq})
+    if fold.agg.name not in _SUMS:
+        picked = [
+            (i, _extremum(seq, table, fold), seq) for i, seq in zip(groups, seqs, strict=True)
+        ]
+        return _answer_picked(ctx, store, fold, picked, results)
+    if fold.distinct:
+        seqs = [_distinct(seq, fold, {}, results) for seq in seqs]
+    average = fold.agg.name == "Aggregate_Avg"
+    sums = [_sum([table[code] for code in seq], average) for seq in seqs]
+    return dict(zip(groups, sums, strict=True))
+
+
+def _terms_at(store, codes: list) -> list:
+    """The rdflib term of each of ``codes``, ``None`` for ``None``, decoded
+    in one batch."""
+    terms = _terms(store, [code for code in codes if code is not None])
+    return [None if code is None else terms[code] for code in codes]
 
 
 def _arguments(ctx, store, fold: _Fold, codes: set) -> tuple[dict, dict]:
@@ -168,26 +255,20 @@ def _arguments(ctx, store, fold: _Fold, codes: set) -> tuple[dict, dict]:
     decoded in one batch — their spellings where the expression is a cast
     of the variable's string, which they answer without a term view
     (``filters.operand_values``). A SUM or an AVG that is not DISTINCT reads
-    numbers alone: where the expression casts the variable's string to a
-    float or a double, the number at each code whose string is a plain
-    numeral is read in one batch (``filters.operand_numbers``,
-    vortex-rdflib#110), and ``results`` lacks those codes."""
+    numbers alone: those a value column of the dictionary holds are read
+    there, no term decoded (``columns.numbers_by_code``), and ``results``
+    lacks their codes."""
     table: dict = {None: values.ERROR}
     results: dict = {}
     if fold.value is None:
         for code, view in _views(store, [c for c in codes if c is not None]).items():
             table[code] = _number(view)
         return table, results
-    terms = store._terms()
-    computed = terms.values.setdefault(fold.key, {})
-    if fold.agg.name in _SUMS and not fold.distinct:
-        numbers = terms.numbers.setdefault(fold.key, {})
-        filters.operand_numbers(store, fold, codes, numbers, computed)
-        for code in codes:
-            number = numbers.get(code)
-            if number is not None:
-                table[code] = number
-        codes = {code for code in codes if code not in table or code is None}
+    if fold.agg.name in _SUMS and not fold.distinct and fold.read is not None:
+        rank, numbers = columns.numbers_by_code(store._opened().codes, fold.read, codes)
+        table.update((code, (rank, number)) for code, number in numbers.items())
+        codes = codes - numbers.keys()
+    computed = store._terms().values.setdefault(fold.key, {})
     filters.operand_values(store, fold, codes, computed, {})
     unknown = []
     for code in codes:
@@ -307,12 +388,12 @@ def _extremum(seq: list, table: dict, fold: _Fold):
     return best if numbers else _NOT_NUMBER
 
 
-def _answer_picked(ctx, store, fold: _Fold, picked: list, results: dict, answer: list) -> None:
-    """Answer the MIN, MAX or SAMPLE ``fold`` in each group of ``picked`` —
-    ``(group, code, rows)``: the code of the value picked, ``_NONE`` for
-    none, or ``_NOT_NUMBER`` for rdflib's fold over the group's ``rows`` —
-    into ``answer``, a term a group: the variable's decoded term, or what the
-    expression evaluated to."""
+def _answer_picked(ctx, store, fold: _Fold, picked: list, results: dict) -> dict:
+    """The MIN, MAX or SAMPLE ``fold`` of each group of ``picked``, by the
+    group's number: of ``(group, code, rows)``, the variable's term at the
+    code of the value picked, decoded in one batch, or what the expression
+    evaluated to there; rdflib's fold over the group's ``rows`` for
+    ``_NOT_NUMBER``; and ``None`` for ``_NONE``, no value."""
     codes: set = set()
     for _, code, rows in picked:
         if code is _NOT_NUMBER:
@@ -322,16 +403,18 @@ def _answer_picked(ctx, store, fold: _Fold, picked: list, results: dict, answer:
     codes.discard(None)
     terms = _terms(store, list(codes))
     bindings: dict = {}
-    for i, code, rows in picked:
+    answer: dict = {}
+    for group, code, rows in picked:
         if code is _NONE:
-            continue
-        if code is _NOT_NUMBER:
-            answer[i] = _rdflib_fold(ctx, fold, rows, terms, bindings)
+            answer[group] = None
+        elif code is _NOT_NUMBER:
+            answer[group] = _rdflib_fold(ctx, fold, rows, terms, bindings)
         elif fold.value is None:
-            answer[i] = terms[code]
+            answer[group] = terms[code]
         else:
             result = results[code]
-            answer[i] = _number_literal(result) if isinstance(result, TermView) else result
+            answer[group] = _number_literal(result) if isinstance(result, TermView) else result
+    return answer
 
 
 def _rdflib_fold(ctx, fold: _Fold, rows: list, terms: dict, bindings: dict):

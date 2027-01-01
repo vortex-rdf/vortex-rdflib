@@ -431,7 +431,7 @@ def _fold_kept(ctx, store, folds, columns, value_rows, slices: list, aliases, fo
     """Each group's folded aggregates over a product (:func:`_fold_product`),
     into ``folded``, ``res`` to a term a group — the groups of each value
     group, ``(kept, groups, at)`` of ``slices``, ``at`` the groups' numbers —
-    as :func:`folding._fold_groups` folds a group's codes: a fold's argument
+    as :func:`folding._fold_terms` folds a group's codes: a fold's argument
     is evaluated once per distinct code of its value column (``columns``, by
     fold). A SUM or AVG over a group whose values are numbers of one type
     adds up each key row's kept numbers (:func:`_sum_kept`); a DISTINCT one
@@ -460,7 +460,8 @@ def _fold_kept(ctx, store, folds, columns, value_rows, slices: list, aliases, fo
                         picked.append((i, code, None))
                     else:
                         picked.append((i, folding._extremum(seq, table, fold), seq))
-        folding._answer_picked(ctx, store, fold, picked, results, answer)
+        for i, term in folding._answer_picked(ctx, store, fold, picked, results).items():
+            answer[i] = term
 
 
 def _sum_kept(fold: folding._Fold, entries: list, kept: _Kept, groups: list) -> list:

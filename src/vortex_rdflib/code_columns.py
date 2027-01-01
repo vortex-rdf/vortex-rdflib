@@ -18,6 +18,8 @@ UNBOUND = -(1 << 63)
 _TOP_BYTE = 7 if sys.byteorder == "little" else 0
 _UNBOUND_TOP = 0x80
 _IS_BOUND = bytes(byte != _UNBOUND_TOP for byte in range(256))
+#: A 1 for that byte of a dictionary's code, which has no sign bit.
+_IS_STORED = bytes(byte < 0x80 for byte in range(256))
 
 
 def code_column(codes: list) -> U64Column:
@@ -42,3 +44,10 @@ def bound_rows(column: U64Column) -> bytes | None:
     every row is bound."""
     tops = bytes(memoryview(column)[_TOP_BYTE::8])
     return tops.translate(_IS_BOUND) if _UNBOUND_TOP in tops else None
+
+
+def first_stored(column: U64Column) -> int | None:
+    """The first code of a native column that is the dictionary's, neither a
+    foreign term's nor an unbound value; ``None`` where there is none."""
+    row = bytes(memoryview(column)[_TOP_BYTE::8]).translate(_IS_STORED).find(1)
+    return None if row < 0 else memoryview(column).cast("q")[row]

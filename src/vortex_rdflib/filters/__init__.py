@@ -47,6 +47,7 @@ splits a FILTER into conjuncts and evaluates them.
 import operator
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from itertools import compress
 from typing import Any
 
 from rdflib.plugins.sparql.evalutils import _ebv as rdflib_ebv
@@ -55,9 +56,10 @@ from rdflib.plugins.sparql.sparql import FrozenBindings
 from rdflib.term import Variable
 
 from .. import nodes
+from ..code_columns import code_column
 from ..settings import SETTINGS
 from ..terms import TermView, parse_spelling, view_of
-from . import compiler, exprs, native, values  # noqa: F401 - filters.values is public
+from . import columns, compiler, exprs, native, values  # noqa: F401 - filters.values is public
 from .native import FilterCodes, IriIn, IriNotIn, Kinds
 from .values import ERROR, UNKNOWN
 
@@ -484,30 +486,6 @@ def operand_values(store, operand, codes, table: dict, views: dict) -> None:
         table[code] = value((None if code is None else view_at(code),))
 
 
-def operand_numbers(store, operand, codes, numbers: dict, table: dict) -> None:
-    """Read into ``numbers``, the query's numbers of ``operand`` by code
-    (``QueryTerms.numbers``), the number at each code of ``codes`` that
-    neither ``numbers`` nor ``table``, the query's values of ``operand``,
-    holds, where the operand casts its variable's string to a float or a
-    double and the code's string is a plain numeral: from the codes'
-    spellings, decoded in one batch and read in one batch, with no term view
-    (:meth:`.values.SpelledCast.numbers`, vortex-rdflib#110). The caller
-    computes the other codes' values (:func:`operand_values`)."""
-    spelled = operand.spelled
-    if spelled is None or spelled.rank is None:
-        return
-    coded = [
-        code
-        for code in codes
-        if code is not None and code >= 0 and code not in numbers and code not in table
-    ]
-    if coded:
-        found = spelled.numbers(store._opened().codes.spellings(coded))
-        numbers.update(
-            (code, number) for code, number in zip(coded, found, strict=True) if number is not None
-        )
-
-
 def tuple_predicate(
     store, conjunct: Conjunct, positions: list, shared_views: dict | None = None
 ) -> Callable[[tuple], bool]:
@@ -546,17 +524,27 @@ _ORDER = {
 def filter_rows(store, rows: list, conjuncts: list, positions: list, views: dict) -> list:
     """The rows every conjunct holds for, in order: ``positions`` are each
     conjunct's variables' row indexes and ``views`` a parsed-term cache
-    shared with the caller. A conjunct that is one comparison of two
-    operands of one variable each (``Conjunct.compared``) decides the rows
-    first, by value where it can (:func:`_compared_rows`); the others then
-    decide the rows left through their predicates (:func:`tuple_predicate`),
-    over terms decoded in one batch (:func:`prime_tuple_views`)."""
-    rest = []
+    shared with the caller. The conjuncts that read the fewest terms go
+    first: those of one variable which its term's code decides
+    (``Conjunct.decision``), over the distinct codes of its column
+    (:func:`_decided_rows`), then those that are one comparison of two
+    operands of one variable each (``Conjunct.compared``), by value where
+    they can be (:func:`_compared_rows`). The others decide the rows left
+    through their predicates (:func:`tuple_predicate`), over terms decoded
+    in one batch (:func:`prime_tuple_views`)."""
+    decided: dict[int, list] = {}  # a column -> the conjuncts its codes decide
+    compared, rest = [], []
     for conjunct, indexes in zip(conjuncts, positions, strict=True):
-        if conjunct.compared is None:
-            rest.append((conjunct, indexes))
+        if conjunct.decision is not None:
+            decided.setdefault(indexes[0], []).append(conjunct)
+        elif conjunct.compared is not None:
+            compared.append((conjunct, indexes))
         else:
-            rows = _compared_rows(store, conjunct, indexes, rows, views)
+            rest.append((conjunct, indexes))
+    for index, members in decided.items():
+        rows = _decided_rows(store, members, index, rows, views)
+    for conjunct, indexes in compared:
+        rows = _compared_rows(store, conjunct, indexes, rows, views)
     if rest and rows:
         prime_tuple_views(store, rows, [c for c, _ in rest], [i for _, i in rest], views)
         preds = [tuple_predicate(store, c, indexes, views) for c, indexes in rest]
@@ -564,86 +552,122 @@ def filter_rows(store, rows: list, conjuncts: list, positions: list, views: dict
     return rows
 
 
+def _decided_rows(store, conjuncts: list, index: int, rows: list, views: dict) -> list:
+    """The rows whose code at ``index`` passes ``conjuncts``, all of that
+    column's variable: each distinct code of the dictionary is decided as a
+    pattern's are (:func:`evaluate_column`), an unbound value and a term the
+    query made, which vortex-rdf has no code for, by the conjuncts'
+    predicates."""
+    codes = {row[index] for row in rows}
+    stored = {code for code in codes if code is not None and code >= 0}
+    passed = evaluate_column(store, conjuncts, stored)
+    others = codes - stored
+    if others:
+        preds = [tuple_predicate(store, conjunct, [0], views) for conjunct in conjuncts]
+        passed = passed | {code for code in others if all(pred((code,)) for pred in preds)}
+    return rows if len(passed) == len(codes) else [row for row in rows if row[index] in passed]
+
+
+#: What the operand of a comparison is in a row (:func:`_operand_numbers`):
+#: no number, an integer or a decimal, or a float or a double
+#: (:data:`.values.BINARY_RANKS`).
+_NO_NUMBER, _EXACT, _BINARY = range(3)
+#: A validity byte, 0 or 1, as the kind of a binary number.
+_BINARY_WHERE_VALID = bytes.maketrans(b"\1", bytes([_BINARY]))
+
+
 def _compared_rows(store, conjunct: Conjunct, positions: list, rows: list, views: dict) -> list:
     """The rows a conjunct that is one comparison (``Conjunct.compared``)
-    holds for. Each operand's numbers are read once per distinct code
-    (:func:`_operand_numbers`). A row whose two operands are numbers of one
-    kind, integers and decimals or floats and doubles, is decided by
-    comparing their values, which promotion within a kind leaves as they
-    are (:data:`.values.BINARY_RANKS`); where every row's are, by that
-    comparison alone, with no test of kinds per row. The conjunct's
-    predicate decides every other row: one whose operand is no number, an
-    error or unbound, and an integer or a decimal against a float or a
-    double, which promotion rounds."""
+    holds for, decided a column at a time. A row whose two operands are
+    numbers of one kind, integers and decimals or floats and doubles, is
+    decided by comparing their values, which promotion within a kind leaves
+    as they are (:data:`.values.BINARY_RANKS`); where every row's are, by
+    that comparison alone, with no step per row. The conjunct's predicate
+    decides every other row: one whose operand is no number, an error or
+    unbound, and an integer or a decimal against a float or a double, which
+    promotion rounds."""
     compared = conjunct.compared
     assert compared is not None, "only a comparison is decided by value"
     op, left, right = compared
-    i, j = positions[left.index], positions[right.index]
-    tables, view_at = store._terms().values, _view_at(store, views)
-    left_codes, right_codes = {row[i] for row in rows}, {row[j] for row in rows}
-    lefts = _operand_numbers(store, left, left_codes, tables, views, view_at)
-    rights = _operand_numbers(store, right, right_codes, tables, views, view_at)
     order = _ORDER[op]
-    for of_left, of_right in zip(lefts, rights, strict=True):
-        if len(of_left) == len(left_codes) and len(of_right) == len(right_codes):
-            # Every row's two operands are numbers of this kind.
-            return [row for row in rows if order(of_left[row[i]], of_right[row[j]])]
-    (left_exact, left_binary), (right_exact, right_binary) = lefts, rights
+    i, j = positions[left.index], positions[right.index]
+    lefts, left_kinds = _operand_numbers(store, left, [row[i] for row in rows], views)
+    rights, right_kinds = _operand_numbers(store, right, [row[j] for row in rows], views)
+    if left_kinds == right_kinds and _NO_NUMBER not in left_kinds:
+        return list(compress(rows, map(order, lefts, rights)))
     predicate = tuple_predicate(store, conjunct, positions, views)
-    kept = []
-    for row in rows:
-        a, b = row[i], row[j]
-        if a in left_exact and b in right_exact:
-            keep = order(left_exact[a], right_exact[b])
-        elif a in left_binary and b in right_binary:
-            keep = order(left_binary[a], right_binary[b])
-        else:
-            keep = predicate(row)
-        if keep:
-            kept.append(row)
-    return kept
+    return [
+        row
+        for row, a, b, x, y in zip(rows, lefts, rights, left_kinds, right_kinds, strict=True)
+        if (order(a, b) if x == y != _NO_NUMBER else predicate(row))
+    ]
 
 
 def _operand_numbers(
-    store, operand: compiler.Operand, codes: set, tables: dict, views: dict, view_at
-) -> tuple[dict, dict]:
-    """The numbers of ``operand`` at ``codes`` by kind, ``(exact, binary)``:
-    each maps a code to the value :func:`.values.numeric_operand` reads, an
-    integer or a decimal, or a float or a double. A code whose operand is
-    no number is in neither. A variable's number is its term's, read from
-    the term's view, the views decoded in one batch (:func:`decode_views`);
-    an operand computed from the variable reads its number from the query's
-    numbers of that operand by code (``QueryTerms.numbers``), where a batch
-    reads them (:func:`operand_numbers`), else its value from the query's
-    table of the operand's values by code (``QueryTerms.values``), and
-    computes either there for the codes they lack, in one batch
-    (:func:`operand_values`). Nothing is kept per code but the two
-    dictionaries' entries: as many tuples kept alive would set the collector
-    walking the query's objects."""
+    store, operand: compiler.Operand, codes: list, views: dict
+) -> tuple[list, bytes]:
+    """The number of ``operand`` in each row of a column of codes (the value
+    :func:`.values.numeric_operand` reads, ``None`` where it is no number),
+    and a byte a row, its kind: :data:`_EXACT` for an integer or a decimal,
+    :data:`_BINARY` for a float or a double, :data:`_NO_NUMBER`.
+
+    Those a value column of the dictionary holds are read there, none of
+    their terms decoded (:func:`.columns.column_numbers`, vortex-rdflib#69),
+    the others from the operand's terms, once a code
+    (:func:`_term_numbers`)."""
     derived = operand.derived
-    numbers: dict = {}
+    read = columns.NumberRead() if derived is None else derived.read
+    found = None
+    if read is not None:
+        found = columns.column_numbers(store._opened().codes, read, code_column(codes))
+    if found is None:
+        numbers, kinds = _term_numbers(store, operand, set(codes), views)
+        alike = bytes(set(kinds.values()))
+        of_rows = alike * len(codes) if len(alike) == 1 else bytes(map(kinds.__getitem__, codes))
+        return list(map(numbers.__getitem__, codes)), of_rows
+    held, of_rows = found.to_list(), bytes(found.valid)
+    if found.rank in values.BINARY_RANKS:
+        of_rows = of_rows.translate(_BINARY_WHERE_VALID)
+    if _NO_NUMBER not in of_rows:
+        return held, of_rows
+    others = {code for code, kind in zip(codes, of_rows, strict=True) if kind == _NO_NUMBER}
+    numbers, kinds = _term_numbers(store, operand, others, views)
+    rows = list(zip(codes, held, of_rows, strict=True))
+    return (
+        [numbers[code] if kind == _NO_NUMBER else number for code, number, kind in rows],
+        bytes(kinds[code] if kind == _NO_NUMBER else kind for code, _, kind in rows),
+    )
+
+
+def _term_numbers(store, operand: compiler.Operand, codes: set, views: dict) -> tuple[dict, dict]:
+    """The number of ``operand`` at each of ``codes`` and its kind, as
+    :func:`_operand_numbers` gives them, read from the operand's terms: a
+    variable's from its term's view, decoded in one batch
+    (:func:`decode_views`), and a computed operand's from the query's table
+    of its values by code (``QueryTerms.values``), which computes those it
+    lacks in one batch (:func:`operand_values`). Nothing is kept per code
+    but the two dictionaries' entries: as many tuples kept alive would set
+    the collector walking the query's objects."""
+    derived = operand.derived
+    numbers: dict = dict.fromkeys(codes)
+    kinds: dict = dict.fromkeys(codes, _NO_NUMBER)
     if derived is None:
-        codes = {code for code in codes if code is not None}
+        codes = codes - {None}
         decode_views(store, [code for code in codes if code >= 0], views)
-        term_at = view_at
+        term_at = _view_at(store, views)
     else:
-        table = tables.setdefault(derived.key, {})
-        numbers = store._terms().numbers.setdefault(derived.key, {})
-        operand_numbers(store, derived, codes, numbers, table)
-        operand_values(store, derived, [c for c in codes if c not in numbers], table, views)
+        table = store._terms().values.setdefault(derived.key, {})
+        operand_values(store, derived, codes, table, views)
         term_at = table.__getitem__
-    exact, binary = {}, {}
     for code in codes:
-        number = numbers.get(code)
-        if number is None:
-            term = term_at(code)
-            if term is ERROR or term is UNKNOWN:
-                continue
-            number = values.numeric_operand(term)
-            if number is None:
-                continue
-        (binary if number[0] in values.BINARY_RANKS else exact)[code] = number[1]
-    return exact, binary
+        term = term_at(code)
+        if term is ERROR or term is UNKNOWN:
+            continue
+        number = values.numeric_operand(term)
+        if number is not None:
+            rank, numbers[code] = number
+            kinds[code] = _BINARY if rank in values.BINARY_RANKS else _EXACT
+    return numbers, kinds
 
 
 def constant_predicate(conjunct: Conjunct) -> Callable[[Any], bool]:

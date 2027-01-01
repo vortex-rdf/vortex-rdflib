@@ -89,7 +89,7 @@ def test_version_is_0_17():
 
 
 #: The 0.17 names, and the members of each that the batch, chunk, join,
-#: union and FILTER code of this package calls.
+#: union, FILTER and aggregate code of this package calls.
 _SURFACE_0_17 = {
     "VortexRdfStore": (
         "ABSENT",
@@ -98,15 +98,28 @@ _SURFACE_0_17 = {
         "match_code_chunks",
         "match_column_chunks",
     ),
-    "TermDict": ("filter_codes", "filter_codes_all"),
+    "TermDict": ("filter_codes", "filter_codes_all", "sections", "values_of_codes"),
+    "TypeSections": ("section_of_code",),
+    "TypeSection": ("column",),
+    "CodeValues": ("format", "validity", "to_list"),
     "TermPredicate": ("kind", "arg", "flags", "case", "as_str"),
     "ColumnChunks": ("__iter__", "__next__"),
     "ProbeAnswers": ("__iter__", "__next__", "__len__"),
     "CodeChunks": ("__iter__", "__next__", "columns", "batch_rows"),
-    "U64Column": ("slice", "take", "run_starts", "join_count", "join_indices", "groups"),
+    "U64Column": (
+        "slice",
+        "take",
+        "run_starts",
+        "join_count",
+        "join_indices",
+        "groups",
+        "group_ids",
+    ),
     "CodeGroups": ("__len__", "count", "join", "gather"),
     "SelectionSums": ("sums", "nulls"),
     "sum_selections": (),
+    "GroupFold": ("counts", "nulls", "sums", "overflowed", "least", "greatest"),
+    "fold_by_group": (),
     "JoinTooLarge": ("pairs",),
 }
 
@@ -422,3 +435,77 @@ def test_sum_selections_adds_in_order_at_the_values_precision(code, all_but):
     wanted = [added([n for n in numbers if not math.isnan(n)]) for numbers in taken]
     assert found.sums.to_list() == wanted
     assert added(values[:4]) != added(reversed(values[:4]))  # the order shows in the sums
+
+
+def test_group_ids_number_the_groups_as_first_seen():
+    """Rows with equal codes in every column are one group, the 64 bits
+    compared, a negative code's in two's complement among them; the groups
+    are numbered in the order of their first rows, which come back too."""
+    first = U64Column([7, 7, 3, 7, 3])
+    second = U64Column(memoryview(array("q", [-1, 2, -1, -1, 5])).cast("B"))
+    ids, firsts = first.group_ids()
+    assert (_codes(ids), _codes(firsts)) == ([0, 0, 1, 0, 1], [0, 2])
+    ids, firsts = first.group_ids(second)
+    assert (_codes(ids), _codes(firsts)) == ([0, 1, 2, 0, 3], [0, 1, 2, 4])
+
+
+#: The row of a group without a value, as ``least`` and ``greatest`` give it.
+_NO_ROW = (1 << 64) - 1
+
+
+@pytest.mark.parametrize("code", ["q", "f", "d"])
+def test_fold_by_group_folds_each_group_in_row_order(code):
+    """Each group's count, nulls, sum, and the first rows of its least and of
+    its greatest value. A sum is rounded to the values' own type at each
+    addition, one of integers past 64 bits is marked, and a NaN is a null.
+    ``0.0`` and ``-0.0`` are equal: the first is the least."""
+    big = 1 << 62
+    numbers = [1e8, 0.1, -1e8, math.nan, 0.0, -0.0] if code != "q" else [big, big, 5, 3, 0, 0]
+    values = array(code, numbers)
+    ids = U64Column([0, 0, 0, 1, 2, 2])
+    valid = bytes([1, 1, 1, code != "q", 1, 1])
+    found = vortex_rdf.fold_by_group(values, ids, 4, validity=valid)
+    assert isinstance(found, vortex_rdf.GroupFold) and found.sums is not None
+    assert _codes(found.counts) == [3, 0, 2, 0]
+    assert _codes(found.nulls) == [0, 1, 0, 0]
+    assert _codes(found.least) == [2, _NO_ROW, 4, _NO_ROW]
+    assert _codes(found.greatest) == [0, _NO_ROW, 4, _NO_ROW]
+    sums = found.sums.to_list()
+    if code == "q":
+        assert found.overflowed == bytes([1, 0, 0, 0])
+        assert sums[2] == 0
+    else:
+        rounded = array(code, [1e8])
+        rounded[0] += values[1]
+        rounded[0] += values[2]
+        assert sums[0] == rounded[0]
+        assert not any(found.overflowed)
+
+
+def test_fold_by_group_counts_rows_and_orders_flags():
+    """A row's weight sums to its group's count; of flags, the greatest is the
+    first one set."""
+    ids = U64Column([0, 1, 0, 1, 0])
+    counted = vortex_rdf.fold_by_group(array("q", [1, 2, 3, 4, 5]), ids, 2).sums
+    assert counted is not None and counted.to_list() == [9, 6]
+    flags = memoryview(bytes([0, 0, 1, 0, 1])).cast("?")
+    assert _codes(vortex_rdf.fold_by_group(flags, ids, 2).greatest) == [2, 1]
+
+
+def test_values_of_codes_gives_a_number_a_row(contract_store):
+    """A dictionary's literals lie in sections by type, each with the column
+    that holds its values. Of a column of codes, each row has its term's value
+    there, or is null; a code that is not the dictionary's is refused."""
+    dictionary = _dictionary(VortexRdfStore(contract_store))
+    integer = _encode(dictionary, f'"042"^^<{XSD}integer>')
+    wide = _encode(dictionary, f'"9223372036854775808"^^<{XSD}long>')
+    iri = _encode(dictionary, "<http://ex.org/abc>")
+    sections = dictionary.sections()
+    held_in = [sections.section_of_code(code) for code in (integer, iri)]
+    assert [None if section is None else section.column for section in held_in] == ["int", None]
+    held = dictionary.values_of_codes("int", U64Column([iri, integer, wide, integer]))
+    assert held.to_list() == [None, 42, None, 42]
+    assert bytes(held.validity) == bytes([0, 1, 0, 1])
+    assert memoryview(held).cast(held.format).tolist()[1::2] == [42, 42]
+    with pytest.raises(ValueError):
+        dictionary.values_of_codes("int", array("q", [-1]))

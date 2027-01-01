@@ -77,6 +77,18 @@ def test_counts(rows, keys, weighted):
 
 
 @pytest.mark.parametrize(("rows", "keys"), SHAPES)
+def test_a_group_s_first_bound_code(rows, keys):
+    """The code of a group's first row that binds the column, whatever binds
+    the rows before it; ``None`` for a group that binds it nowhere."""
+    groups, _ = Partition.of(len(rows), _columns(rows, keys))
+    [column] = _columns(rows, [2])
+    assert groups.first_bound(column) == [
+        next((rows[n][2] for n in members if rows[n][2] is not None), None)
+        for members in _groups(rows, keys).values()
+    ]
+
+
+@pytest.mark.parametrize(("rows", "keys"), SHAPES)
 @pytest.mark.parametrize("read", [(), (2,), (1, 2), (0, 1, 2)], ids=len)
 def test_distinct_rows(rows, keys, read):
     """The first row of each group that holds the same codes, as rows of the

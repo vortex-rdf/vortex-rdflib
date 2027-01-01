@@ -7,7 +7,7 @@ names no operator for) is left ``UNKNOWN`` for rdflib's evaluator.
 
 from collections.abc import Callable
 from functools import partial
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from rdflib.plugins.sparql import operators as sparql_operators
 from rdflib.plugins.sparql.parserutils import CompValue
@@ -45,13 +45,15 @@ class Derived(NamedTuple):
     no operand does, an env that carries the operands' values needs no view
     at ``index``. ``spelled`` is the subexpression's value at a term's
     spelling, without its view, where :func:`spelled_value` reads it, else
-    ``None``."""
+    ``None``, and ``read`` how the dictionary's value columns hold it, where
+    :func:`number_read` reads it there, else ``None``."""
 
     index: int
     key: tuple
     value: Callable
     viewed: bool = True
-    spelled: values.SpelledCast | None = None
+    spelled: Callable[[str], Any] | None = None
+    read: columns.NumberRead | None = None
 
 
 class _Slots(dict):
@@ -184,7 +186,8 @@ def _derive(node, var, slots: _Slots, consts: dict):
             return _as_term(inner(alone))
 
         at = slots.width + len(derived)
-        derived.append(Derived(index, key, value, spelled=spelled_value(node, var)))
+        spelled, read = spelled_value(node, var), number_read(node, var)
+        derived.append(Derived(index, key, value, spelled=spelled, read=read))
     else:
         value = derived[at - slots.width].value
     return lambda env: env[at] if len(env) > at else value((env[index],))
@@ -521,7 +524,7 @@ def _variable_cast(node, var) -> tuple[str, bool] | None:
     return (target, of_string) if var_like(of) and of == var else None
 
 
-def spelled_value(node, var) -> values.SpelledCast | None:
+def spelled_value(node, var) -> Callable[[str], Any] | None:
     """The value of ``node``, an expression of the variable ``var``, at a term
     of ``var``'s, read from the term's spelling without its view
     (vortex-rdflib#94), where ``node`` casts ``var``'s string

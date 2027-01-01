@@ -52,6 +52,16 @@ class Partition:
         assert counts is not None, "integers have sums"
         return memoryview(counts).cast("q").tolist()
 
+    def first_bound(self, column: U64Column) -> list:
+        """The code each group's first row that binds ``column`` holds there,
+        ``None`` for a group without one."""
+        bound = bound_rows(column)
+        flags = memoryview(bytes(self.rows) if bound is None else bound).cast("?")
+        # The first row of the greatest flag: a group binds it or has none.
+        return column_codes(
+            column.take(fold_by_group(flags, self.row_groups(), self.size).greatest)
+        )
+
     def distinct(self, columns: Sequence[U64Column]) -> tuple["Partition", U64Column]:
         """Of the rows of a group that hold the same codes in ``columns``,
         the first alone: those rows, in the same groups, and which they are.

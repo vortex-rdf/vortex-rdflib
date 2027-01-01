@@ -13,7 +13,7 @@ from vortex_rdf import U64Column
 
 from vortex_rdflib import VortexRdflibStore, filters
 from vortex_rdflib.filters import columns, values
-from vortex_rdflib.terms import parse_spelling
+from vortex_rdflib.terms import IRI, parse_spelling
 
 XSD = "http://www.w3.org/2001/XMLSchema#"
 USD = "http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/USD"
@@ -188,6 +188,39 @@ def test_codes_repeat_in_any_order_and_the_query_s_own_are_left(dictionary):
     assert found.to_list() == [None, 5, None, -1, None]
     assert columns.column_numbers(codes, read, _column_of([-1, -2])) is None
     assert columns.column_numbers(codes, read, U64Column([])) is None
+
+
+@pytest.mark.parametrize(
+    ("operand", "datatype"),
+    [
+        ("?v", f"{XSD}integer"),
+        ("?v", f"{XSD}float"),
+        ("xsd:float(?v)", f"{XSD}integer"),
+        ("xsd:double(xsd:string(?v))", USD),
+    ],
+)
+def test_the_numbers_of_rows_and_of_groups(tmp_path, operand, datatype):
+    """The same column read three ways: by code, leaving out an unbound value
+    and the codes it does not answer; at some of its rows; and folded by
+    group, where a row without a number is a null."""
+    terms = [f'"{n}"^^<{datatype}>' for n in (5, 1, 7)]
+    lines = [f"<http://ex.org/s> <http://ex.org/p> {term} .\n" for term in terms]
+    codes = file_codes(VortexRdflibStore(store_file(tmp_path, lines)))
+    five, one, seven = codes.term_dict.encode_many(terms)
+    iri, _ = codes.kind_ranges.range(IRI)
+    read = _read(operand)
+    assert read is not None
+    rank, numbers = columns.numbers_by_code(codes, read, [five, None, seven, iri, -3, one])
+    assert numbers == {five: 5, seven: 7, one: 1}
+    found = columns.column_numbers(codes, read, U64Column([five, one, iri, seven, one]))
+    assert found is not None and found.rank == rank
+    assert found.at([3, 0, 1]) == [7, 5, 1]
+    folded = found.fold(U64Column([0, 1, 1, 0, 0]), 2)
+    assert folded.sums is not None
+    assert folded.sums.to_list() == [13, 1]
+    assert memoryview(folded.counts).cast("Q").tolist() == [3, 1]
+    assert memoryview(folded.nulls).cast("Q").tolist() == [0, 1]
+    assert columns.numbers_by_code(codes, read, [None, -1])[1] == {}
 
 
 @pytest.mark.parametrize(

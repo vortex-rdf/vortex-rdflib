@@ -4,7 +4,7 @@ what a list of codes holds, a column of them gives back."""
 import pytest
 from vortex_rdf import U64Column
 
-from vortex_rdflib.code_columns import bound_rows, code_column, column_codes
+from vortex_rdflib.code_columns import bound_rows, code_column, column_codes, first_stored
 
 #: Lists of codes: a dictionary's, foreign terms' (negative, counted down from
 #: -1) and unbound values.
@@ -34,6 +34,14 @@ def test_the_bound_rows_are_those_with_a_code(codes):
         assert list(bound) == [code is not None for code in codes]
     else:
         assert bound is None
+
+
+@pytest.mark.parametrize("codes", CODES)
+def test_the_first_stored_code_is_the_first_of_the_dictionary_s(codes):
+    """Neither a foreign term's code nor an unbound value is the
+    dictionary's; a column of those alone has no stored code."""
+    stored = [code for code in codes if code is not None and code >= 0]
+    assert first_stored(code_column(codes)) == (stored[0] if stored else None)
 
 
 def test_codes_that_differ_differ_in_the_column():

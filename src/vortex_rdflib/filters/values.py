@@ -14,10 +14,11 @@ import math
 import re
 import struct
 from array import array
+from collections.abc import Callable
 from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Context, Decimal, InvalidOperation, localcontext
 from fractions import Fraction
 from itertools import accumulate, chain
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import rdflib
 from rdflib.plugins.sparql.datatypes import XSD_DTs
@@ -1036,7 +1037,7 @@ def _cast_lexical(target: str, text: str):
     return ERROR if value is None else number_term((_CAST_RANK[target], value))
 
 
-def spelled_cast(target: str) -> "SpelledCast":
+def spelled_cast(target: str) -> Callable[[str], Any]:
     """The cast to ``target``, one of :data:`CAST_TYPES` but xsd:string, of a
     term's string (``STR``, or the cast to xsd:string), read from the term's
     spelling, as the dictionary holds it, without the term's view: a
@@ -1046,9 +1047,15 @@ def spelled_cast(target: str) -> "SpelledCast":
     blank node, which has no string. ``None`` for a spelling that escapes a
     character, whose lexical form its view unescapes, and for one
     ``terms.parse_spelling`` rejects: the caller reads those from their
-    views. To a float or a double, the cast also reads a batch of spellings
-    to numbers (:meth:`SpelledCast.numbers`)."""
-    return SpelledCast(target)
+    views."""
+
+    def value(spelling: str):
+        text = _spelled_string(spelling)
+        if text is None or text is ERROR:
+            return text
+        return _cast_lexical(target, text.strip(_XML_SPACE))
+
+    return value
 
 
 def _spelled_string(spelling: str):
@@ -1072,64 +1079,6 @@ def _spelled_string(spelling: str):
     if spelling.startswith("<") and spelling.endswith(">"):
         return spelling[1:-1]
     return ERROR if spelling.startswith("_:") else None
-
-
-class SpelledCast:
-    """The cast of a term's string to ``target``, read from the term's
-    spelling (:func:`spelled_cast`): called on one spelling, its value.
-    ``rank`` is the rank of the numbers :meth:`numbers` reads, ``None``
-    where the target is neither a float nor a double and it reads none."""
-
-    __slots__ = ("target", "rank")
-
-    def __init__(self, target: str) -> None:
-        self.target = target
-        self.rank = binary_rank(target)
-
-    def __call__(self, spelling: str):
-        text = _spelled_string(spelling)
-        if text is None or text is ERROR:
-            return text
-        return _cast_lexical(self.target, text.strip(_XML_SPACE))
-
-    def numbers(self, spellings: list) -> list:
-        """The number, ``(rank, value)``, of each spelling whose string is a
-        plain numeral, digits with at most one point, where the target is a
-        float or a double: the value the cast of that spelling alone reads
-        (:func:`_parsed_number`), read in one batch with no term view
-        (vortex-rdflib#110). ``None`` for every other spelling, and for
-        every spelling where the target is another type: the caller casts
-        those one at a time."""
-        found: list = [None] * len(spellings)
-        rank = self.rank
-        if rank is None:
-            return found
-        at, texts = [], []
-        for k, spelling in enumerate(spellings):
-            text = _spelled_string(spelling)
-            if text is not None and text is not ERROR:
-                digits = text.replace(".", "", 1)
-                if digits.isascii() and digits.isdigit():
-                    at.append(k)
-                    texts.append(text)
-        doubles = list(map(float, texts))
-        if rank == DOUBLE_RANK:
-            for k, double in zip(at, doubles, strict=True):
-                found[k] = (rank, double)
-            return found
-        # Every double rounded to single precision at once, and its bits,
-        # which tell where the rounding needs _nearest_single's care.
-        singles = array("f", doubles)
-        bits = array("Q", array("d", doubles).tobytes())
-        for k, text, double, single, low in zip(at, texts, doubles, singles, bits, strict=True):
-            if single != double and (
-                low & _BELOW_SINGLE == _HALFWAY
-                or math.isinf(single)
-                or abs(double) < _SMALLEST_NORMAL_SINGLE
-            ):
-                single = _nearest_single(double, lambda text=text: Decimal(text))
-            found[k] = (rank, single)
-        return found
 
 
 def _cast_number(target: str, rank: int, value):
