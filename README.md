@@ -237,12 +237,13 @@ could pass it is counted natively before it is built, and one over the budget
 is not built whole: the last step is joined a piece at a time while the rows
 are read, so a consumer that reads its rows as they come holds one piece
 (`ORDER BY`, group joins, `OPTIONAL`, `MINUS` and `EXISTS` read the pieces into
-rows first); or another pattern that fits is joined first; or rdflib finishes
-the remaining patterns row by row. On a 10.9M-row file-backed store, a WatDiv
-query, T051 (`SELECT *` over five patterns whose last join makes 4.17 G pairs),
-made 0.3.0 ask for a 33 GB index column before its first row; 0.4 yields its
-first row in 0.2 s, with native memory at about 1 GiB at the default budget
-(about 220 MiB at `VORTEX_RDF_PAIR_BUDGET=4194304`). `triples()`, which
+rows first); or another pattern that fits is joined first, or several with each
+other; or rdflib finishes the remaining patterns row by row. On a 10.9M-row
+file-backed store, a WatDiv query, T051 (`SELECT *` over five patterns whose
+last join makes 4.17 G pairs), made 0.3.0 ask for a 33 GB index column before
+its first row; 0.4 yields its first row in 0.2 s, with native memory at about
+1 GiB at the default budget (about 220 MiB at
+`VORTEX_RDF_PAIR_BUDGET=4194304`). `triples()`, which
 rdflib's own evaluator calls, reads a pattern of up to 16,384 rows as one match
 and a larger one in chunks of 16,384 rows, so a scan of a large store holds one
 chunk of codes at a time; that size is

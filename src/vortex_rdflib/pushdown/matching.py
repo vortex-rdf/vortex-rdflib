@@ -57,10 +57,10 @@ class Pattern:
     so a keep taken before stays whole and a copy (:meth:`copy`) shares them
     safely.
 
-    Planning sets ``estimate``: its count, ``None`` while uncounted, a lower
-    bound when it stopped at ``estimate_limit`` (``estimate_capped``), an
-    upper bound for a pattern that repeats a variable, whose every quad is
-    counted. A match sets ``cols`` — the raw
+    Planning sets ``estimate`` (:meth:`set_count`): its count, ``None`` while
+    uncounted, a lower bound when it stopped at ``estimate_limit``
+    (``estimate_capped``), an upper bound for a pattern that repeats a
+    variable, whose every quad is counted. A match sets ``cols`` — the raw
     code columns, ``None`` at a position nothing reads; ``None`` while unread
     — and ``nrows`` (:meth:`set_match`).
 
@@ -110,6 +110,10 @@ class Pattern:
         """Whether the count stopped at its limit, and is a lower bound."""
         limit = self.estimate_limit
         return limit is not None and self.estimate is not None and self.estimate >= limit
+
+    def set_count(self, estimate: int, limit: int | None = None) -> None:
+        """Hold a planning count, with the limit it was made under."""
+        self.estimate, self.estimate_limit = estimate, limit
 
     def set_match(self, cols: tuple, nrows: int) -> None:
         """Hold a match: its columns and row count."""

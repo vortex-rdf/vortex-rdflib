@@ -437,7 +437,10 @@ def _hash_join(left: "Relation", right: "Relation") -> tuple["Relation", int | N
     shared variable's codes (with several shared variables an upper bound of
     the rows it makes), or the product when none is shared, before it builds
     any. A join over the budget raises :class:`OverBudget` with its
-    pairs."""
+    pairs. One with an empty side is empty, and reads neither."""
+    if not left.nrows or not right.nrows:
+        new = tuple(v for v in right.schema if v not in left.schema)
+        return Relation.from_rows(left.schema + new, []), None
     if _hash_kind(left, right) == "hash_columns":
         schema, cols, pairs = _join_columns(left.schema, left.cols, right.schema, right.cols)
         return Relation.from_cols(schema, cols), pairs

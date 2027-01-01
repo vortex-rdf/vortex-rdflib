@@ -252,13 +252,21 @@ def test_a_keep_scan_over_budget_by_its_pairs_streams_its_match(graph, monkeypat
     )
 
 
-def test_an_over_budget_keep_scan_short_of_the_last_step_goes_back(graph, monkeypatch, capsys):
-    """Forced to keep-scan, the `?s :tl ?c` step reads its match up to 240
-    rows, one past a budget of 239: it comes back full with a pattern still
-    to join, and goes back as planned. `?x :tl ?d`, which the step would join
-    per row too, can fit only by its product, which does not, so rdflib
-    finishes both patterns per seed row (tier 3)."""
-    monkeypatch.setattr(SETTINGS, "pair_budget", 239)
+@pytest.mark.parametrize(
+    ("budget", "over", "steps", "rest"),
+    [(239, [1], [(2, [1], 5), (1, None, 10)], None), (4, [1, 2], [], [1, 2])],
+    ids=["one-fits", "none-fits"],
+)
+def test_an_over_budget_keep_scan_short_of_the_last_step_goes_back(
+    graph, monkeypatch, capsys, budget, over, steps, rest
+):
+    """Forced to keep-scan, the `?s :tl ?c` step reads its match up to one
+    row past the budget, 240 of them at 239: it comes back full with a
+    pattern still to join, and goes back as planned. `?x :tl ?d` is
+    keep-scanned next. Its five rows fit in 239, and the relation they leave
+    makes the first step fit too; in 4 they do not, and rdflib finishes both
+    patterns per seed row (tier 3)."""
+    monkeypatch.setattr(SETTINGS, "pair_budget", budget)
     monkeypatch.setattr(SETTINGS, "probe_fanout", 0)
     monkeypatch.setattr(OpenFile, "point_lookup", lambda opened, n3: False)
     (with_pushdown, without_pushdown), events = _traced_both_ways(
@@ -266,14 +274,14 @@ def test_an_over_budget_keep_scan_short_of_the_last_step_goes_back(graph, monkey
     )
     assert with_pushdown == without_pushdown
     assert len(with_pushdown) == 10
-    [over] = _fields(events, "bgp_over_budget")
-    assert (over["original_pattern_index"], over["strategy"], over["pair_count"]) == (
-        1,
-        "keep_scan",
-        None,
-    )
-    assert _plans(events) == [[1, 2]]
-    assert _fields(events, "bgp_join_step_complete") == []
+    names = ("original_pattern_index", "strategy", "pair_count")
+    went_back = [tuple(e[n] for n in names) for e in _fields(events, "bgp_over_budget")]
+    assert went_back == [(index, "keep_scan", None) for index in over]
+    completed = _fields(events, "bgp_join_step_complete")
+    assert {step["strategy"] for step in completed} <= {"keep_scan"}
+    names = ("original_pattern_index", "reordered_around", "output_rows")
+    assert [tuple(step[n] for n in names) for step in completed] == steps
+    assert _plans(events) == [rest]
 
 
 def test_an_over_budget_keep_scan_of_a_repeated_variable_streams(graph, monkeypatch, capsys):

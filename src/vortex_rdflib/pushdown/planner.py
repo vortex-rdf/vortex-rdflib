@@ -1,12 +1,14 @@
 """The incremental join planner of a BGP of several patterns
 (:func:`_join_incremental_bgp`): its patterns counted, seeded with the
 smallest, extended one connected pattern at a time by probes, a keep-scan
-or a hash join within the pair budget, a last step over it streamed
+or a hash join within the pair budget, or by a group of patterns joined with
+each other where none fits alone, a last step over the budget streamed
 (:mod:`.streaming`), and the patterns no step fits left to rdflib.
 """
 
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, field
+from typing import Any
 
 from rdflib.term import Variable
 
@@ -36,7 +38,7 @@ def _count_patterns(store, patterns, counts: dict) -> int:
     yet counted that shares a variable with it is left uncounted: joined
     after it, it is probed unless it is small,
     which a count capped at the decision's threshold settles at its join
-    step (:func:`_join_incremental_bgp`).
+    step (:func:`_count_for_step`).
 
     The patterns are counted one at a time, except the scans: enough of them
     (``SETTINGS.scan_batch_min``, ``SETTINGS.memory_scan_batch_min``) are counted last, in
@@ -70,23 +72,52 @@ def _count_patterns(store, patterns, counts: dict) -> int:
             continue
         if small.intersection(pat.varpos):
             continue
-        pat.estimate = matching._count_pattern(store, pat, counts)
-        if pat.estimate == 0:
+        count = matching._count_pattern(store, pat, counts)
+        pat.set_count(count)
+        if count == 0:
             return len(counts) - before
-        if pat.estimate <= SETTINGS.probe_fanout:
+        if count <= SETTINGS.probe_fanout:
             small.update(pat.varpos)
     rest = [pat for pat in scans if not small.intersection(pat.varpos)]
     if len({pat.n3 for pat in rest}) >= minimum:
         keys = list(dict.fromkeys(pat.n3 for pat in rest))
         counts.update(zip(keys, boundary.native(store).count_quads_many(keys), strict=True))
         for pat in rest:
-            pat.estimate = counts[pat.n3]
+            pat.set_count(counts[pat.n3])
     else:
         for pat in rest:
-            pat.estimate = matching._count_pattern(store, pat, counts)
+            pat.set_count(matching._count_pattern(store, pat, counts))
             if pat.estimate == 0:
                 return len(counts) - before
     return len(counts) - before
+
+
+@dataclass(slots=True)
+class _Plan:
+    """What the steps of a plan share (:func:`_solve`).
+
+    ``counts`` holds the planning counts made and ``memo`` the patterns
+    matched whole, so neither is made twice; ``stats`` is the BGP's.
+    ``tuples`` are the tuple conjuncts still pending, ``views`` the parsed
+    terms shared with the FILTER that pushed them, and ``applied`` those a
+    step has settled: every row passes them (``Relation.applied``).
+    ``counted`` names the variables an aggregate reads, where it only counts
+    the rows (:func:`_probe_count_step`). ``streams`` says the last step may
+    stream (tier 1): the relation of a group is held, to be joined. ``order``
+    lists the patterns joined so far, by index, and ``steps`` counts the
+    steps made, the seed's match the first."""
+
+    store: Any
+    stats: _BgpStats
+    counts: dict[tuple, int] = field(default_factory=dict)
+    memo: dict[tuple, tuple] = field(default_factory=dict)
+    tuples: tuple = ()
+    views: dict | None = None
+    counted: frozenset | None = None
+    streams: bool = True
+    applied: set[filters.Conjunct] = field(default_factory=set)
+    order: list[int | None] = field(default_factory=list)
+    steps: int = 0
 
 
 def _join_incremental_bgp(
@@ -98,63 +129,16 @@ def _join_incremental_bgp(
     triples=(),
     counted=None,
 ) -> Relation:
-    """Seed with the smallest pattern, then extend one connected pattern at
-    a time.
+    """A BGP of several patterns: seeded with the smallest and extended a
+    step at a time, no step over ``SETTINGS.pair_budget`` (:func:`_solve`).
 
-    The patterns are counted before anything is matched, in static rank
-    order up to the first zero — the scans together, in one concurrent
-    native batch, when there are enough of them (:func:`_count_patterns`) —
-    so a counted pattern that selects nothing ends the block before any
-    match. A pattern sharing a variable with one of at most ``SETTINGS.probe_fanout``
-    rows is left uncounted until its step, where it is counted only up to
-    ``running * SETTINGS.probe_fanout + 1`` rows: a count that reaches the cap is
-    large, and probes. The smallest counted pattern is matched and is the
-    seed. Each further step takes the smallest pattern sharing a variable
-    with the relation so far (the smallest of all for a cross product; an
-    uncounted pattern ranks last), or ahead of it one whose variables the
-    relation all binds (:func:`_next_pattern`). When the relation is more than
-    ``SETTINGS.probe_fanout`` times smaller than the pattern's count
-    (:attr:`Pattern.fanout`), the step joins the pattern per row of the
-    relation: it re-probes it natively per row (``_probe_join``) where each
-    probe is a point lookup (``OpenFile.point_lookup``), and where each would
-    scan the store it matches the pattern once, narrowed to the codes the
-    relation binds its shared variables to (a keep-scan, :func:`_keep_scan`).
-    Any other pattern is matched once. A matched pattern is hash-joined —
-    columnar while the shapes allow, as rows otherwise.
-    A pattern's native keep narrows it on whichever path it takes; its
-    deferred per-variable restrictions apply to the variables the relation
-    does not bind yet: a variable already bound was restricted by the
-    pattern that bound it, and the join keeps its rows to those codes.
-    Before a step, a tuple conjunct the relation binds all but one variable
-    of may become a restriction of the pattern binding that one
-    (:func:`_specialize_tuple_conjuncts`); where it narrows what the step
-    reads, the pattern is counted again and the step planned at those rows.
-
-    A step over ``SETTINGS.pair_budget`` — a step whose pairs, counted once its
-    two sides' product passes the budget, are more than the budget, a
-    keep-scan whose match passes the budget, or a probe step whose rows pass
-    a quarter of it — is traced as ``bgp_over_budget`` and is not built. A
-    probe step over its tally is planned again, as a keep-scan. When a step
-    over the budget is the last and shares a variable, it streams instead
-    (:func:`_streamed_step`): the relation
-    returned is its pieces, gathered as they are pulled. Such a step whose
-    pattern counts more rows than the budget and than the relation, or
-    whose keep-scan came back over the budget, streams without reading the
-    pattern whole: it reads it in chunks narrowed by its native keep
-    (:func:`_read_in_chunks`), which a pattern that needs its whole columns
-    cannot be (:func:`_chunkable`). A step works on a copy of its pattern
-    and keeps it only once it completes, so any other step over the budget
-    puts the pattern back as it was planned — its match, if it was read
-    whole, left in the memo — and the next step takes the first other
-    pattern sharing a variable with the relation that provably fits
-    (:func:`_fits`), which records the patterns it was reordered around;
-    those are tried again after it. Once none fits, the patterns left are
-    rdflib's to finish per row of the relation so far — the relation's
-    ``rest``, their ``triples`` (:func:`_finish_with_rdflib`) — where its
-    ``evalBGP`` evaluates them as the block would: the relation goes
-    straight to the emitter (``finishable``, which the caller grants only in
-    the active graph) and no FILTER conjunct was pushed into the patterns,
-    which it would not apply. Otherwise the block goes back to rdflib
+    The patterns no step fits are rdflib's to finish per row of the relation
+    so far — the relation's ``rest``, their ``triples``
+    (:func:`_finish_with_rdflib`) — where its ``evalBGP`` evaluates them as
+    the block would: the relation goes straight to the emitter
+    (``finishable``, which the caller grants only in the active graph) and
+    no FILTER conjunct was pushed into the patterns, which it would not
+    apply. Otherwise the block goes back to rdflib
     (``NotImplementedError``).
 
     Under an aggregate that reads only the variables ``counted`` names, a
@@ -162,13 +146,34 @@ def _join_incremental_bgp(
     to count its probes instead (:func:`_probe_count_step`): the relation
     returned then weighs its rows (``Relation.weights``).
     """
-    counts: dict[tuple, int] = {}
-    memo: dict[tuple, tuple] = {}
-    tuples, views = pushed.tuples, pushed.views
-    # The ids of the tuple conjuncts a completed step specialized: every row
-    # the BGP yields passes them (``Relation.applied``).
-    applied: set[filters.Conjunct] = set()
+    plan = _Plan(store, stats, tuples=pushed.tuples, views=pushed.views, counted=counted)
+    rel, left = _solve(plan, patterns)
+    if left:
+        if not finishable or pushed.per_var or pushed.tuples:
+            raise NotImplementedError
+        rel.rest = tuple(triples[patterns.index(pat)] for pat in left)
+    rest = [pat.index for pat in left]
+    _trace_plan_complete(len(patterns), plan.order + rest, stats, rest)
+    if plan.applied:
+        rel.applied = frozenset(plan.applied)
+    return rel
 
+
+def _solve(plan: _Plan, patterns: list[Pattern]) -> tuple[Relation, list[Pattern]]:
+    """The patterns joined with each other, and those left out because no
+    step fits them in ``SETTINGS.pair_budget``.
+
+    The patterns are counted before anything is matched, in static rank
+    order up to the first zero — the scans together, in one concurrent
+    native batch, when there are enough of them (:func:`_count_patterns`) —
+    so a counted pattern that selects nothing ends the plan before any
+    match. A pattern sharing a variable with one of at most ``SETTINGS.probe_fanout``
+    rows is left uncounted until its step, where it is counted only up to
+    ``running * SETTINGS.probe_fanout + 1`` rows: a count that reaches the cap is
+    large, and probes. The smallest counted pattern is the seed, and each
+    step (:func:`_step`) joins more of them to the relation so far, until all
+    are joined, the relation runs empty or no step fits.
+    """
     clock = trace.stopwatch()
     if any(pat.unsatisfiable for pat in patterns):
         # A literal bound into subject or predicate position, or a keep that
@@ -176,133 +181,234 @@ def _join_incremental_bgp(
         # range no term lies in): the block is empty whatever the other
         # patterns count.
         for pat in patterns:
-            pat.estimate = 0
+            pat.set_count(0)
     else:
-        stats.estimate_calls += _count_patterns(store, patterns, counts)
-    stats.native_ns += clock()
+        plan.stats.estimate_calls += _count_patterns(plan.store, patterns, plan.counts)
+    plan.stats.native_ns += clock()
     # A pattern left uncounted (next to a small one, or past a zero count)
     # ranks last.
-    remaining = sorted(patterns, key=lambda pat: (pat.size, matching._pattern_static_rank(pat)))
-    # An empty block still names every variable of the patterns.
-    if not remaining or remaining[0].estimate == 0:
-        schema: tuple = ()
-        for pat in patterns:
-            schema += tuple(v for v in pat.varpos if v not in schema)
-        _trace_plan_complete(len(patterns), [], None, stats, [])
-        return Relation.from_rows(schema, [])
+    left = sorted(patterns, key=lambda pat: (pat.size, matching._pattern_static_rank(pat)))
+    if left[0].estimate == 0:
+        return _no_rows((), patterns), []
+    rel = _after_step(plan, _seed(plan, left.pop(0)), left)
+    while left and rel.nrows:
+        step = _step(plan, rel, left)
+        if step is None:
+            return rel, left
+        rel, joined = step
+        left = [pat for pat in left if pat not in joined]
+        if rel.pieces is None:
+            rel = _after_step(plan, rel, left)
+    if left:
+        # The relation ran empty before these patterns were joined.
+        plan.order += [pat.index for pat in left]
+        rel = _no_rows(rel.schema, left)
+    return rel, []
 
-    seed = remaining.pop(0)
-    calls, native_ns = matching._match_resolved_pattern(store, seed, memo)
-    stats.initial_calls += calls
-    stats.native_ns += native_ns
-    # The relation so far: a columnar or row body, then — after a streamed
-    # last step — its pieces.
-    rel = matching.restricted(store, seed, (), stats)
-    order = [seed.index]
+
+def _no_rows(schema: tuple, patterns) -> Relation:
+    """An empty relation: it still names every variable, those of ``schema``
+    and those of the patterns, which no column carries."""
+    for pat in patterns:
+        schema += tuple(v for v in pat.varpos if v not in schema)
+    return Relation.from_rows(schema, [])
+
+
+def _seed(plan: _Plan, pat: Pattern) -> Relation:
+    """The relation a plan starts from: the match of ``pat``, restricted. It
+    works on a copy, as a step does (:func:`_join_pattern`)."""
+    seed = pat.copy()
+    calls, native_ns = matching._match_resolved_pattern(plan.store, seed, plan.memo)
+    plan.stats.initial_calls += calls
+    plan.stats.native_ns += native_ns
+    rel = matching.restricted(plan.store, seed, (), plan.stats)
     trace.event(
         "bgp_seed_complete",
-        original_pattern_index=order[0],
+        execution_index=plan.steps,
+        original_pattern_index=seed.index,
         cardinality_source="matched",
         estimated_rows=seed.estimate,
         matched_rows=seed.nrows,
         native_call_count=calls,
         native_match_ns=native_ns,
     )
-    rel, tuples = _after_step(store, rel, tuples, remaining, views)
-
-    execution_index = 1
-    # The patterns put back over the budget against the relation as it
-    # stands: until a step completes, the next one takes another that fits.
-    put_back: list[Pattern] = []
-    while remaining and rel.nrows:
-        running = rel.nrows
-        # One of the patterns sharing a variable with the relation — after a
-        # step over the budget, of the others that provably fit. With none
-        # sharing one, the first that an equality conjunct links to the
-        # relation (:func:`_equality_link`), else the first: a cross product.
-        # A pattern leaves ``remaining`` only once its step completes.
-        linked = [
-            pat
-            for pat in remaining
-            if pat not in put_back
-            and any(v in rel.schema for v in pat.varpos)
-            and (not put_back or _fits(rel, pat, memo))
-        ]
-        link = None
-        if linked:
-            pat = _next_pattern(store, rel, linked, counts, stats)
-        elif put_back:
-            break
-        else:
-            pat, link = _equality_link(store, rel, remaining, tuples)
-        # What the step joins the pattern to: the relation, which, over an
-        # equality link, binds the pattern's variable to the codes it binds
-        # the other to.
-        left = rel if link is None else relation._with_copy(rel, link.bound, link.var)
-        shared = [v for v in pat.varpos if v in left.schema]
-        elapsed = trace.stopwatch()
-        _count_for_step(store, pat, running, counts, stats)
-        # The step works on a copy and keeps it only once it completes: a
-        # step over the budget leaves the pattern as it was planned — unread,
-        # its keep and deferred restrictions its own — for a later step.
-        work = pat.copy()
-        specialized = _specialize_tuple_conjuncts(store, work, left, tuples) if tuples else ()
-        if work.nkeep is not pat.nkeep and (
-            work.unsatisfiable or matching._counts_keep(store, work)
-        ):
-            # A band narrowed what the step reads: planned at those rows.
-            count_at_step(store, work, running, counts, stats)
-        step = _JoinStep(execution_index, work, running, len(shared))
-        if link is not None:
-            step.equated = [str(link.bound), str(link.var)]
-        joined = None
-        for tier in _tiers(store, left, work, shared, len(remaining) == 1, counted):
-            joined = tier(store, left, work, memo, step, stats)
-            if joined is not None:
-                break
-        if joined is None:
-            # Over the budget every way it joins: left where it was planned,
-            # as it was — its match left in the memo, and the tuple
-            # conjuncts the step specialized onto its copy still pending.
-            put_back.append(pat)
-            continue
-        remaining.remove(pat)
-        rel = joined
-        # The step completed: the tuple conjuncts it specialized, and the
-        # equality it joined on, are applied.
-        done = list(specialized)
-        if link is not None:
-            done.append(link.conjunct)
-        if done:
-            applied.update(done)
-            tuples = tuple(c for c in tuples if c not in applied)
-        _trace_join_step(step, rel, put_back, elapsed())
-        put_back.clear()
-        order.append(pat.index)
-        if rel.pieces is not None:
-            break
-        rel, tuples = _after_step(store, rel, tuples, remaining, views)
-        execution_index += 1
-
-    if put_back:
-        # No pattern left fits. rdflib's evalBGP finishes them per row as the
-        # block would only where the rows go straight to the emitter and no
-        # FILTER conjunct was pushed into the patterns: it would not apply it.
-        if not finishable or pushed.per_var or pushed.tuples:
-            raise NotImplementedError
-        rel.rest = tuple(triples[pat.index] for pat in remaining)
-    elif remaining:
-        # The relation ran empty before these patterns were joined: the
-        # schema names their variables, which no column carries.
-        schema = rel.schema
-        for pat in remaining:
-            schema += tuple(v for v in pat.varpos if v not in schema)
-        rel = Relation.from_rows(schema, [])
-    rest = [pat.index for pat in remaining] if put_back else []
-    _trace_plan_complete(len(patterns), order + [pat.index for pat in remaining], seed, stats, rest)
-    if applied:
-        rel.applied = frozenset(applied)
+    plan.order.append(seed.index)
+    plan.steps += 1
     return rel
+
+
+def _step(plan: _Plan, rel: Relation, left: list[Pattern]) -> tuple[Relation, list[Pattern]] | None:
+    """The next step of a plan: the relation joined with one of the patterns
+    ``left``, or with a group of them, and the patterns joined; ``None``
+    where nothing fits in ``SETTINGS.pair_budget``.
+
+    A pattern whose step is over the budget (:func:`_join_pattern`) is put
+    back and the next one is tried (:func:`_candidates`): once that one has
+    dropped rows, the first may fit. Where no pattern fits alone, patterns
+    it shares other variables with may still drop most of its rows: each
+    group of them (:func:`_groups`) is joined on its own first
+    (:func:`_join_group`). The step that completes records the patterns it
+    was reordered around."""
+    put_back: list[Pattern] = []
+    for pat, link in _candidates(plan, rel, left):
+        streams = plan.streams and len(left) == 1
+        joined = _join_pattern(plan, rel, pat, link, put_back, streams)
+        if joined is not None:
+            return joined, [pat]
+        put_back.append(pat)
+    for group in _groups(rel, left, put_back):
+        streams = plan.streams and len(left) == len(group)
+        joined = _join_group(plan, rel, group, put_back, streams)
+        if joined is not None:
+            return joined, group
+    return None
+
+
+def _candidates(
+    plan: _Plan, rel: Relation, left: list[Pattern]
+) -> Iterator[tuple[Pattern, "_EqualityLink | None"]]:
+    """The patterns a step tries to join to the relation, in order: of those
+    sharing a variable with it the smallest, or ahead of it one whose
+    variables the relation all binds (:func:`_next_pattern`), an uncounted
+    pattern last. With none sharing one, the first that an equality conjunct
+    links to the relation, with that link (:func:`_equality_link`), else the
+    first: a cross product."""
+    linked = [pat for pat in left if any(v in rel.schema for v in pat.varpos)]
+    if not linked:
+        yield _equality_link(plan.store, rel, left, plan.tuples)
+    while linked:
+        pat = _next_pattern(plan, rel, linked)
+        linked.remove(pat)
+        yield pat, None
+
+
+def _join_pattern(
+    plan: _Plan, rel: Relation, pat: Pattern, link: "_EqualityLink | None", put_back, streams: bool
+) -> Relation | None:
+    """A step that joins one pattern to the relation; ``None`` where every
+    way passes ``SETTINGS.pair_budget``.
+
+    When the relation is more than ``SETTINGS.probe_fanout`` times smaller
+    than the pattern's count (:attr:`Pattern.fanout`), the step joins the
+    pattern per row of the relation: it re-probes it natively per row
+    (``_probe_join``) where each probe is a point lookup
+    (``OpenFile.point_lookup``), and where each would scan the store it
+    matches the pattern once, narrowed to the codes the relation binds its
+    shared variables to (a keep-scan, :func:`_keep_scan`). Any other pattern
+    is matched once. A matched pattern is hash-joined — columnar while the
+    shapes allow, as rows otherwise. A pattern's native keep narrows it on
+    whichever path it takes; its deferred per-variable restrictions apply to
+    the variables the relation does not bind yet: a variable already bound
+    was restricted by the pattern that bound it, and the join keeps its rows
+    to those codes. Before the join, a tuple conjunct the relation binds all
+    but one variable of may become a restriction of the pattern binding that
+    one (:func:`_specialize_tuple_conjuncts`); where it narrows what the step
+    reads, the pattern is counted again and the step planned at those rows.
+
+    A way is over the budget — its pairs, counted once the product of its
+    two sides passes the budget, are more than the budget, a keep-scan's
+    match passes it, or a probe step's rows pass a quarter of it — is traced
+    as ``bgp_over_budget`` and is not built. A probe step over its tally is
+    planned again, as a keep-scan. The BGP's last step (``streams``), where it
+    shares a variable, streams instead (:func:`_streamed_step`): the relation
+    returned is its pieces, gathered as they are pulled. Such a step whose pattern
+    counts more rows than the budget and than the relation, or whose
+    keep-scan came back over the budget, streams without reading the pattern
+    whole: it reads it in chunks narrowed by its native keep
+    (:func:`_read_in_chunks`), which a pattern that needs its whole columns
+    cannot be (:func:`_chunkable`).
+
+    The step works on a copy of its pattern, so one over the budget leaves
+    the pattern as it was planned — unread, its keep and deferred
+    restrictions its own, the tuple conjuncts specialized onto the copy
+    still pending — for a later step; its match, if it was read whole, stays
+    in the memo."""
+    store, stats, running = plan.store, plan.stats, rel.nrows
+    # What the step joins the pattern to: the relation, which, over an
+    # equality link, binds the pattern's variable to the codes it binds the
+    # other to.
+    left = rel if link is None else relation._with_copy(rel, link.bound, link.var)
+    shared = [v for v in pat.varpos if v in left.schema]
+    elapsed = trace.stopwatch()
+    _count_for_step(plan, pat, running)
+    work = pat.copy()
+    done = _specialize_tuple_conjuncts(store, work, left, plan.tuples) if plan.tuples else []
+    if work.nkeep is not pat.nkeep and (work.unsatisfiable or matching._counts_keep(store, work)):
+        # A band narrowed what the step reads: planned at those rows.
+        count_at_step(store, work, running, plan.counts, stats)
+    step = _JoinStep(plan.steps, work, running, len(shared))
+    if link is not None:
+        step.equated = [str(link.bound), str(link.var)]
+        done.append(link.conjunct)
+    for tier in _tiers(store, left, work, shared, streams, plan.counted):
+        joined = tier(store, left, work, plan.memo, step, stats)
+        if joined is not None:
+            break
+    else:
+        return None
+    if done:
+        # Every row the step made passes these.
+        plan.applied.update(done)
+        plan.tuples = tuple(c for c in plan.tuples if c not in plan.applied)
+    plan.order.append(pat.index)
+    plan.steps += 1
+    _trace_join_step(step, joined, put_back, elapsed())
+    return joined
+
+
+def _groups(rel: Relation, left: list[Pattern], put_back: list[Pattern]) -> Iterator[list[Pattern]]:
+    """The groups of several patterns that could join each other before the
+    relation: each of those ``put_back`` with every pattern of ``left`` it is
+    linked to, directly or through others, by variables the relation does not
+    bind. Patterns only the relation links would make their product."""
+    left = list(left)
+    for pat in put_back:
+        if pat not in left:
+            continue
+        group, linked = [], [pat]
+        while linked:
+            group += linked
+            left = [other for other in left if other not in linked]
+            new = {v for member in linked for v in member.varpos if v not in rel.schema}
+            linked = [other for other in left if not new.isdisjoint(other.varpos)]
+        if len(group) > 1:
+            yield group
+
+
+def _join_group(
+    plan: _Plan, rel: Relation, group: list[Pattern], put_back, streams: bool
+) -> Relation | None:
+    """A step that joins the patterns of ``group`` with each other, by a plan
+    of their own (:func:`_solve`), and the relation with what they make, on
+    every variable the two share; ``None`` where one or the other passes
+    ``SETTINGS.pair_budget``. The BGP's last step (``streams``), where it
+    shares a variable, streams instead (:func:`streaming._streamed_join`).
+
+    The group's plan shares the counts, the matches and the statistics. The
+    tuple conjuncts stay with the BGP's: pending, for a later step or for
+    the FILTER that pushed them."""
+    own = _Plan(plan.store, plan.stats, plan.counts, plan.memo, streams=False, steps=plan.steps)
+    right, left_out = _solve(own, group)
+    if left_out:
+        return None
+    elapsed = trace.stopwatch()
+    shared = sum(v in rel.schema for v in right.schema)
+    step = _JoinStep(own.steps, group[0], rel.nrows, shared)
+    step.group = own.order
+    step.match_rows = step.restricted_rows = right.nrows
+    sides = relation._columnar_sides(rel, right)
+    step.strategy = relation._hash_kind(*sides)
+    joined = _hash_join_step(*sides, step)
+    if joined is None:
+        if not streams or not shared:
+            return None
+        step.strategy, step.feed = "stream", "slices"
+        schema, pieces = streaming._streamed_join(*sides)
+        joined = Relation(schema, None, None, 0, pieces=pieces)
+    plan.order += own.order
+    plan.steps = own.steps + 1
+    _trace_join_step(step, joined, [pat for pat in put_back if pat not in group], elapsed())
+    return joined
 
 
 @dataclass(frozen=True, slots=True)
@@ -434,15 +540,15 @@ def _single_code(rel: Relation, index: int) -> int | None:
     return memoryview(distinct).cast("Q")[0] if len(distinct) == 1 else None
 
 
-def _after_step(store, rel: Relation, tuples, remaining, views) -> tuple[Relation, tuple]:
+def _after_step(plan: _Plan, rel: Relation, left: list[Pattern]) -> Relation:
     """What follows the seed and every completed step: the ablation's term
     round trip (``VORTEX_RDF_DECODE_EACH_STEP``,
     :func:`relation._decode_each_step`), then the mid-join prune
-    (:func:`_prune_early`). Returns the relation and the tuple conjuncts
-    still pending."""
+    (:func:`_prune_early`) by the tuple conjuncts still pending."""
     if SETTINGS.decode_each_step:
-        rel = relation._decode_each_step(store, rel)
-    return _prune_early(store, rel, tuples, remaining, views)
+        rel = relation._decode_each_step(plan.store, rel)
+    rel, plan.tuples = _prune_early(plan.store, rel, plan.tuples, left, plan.views)
+    return rel
 
 
 def _prune_early(store, rel: Relation, pending, remaining, views) -> tuple[Relation, tuple]:
@@ -507,38 +613,7 @@ def _prune_early(store, rel: Relation, pending, remaining, views) -> tuple[Relat
     return Relation.from_rows(rel.schema, kept), tuple(waiting)
 
 
-def _fits(rel: Relation, pat: Pattern, memo: dict) -> bool:
-    """Whether joining ``pat`` into the relation — a columnar or row body —
-    provably stays within ``SETTINGS.pair_budget``, from what is held
-    already: no pattern is counted or matched here.
-
-    It does when the relation's rows times the pattern's count fit, a count
-    that did not stop at a cap: a capped count is a lower bound and proves
-    nothing, while one that leaves out the pattern's keep bounds its match
-    from above. It does too when the step would hash-join the pattern, its
-    match is in ``memo``, and the pairs ``join_count`` counts between that
-    match and the relation on their first shared variable fit: the step
-    makes no more, its restrictions and any other shared variable only
-    narrowing them. A pattern the step would probe qualifies only through
-    the product, and one the step has yet to count not at all.
-    """
-    estimate = pat.estimate
-    if estimate is None:
-        return False
-    running = rel.nrows
-    if not pat.estimate_capped and running * estimate <= SETTINGS.pair_budget:
-        return True
-    if running * pat.fanout < estimate:
-        return False
-    match = memo.get(matching._pattern_key(pat))
-    if match is None:
-        return False
-    var = next(v for v in pat.varpos if v in rel.schema)
-    key = rel.native_column(rel.schema.index(var))
-    return key.join_count(match[pat.varpos[var][0]]) <= SETTINGS.pair_budget
-
-
-def _next_pattern(store, rel: Relation, linked, counts: dict, stats: _BgpStats) -> Pattern:
+def _next_pattern(plan: _Plan, rel: Relation, linked: list[Pattern]) -> Pattern:
     """Which of the patterns ``linked`` to the relation by a variable, the
     smallest first, the next step joins: the smallest, or ahead of it the
     first whose variables the relation all binds, once reading that one costs
@@ -554,28 +629,28 @@ def _next_pattern(store, rel: Relation, linked, counts: dict, stats: _BgpStats) 
         return first
     later = [pat for pat in later if all(v in rel.schema for v in pat.varpos)]
     if later:
-        cost = _rows_read(store, first, running, counts, stats) + running
+        cost = _rows_read(plan, first, running) + running
         for pat in later:
-            if _rows_read(store, pat, running, counts, stats) <= cost:
+            if _rows_read(plan, pat, running) <= cost:
                 return pat
     return first
 
 
-def _rows_read(store, pat: Pattern, running: int, counts: dict, stats: _BgpStats) -> float:
+def _rows_read(plan: _Plan, pat: Pattern, running: int) -> float:
     """What a step that joins ``pat`` to ``running`` rows reads, in rows: the
     pattern whole (:attr:`Pattern.size`), or a probe a row, each at the cost
     of ``SETTINGS.probe_fanout`` rows, whichever is less (:func:`step_rule`)."""
-    _count_for_step(store, pat, running, counts, stats)
+    _count_for_step(plan, pat, running)
     return min(pat.size, running * SETTINGS.probe_fanout)
 
 
-def _count_for_step(store, pat: Pattern, running: int, counts: dict, stats: _BgpStats) -> None:
+def _count_for_step(plan: _Plan, pat: Pattern, running: int) -> None:
     """Count ``pat`` as far as a step that joins it to ``running`` rows needs
     (:func:`count_at_step`), where its count does not say as much: the plan
     left it uncounted, next to a pattern of at most ``SETTINGS.probe_fanout``
     rows, or the count stopped short, made for fewer rows than these."""
     if pat.estimate is None or (pat.estimate_capped and pat.estimate <= running * pat.fanout):
-        count_at_step(store, pat, running, counts, stats)
+        count_at_step(plan.store, pat, running, plan.counts, plan.stats)
 
 
 def count_at_step(
@@ -586,12 +661,12 @@ def count_at_step(
     conjunct narrowed, or a block's one-pattern side — only as far as the
     probe-or-match decision (:func:`step_rule`) needs: up to ``running *
     pat.fanout + 1``, an answer at that cap a lower bound
-    (:attr:`Pattern.estimate_capped`, :func:`_fits`). The count is the
-    pattern's, kept whether or not the step completes, and is booked on
-    ``stats`` when given."""
+    (:attr:`Pattern.estimate_capped`). The count is the pattern's, kept
+    whether or not the step completes, and is booked on ``stats`` when
+    given."""
     clock = trace.stopwatch()
-    pat.estimate_limit = running * pat.fanout + 1
-    pat.estimate = matching._count_pattern(store, pat, counts, limit=pat.estimate_limit)
+    limit = running * pat.fanout + 1
+    pat.set_count(matching._count_pattern(store, pat, counts, limit=limit), limit)
     if stats is not None:
         stats.native_ns += clock()
         stats.estimate_calls += 1

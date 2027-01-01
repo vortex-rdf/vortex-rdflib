@@ -35,11 +35,12 @@ What runs in code space:
   so a consumer that reads the rows as they come holds one piece of the join
   at a time, besides the grouped side and, unless it is a pattern fed in
   chunks, the fed side; a consumer that holds rows drains the pieces into
-  rows first. Any other step is put back and a pattern that provably fits
-  joins first (tier 2); when none does, rdflib finishes the patterns left per
-  row of the relation so far (tier 3) where the relation goes straight to the
-  emitter, and elsewhere the node goes back to rdflib, which offers the BGP
-  below it alone, where tier 3 applies;
+  rows first. Any other step is put back and another pattern that fits
+  joins first, or a group of patterns joined with each other (tier 2); when
+  none does, rdflib finishes the patterns left per row of the relation so far
+  (tier 3) where the relation goes straight to the emitter, and elsewhere the
+  node goes back to rdflib, which offers the BGP below it alone, where tier 3
+  applies;
 - a ``Filter`` over a block is split into conjuncts (:mod:`vortex_rdflib.filters`):
   those over one variable that the order of the term codes settles — a kind
   test, an IRI equality (``=``, ``sameTerm``, ``IN``), a comparison with a

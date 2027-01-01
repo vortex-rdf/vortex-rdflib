@@ -93,7 +93,8 @@ def test_what_a_pattern_that_only_drops_rows_may_cost(running, binds, tests, fir
         "tests": Pattern((None, "q", None, None), {X: [0], Y: [2]}, estimate=tests),
     }
     linked = [patterns["binds"], patterns["tests"]]
-    chosen = pd.planner._next_pattern(None, rel, linked, {}, pd.tracing._BgpStats())
+    plan = pd.planner._Plan(None, pd.tracing._BgpStats())
+    chosen = pd.planner._next_pattern(plan, rel, linked)
     assert chosen is patterns[first]
 
 

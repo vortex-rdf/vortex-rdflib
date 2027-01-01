@@ -17,11 +17,11 @@ CHAIN = _PREFIX + 'SELECT ?s ?k ?z WHERE { ?s :anchor "yes" . ?s :r ?k . ?k :t ?
 #: `c0` has nine keys, each referenced by one subject.
 FAN = _PREFIX + "SELECT ?k ?f WHERE { :c0 :has ?k . ?f :ref ?k }"
 #: The star's seed joined on `?s` and `?x` at once: its ten rows against the
-#: 20 `pq` rows, counted on `?s`, the first shared variable, as 20 pairs.
+#: 20 `pq` rows make 20 pairs on `?s` and ten on `?x`.
 TWIN = _PREFIX + "SELECT ?s ?x WHERE { ?s :p ?x . ?s :pq ?x }"
 #: The chain's anchor probed into its two keys, then `?k :owner ?s` (170
 #: rows, more than `r`'s 122, so joined after it) on both shared variables:
-#: ten `owner` rows per key, counted on `?k` as 20 pairs.
+#: ten `owner` rows per key make 20 pairs on `?k`, the fewest.
 LOOP = _PREFIX + 'SELECT ?s ?k WHERE { ?s :anchor "yes" . ?s :r ?k . ?k :owner ?s }'
 #: Patterns that share no variable: the three `u` rows by the ten `p` rows, a
 #: product of 30.
