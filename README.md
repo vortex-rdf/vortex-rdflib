@@ -411,6 +411,28 @@ python -m bench.bsbm.compare bench/bsbm-data/baseline.json bench/bsbm-data/run.j
 - `bench.bsbm.record_native` and `bench.bsbm.replay_native` record a stream's
   native calls and replay them against another vortex-rdf build.
 
+### The same question, asked another way
+
+A rule found by profiling one benchmark can fit that benchmark's data, or the
+way its queries are written. `bench/generic` looks for such rules on seven
+generated graphs that resemble neither BSBM nor WatDiv, in three ways:
+
+```bash
+# 81 questions, each asked in several forms that mean the same: how far apart are their times?
+python -m bench.generic.run wiki 60
+python -m bench.generic.run wiki 60 --first 10 --only labels   # does a LIMIT stop each form early?
+# random patterns with the answers Oxigraph gives, for any engine to check against
+python -m bench.generic.patterns 1 2000 patterns.jsonl
+# the graphs and the questions as files, for another engine
+python -m bench.generic.graphs wiki 60 wiki.nt
+python -m bench.generic.questions questions.json
+```
+
+The graphs are `wiki`, `uni`, `docs`, `sensors`, `prov` (named graphs),
+`thesaurus` and `roads`; scale 1 is 10,000 to 15,000 statements and scale 60
+600,000 to 850,000. All forms of a question have the same answer, so `run`
+fails when two of them differ.
+
 ### Performance gate
 
 `scripts/perf-gate.sh BASE [HEAD]` compares two vortex-rdflib versions on one

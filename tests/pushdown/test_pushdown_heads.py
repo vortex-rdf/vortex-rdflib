@@ -280,6 +280,26 @@ def test_distinct_decodes_only_the_survivors(tmp_path):
     assert counting.decoded == 7
 
 
+@pytest.mark.parametrize(
+    ("body", "rows"),
+    [
+        ("?s <http://ex.org/name> ?o", 1),
+        ("?s <http://ex.org/nothing> ?o", 0),
+        ("?s <http://ex.org/name> ?o FILTER(?o != ?s)", 1),
+        ("?s <http://ex.org/knows> ?k . ?k <http://ex.org/name> ?o", 1),
+    ],
+)
+def test_distinct_of_a_variable_nothing_binds_is_one_empty_solution(graph, body, rows):
+    """Every row projects to the solution that binds nothing, which DISTINCT
+    answers once, and not at all where there is no row."""
+    sparql = f"SELECT DISTINCT ?nothing WHERE {{ {body} }}"
+    register_sparql_pushdown()
+    # Iterating a result skips its empty solutions; ``bindings`` keeps them.
+    assert [dict(solution) for solution in graph.query(sparql).bindings] == [{}] * rows
+    nested = f"SELECT ?nothing (COUNT(*) AS ?n) WHERE {{ {{ {sparql} }} }} GROUP BY ?nothing"
+    assert run(graph, nested) == [(None, Literal(1))] * rows
+
+
 def test_order_by_is_a_rank_sort_in_code_space(graph, monkeypatch):
     ordered = []
     original = pd.head._order_rows

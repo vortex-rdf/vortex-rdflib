@@ -445,7 +445,10 @@ def _eval_distinct(ctx, store, rel: Relation, head: _Head):
 
 def _code_distinct(rel: Relation, idx: list) -> Iterator[tuple]:
     """The relation's rows projected to ``idx``, one per distinct code
-    tuple, in first-seen order."""
+    tuple, in first-seen order. At no column each row is the empty tuple, so
+    the first is the only one."""
+    if not idx:
+        return (() for _ in islice(relation._code_rows(rel), 1))
     if rel.cols is not None and not rel.preds:
         if len(idx) == 1:
             # The native kernel keeps first-seen order, as dict.fromkeys did.
