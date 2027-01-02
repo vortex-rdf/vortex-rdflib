@@ -19,8 +19,8 @@ from rdflib.plugins.sparql.sparql import FrozenBindings, SPARQLError
 from rdflib.term import Literal, URIRef
 
 from .. import filters, query_scope
-from ..filters import compiler, exprs, values
-from ..filters.values import ERROR, UNKNOWN
+from ..filters import compiler, exprs, numeric
+from ..filters.errors import ERROR, UNKNOWN
 from ..nodes import field
 from ..settings import SETTINGS
 from ..terms import TermView, view_of
@@ -100,7 +100,7 @@ def outcome(value) -> Any:
     or the value is no number."""
     if value is ERROR:
         return None
-    if value is UNKNOWN or values.numeric_operand(value) is None:
+    if value is UNKNOWN or numeric.numeric_operand(value) is None:
         return UNKNOWN
     return value
 

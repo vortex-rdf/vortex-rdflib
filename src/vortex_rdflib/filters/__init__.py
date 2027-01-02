@@ -60,9 +60,9 @@ from .. import nodes
 from ..code_columns import code_column
 from ..settings import SETTINGS
 from ..terms import BLANK, IRI, LITERAL, TermView, parse_spelling, view_of
-from . import columns, compiler, exprs, native, values  # noqa: F401 - filters.values is public
+from . import columns, compiler, exprs, native, numeric, values  # noqa: F401 - filters.values is public
+from .errors import ERROR, UNKNOWN
 from .native import FilterCodes, IriIn, IriNotIn, Kinds
-from .values import ERROR, UNKNOWN
 
 
 @dataclass(slots=True, eq=False)
@@ -505,7 +505,7 @@ def tuple_predicate(
 
 
 #: The relational operators over two numbers of one kind
-#: (:data:`.values.BINARY_RANKS`), which Python compares as SPARQL compares
+#: (:data:`.numeric.BINARY_RANKS`), which Python compares as SPARQL compares
 #: them once promoted: NaN is less than, equal to and greater than nothing.
 _ORDER = {
     "=": operator.eq,
@@ -566,7 +566,7 @@ def _decided_rows(store, conjuncts: list, index: int, rows: list, views: dict) -
 
 #: What the operand of a comparison is in a row (:func:`_operand_numbers`):
 #: no number, an integer or a decimal, or a float or a double
-#: (:data:`.values.BINARY_RANKS`).
+#: (:data:`.numeric.BINARY_RANKS`).
 _NO_NUMBER, _EXACT, _BINARY = range(3)
 #: A validity byte, 0 or 1, as the kind of a binary number.
 _BINARY_WHERE_VALID = bytes.maketrans(b"\1", bytes([_BINARY]))
@@ -577,7 +577,7 @@ def _compared_rows(store, conjunct: Conjunct, positions: list, rows: list, views
     holds for, decided a column at a time. A row whose two operands are
     numbers of one kind, integers and decimals or floats and doubles, is
     decided by comparing their values, which promotion within a kind leaves
-    as they are (:data:`.values.BINARY_RANKS`); where every row's are, by
+    as they are (:data:`.numeric.BINARY_RANKS`); where every row's are, by
     that comparison alone, with no step per row. The conjunct's predicate
     decides every other row: one whose operand is no number, an error or
     unbound, and an integer or a decimal against a float or a double, which
@@ -603,7 +603,7 @@ def _operand_numbers(
     store, operand: compiler.Operand, codes: list, views: dict
 ) -> tuple[list, bytes]:
     """The number of ``operand`` in each row of a column of codes (the value
-    :func:`.values.numeric_operand` reads, ``None`` where it is no number),
+    :func:`.numeric.numeric_operand` reads, ``None`` where it is no number),
     and a byte a row, its kind: :data:`_EXACT` for an integer or a decimal,
     :data:`_BINARY` for a float or a double, :data:`_NO_NUMBER`.
 
@@ -622,7 +622,7 @@ def _operand_numbers(
         of_rows = alike * len(codes) if len(alike) == 1 else bytes(map(kinds.__getitem__, codes))
         return list(map(numbers.__getitem__, codes)), of_rows
     held, of_rows = found.to_list(), bytes(found.valid)
-    if found.rank in values.BINARY_RANKS:
+    if found.rank in numeric.BINARY_RANKS:
         of_rows = of_rows.translate(_BINARY_WHERE_VALID)
     if _NO_NUMBER not in of_rows:
         return held, of_rows
@@ -659,10 +659,10 @@ def _term_numbers(store, operand: compiler.Operand, codes: set, views: dict) -> 
         term = term_at(code)
         if term is ERROR or term is UNKNOWN:
             continue
-        number = values.numeric_operand(term)
+        number = numeric.numeric_operand(term)
         if number is not None:
             rank, numbers[code] = number
-            kinds[code] = _BINARY if rank in values.BINARY_RANKS else _EXACT
+            kinds[code] = _BINARY if rank in numeric.BINARY_RANKS else _EXACT
     return numbers, kinds
 
 

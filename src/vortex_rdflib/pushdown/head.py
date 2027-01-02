@@ -14,7 +14,7 @@ from rdflib.plugins.sparql.evalutils import _val
 from rdflib.term import Variable
 
 from .. import boundary, filters, trace
-from ..filters import values
+from ..filters import numeric
 from ..nodes import field, term_class
 from ..terms import BLANK, IRI, TermView, view_of
 from . import algebra, blocks, computed, matching, relation, solutions
@@ -399,7 +399,7 @@ def _rank_results(results: dict) -> dict:
         if found is None:
             ranks[key] = -1
             continue
-        operand = values.numeric_operand(found if isinstance(found, TermView) else view_of(found))
+        operand = numeric.numeric_operand(found if isinstance(found, TermView) else view_of(found))
         if operand is None or operand[1] != operand[1]:
             break
         numbers.append((operand[1], key))

@@ -14,7 +14,7 @@ from rdflib.plugins.sparql.evaluate import evalPart
 from rdflib.term import BNode, URIRef
 
 from .. import boundary, filters, query_scope, trace
-from ..filters import values
+from ..filters import numeric
 from ..nodes import var_like
 from ..settings import SETTINGS
 from ..terms import BLANK, IRI, canonical_spelling, unparseable_iri
@@ -242,17 +242,17 @@ def _constant_codes(store, terms: list) -> list:
 
 
 def _number_codes(store, numbers: list) -> list:
-    """The codes of computed numbers (``filters.values.number_term``), as
+    """The codes of computed numbers (``filters.numeric.number_term``), as
     :func:`_constant_codes` gives the literals rdflib makes of them, without
     making the literals the dictionary lacks (vortex-rdflib#111). One
     ``encode_many`` looks up every number's spelling, its literal's
-    (``values.written_spelling``); a number it misses gets the negative code
+    (``numeric.written_spelling``); a number it misses gets the negative code
     its literal would get, with the literal's term view
     (``store._number_code``)."""
     if not numbers:
         return []
-    written = [values.written_number(number) for number in numbers]
-    found = boundary.codes_of(store, [values.written_spelling(view) for view in written])
+    written = [numeric.written_number(number) for number in numbers]
+    found = boundary.codes_of(store, [numeric.written_spelling(view) for view in written])
     return [
         store._number_code(view) if code is None else code
         for view, code in zip(written, found, strict=True)

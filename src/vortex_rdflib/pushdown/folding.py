@@ -17,7 +17,8 @@ from vortex_rdf import GroupFold, U64Column
 
 from .. import filters, nodes
 from ..code_columns import column_codes
-from ..filters import columns, compiler, exprs, values
+from ..filters import columns, compiler, exprs, numeric
+from ..filters.errors import ERROR, UNKNOWN
 from ..settings import SETTINGS
 from ..terms import TermView, view_of
 from .partition import Partition
@@ -40,7 +41,7 @@ class _Fold:
 
     A row's value is its term, an error where the variable is unbound (the
     expression's value, which may be a term, for an expression). ``SUM`` is
-    op:numeric-add over the values (:func:`~vortex_rdflib.filters.values.numeric_sum`),
+    op:numeric-add over the values (:func:`~vortex_rdflib.filters.numeric.numeric_sum`),
     an error when one is an error or not a number; ``AVG`` that sum divided
     by the count of values that are not errors, ``0`` when there are none;
     ``MIN`` and ``MAX`` the least and greatest number, the first in row
@@ -175,7 +176,7 @@ def _fold_numbers(store, fold: _Fold, groups: Partition, column: U64Column) -> d
     if fold.read is None or (summed and fold.distinct and fold.value is not None):
         return {}
     numbers = columns.column_numbers(store._opened().codes, fold.read, column)
-    if numbers is None or (summed and numbers.rank == values.DECIMAL_RANK):
+    if numbers is None or (summed and numbers.rank == numeric.DECIMAL_RANK):
         return {}
     found = numbers.fold(groups.row_groups(), groups.size)
     if summed:
@@ -186,7 +187,7 @@ def _fold_numbers(store, fold: _Fold, groups: Partition, column: U64Column) -> d
     if fold.value is None:
         terms = _terms_at(store, column_codes(column.take(list(rows.values()))))
     else:
-        terms = [values.number_term((numbers.rank, n)) for n in numbers.at(rows.values())]
+        terms = [numeric.number_term((numbers.rank, n)) for n in numbers.at(rows.values())]
     return dict(zip(rows, terms, strict=True))
 
 
@@ -207,8 +208,8 @@ def _native_sums(fold: _Fold, rank: int, found: GroupFold) -> dict:
     for group, (number, count, nulls, wrapped) in enumerate(groups):
         if not nulls and not wrapped:
             total = (rank, number)
-            answer[group] = values.number_term(
-                values.numeric_average(total, count) if average else total
+            answer[group] = numeric.number_term(
+                numeric.numeric_average(total, count) if average else total
             )
     return answer
 
@@ -258,7 +259,7 @@ def _arguments(ctx, store, fold: _Fold, codes: set) -> tuple[dict, dict]:
     numbers alone: those a value column of the dictionary holds are read
     there, no term decoded (``columns.numbers_by_code``), and ``results``
     lacks their codes."""
-    table: dict = {None: values.ERROR}
+    table: dict = {None: ERROR}
     results: dict = {}
     if fold.value is None:
         for code, view in _views(store, [c for c in codes if c is not None]).items():
@@ -273,9 +274,9 @@ def _arguments(ctx, store, fold: _Fold, codes: set) -> tuple[dict, dict]:
     unknown = []
     for code in codes:
         value = computed[code]
-        if value is values.UNKNOWN:
+        if value is UNKNOWN:
             unknown.append(code)
-        elif value is not values.ERROR:
+        elif value is not ERROR:
             results[code] = value
     if unknown:
         terms = _terms(store, [c for c in unknown if c is not None])
@@ -288,7 +289,7 @@ def _arguments(ctx, store, fold: _Fold, codes: set) -> tuple[dict, dict]:
     for code in codes:
         result = results.get(code)
         if result is None:
-            table[code] = values.ERROR
+            table[code] = ERROR
         else:
             table[code] = _number(result if isinstance(result, TermView) else view_of(result))
     return table, results
@@ -297,7 +298,7 @@ def _arguments(ctx, store, fold: _Fold, codes: set) -> tuple[dict, dict]:
 def _number(view) -> Any:
     """A term view as a fold reads it: the number it is, else
     :data:`_NOT_NUMBER`."""
-    operand = values.numeric_operand(view)
+    operand = numeric.numeric_operand(view)
     return _NOT_NUMBER if operand is None else operand
 
 
@@ -339,7 +340,7 @@ def _distinct_keys(seq: list, fold: _Fold, results: dict) -> list:
     for code in seq:
         result = results.get(code)
         if result is None:
-            keys.append(values.ERROR)
+            keys.append(ERROR)
             continue
         if not isinstance(result, TermView):
             result = view_of(result)
@@ -349,17 +350,17 @@ def _distinct_keys(seq: list, fold: _Fold, results: dict) -> list:
 
 def _sum(entries: list, average: bool) -> TermView | Literal | None:
     """SUM, or AVG, of a group's values (:class:`_Fold`): the number's term
-    view (``values.number_term``), whose literal is made only for a
+    view (``numeric.number_term``), whose literal is made only for a
     solution (vortex-rdflib#111), or ``None`` for an error."""
-    terms = [entry for entry in entries if entry is not values.ERROR]
+    terms = [entry for entry in entries if entry is not ERROR]
     if average and not terms:
         return _ZERO
     if len(terms) < len(entries) or any(type(entry) is not tuple for entry in terms):
         return None
-    total = values.numeric_sum(terms)
+    total = numeric.numeric_sum(terms)
     if average:
-        total = values.numeric_average(total, len(terms))
-    return values.number_term(total)
+        total = numeric.numeric_average(total, len(terms))
+    return numeric.number_term(total)
 
 
 def _extremum(seq: list, table: dict, fold: _Fold):
@@ -381,7 +382,7 @@ def _extremum(seq: list, table: dict, fold: _Fold):
                 best, best_value = code, value
         elif not expression:
             return _NOT_NUMBER
-        elif entry is values.ERROR:
+        elif entry is ERROR:
             return _NONE
         else:
             numbers = False

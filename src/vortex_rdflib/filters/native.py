@@ -65,8 +65,10 @@ from ..terms import (
     unparseable_iri,
     view_of,
 )
-from . import values
-from .values import NUMERIC_TYPES, RDF_NIL, XSD_DATE, XSD_DATETIME
+from . import regex, values
+from .dates import XSD_DATE, XSD_DATETIME
+from .numeric import NUMERIC_TYPES
+from .values import RDF_NIL
 
 
 class FilterCodes(NamedTuple):
@@ -377,15 +379,15 @@ def _string_function_shape(expr, var, consts) -> FilterCodes | None:
 
 def _regex_shape(expr, var, consts) -> FilterCodes | None:
     """REGEX of ``var``'s text with a pattern and flags read once, as the
-    fast route reads them (:func:`values.regex_spec`). A pattern or flags
+    fast route reads them (:func:`regex.regex_spec`). A pattern or flags
     every call errs on, a pattern only rdflib can compile, and XPath's ``x``
     and ``q``, which vortex-rdf does not read, stay with the Python
     routes."""
     text = _text_shape(field(expr, "text"), var)
     if text is None:
         return None
-    spec = values.regex_spec(expr, consts)
-    if not isinstance(spec, values.RegexSpec) or "x" in spec.flags or "q" in spec.flags:
+    spec = regex.regex_spec(expr, consts)
+    if not isinstance(spec, regex.RegexSpec) or "x" in spec.flags or "q" in spec.flags:
         return None
     case, as_str = text
     return FilterCodes("regex", spec.pattern, flags=spec.flags, case=case, as_str=as_str)

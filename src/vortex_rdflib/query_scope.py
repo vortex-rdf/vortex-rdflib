@@ -36,7 +36,7 @@ class ForeignTerms(dict):
     which stands for a term the dictionary lacks. A computed number given
     its code by its value (``store._number_code``) keeps, in ``views``, the
     term view of the literal rdflib makes of it
-    (``filters.values.written_number``), which a FILTER reads; that literal
+    (``filters.numeric.written_number``), which a FILTER reads; that literal
     is made the first time something reads the code's term, and only then
     (vortex-rdflib#111)."""
 

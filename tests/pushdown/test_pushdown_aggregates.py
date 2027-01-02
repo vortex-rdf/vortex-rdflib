@@ -26,7 +26,7 @@ from tests.support import (
 )
 
 from vortex_rdflib import VortexRdflibStore, filters, register_sparql_pushdown
-from vortex_rdflib.filters import values
+from vortex_rdflib.filters import numeric
 from vortex_rdflib.pushdown import relation
 from vortex_rdflib.settings import SETTINGS
 
@@ -703,7 +703,7 @@ def test_a_columnar_group_folds_its_rows_in_order(tmp_path, capsys, monkeypatch)
     assert taken
     expected = {group: (held[0], firsts[group]) for group, held in sums.items()}
     # A float's shortest spelling reads back as that float at single precision.
-    found = {group: (values._single(float(total)), first) for group, total, first in rows}
+    found = {group: (numeric._single(float(total)), first) for group, total, first in rows}
     assert found == expected
 
 
@@ -722,9 +722,9 @@ def test_bi_q8_decodes_no_price(tmp_path, monkeypatch):
     counting = counting_term_dict(graph)
     register_sparql_pushdown()
     parsed: list = []
-    original = values._parsed_number
+    original = numeric.parsed_number
     monkeypatch.setattr(
-        values, "_parsed_number", lambda dt, lex: parsed.append(lex) or original(dt, lex)
+        numeric, "parsed_number", lambda dt, lex: parsed.append(lex) or original(dt, lex)
     )
     rows = run(graph, PREFIXES + _BSBM_Q8)
     assert counting.decoded == len(rows) == 7
@@ -804,9 +804,9 @@ def test_an_average_only_a_filter_reads_is_kept_as_its_number(tmp_path, monkeypa
     register_sparql_pushdown()
     averages = {str(avg) for _, avg in run(graph, PREFIXES + _BSBM_AVERAGE)}
     parsed: list = []
-    original = values._parsed_number
+    original = numeric.parsed_number
     monkeypatch.setattr(
-        values, "_parsed_number", lambda dt, lex: parsed.append(lex) or original(dt, lex)
+        numeric, "parsed_number", lambda dt, lex: parsed.append(lex) or original(dt, lex)
     )
     with _floats_made(monkeypatch) as made:
         rows = run(graph, PREFIXES + _BSBM_Q8)
@@ -832,9 +832,9 @@ def test_a_having_reads_its_averages_as_numbers(tmp_path, monkeypatch):
     register_sparql_pushdown()
     averages = {str(avg) for _, avg in run(graph, PREFIXES + _BSBM_AVERAGE)}
     parsed: list = []
-    original = values._parsed_number
+    original = numeric.parsed_number
     monkeypatch.setattr(
-        values, "_parsed_number", lambda dt, lex: parsed.append(lex) or original(dt, lex)
+        numeric, "parsed_number", lambda dt, lex: parsed.append(lex) or original(dt, lex)
     )
     with _floats_made(monkeypatch) as made:
         rows = run(graph, PREFIXES + sparql)

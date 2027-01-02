@@ -7,7 +7,7 @@ from rdflib.term import BNode, Literal, Node, URIRef
 from vortex_rdf import VortexRdfStore
 
 from . import boundary, query_scope, settings, union
-from .filters.values import RESULT_TYPES
+from .filters.numeric import RESULT_TYPES
 from .open_file import DEFAULT_GRAPH, Codes, OpenFile, UnionFacts
 from .pushdown import register_sparql_pushdown
 from .query_scope import QueryTerms
@@ -47,7 +47,7 @@ def _string_chunks(native: boundary.NativeHandle, pattern: tuple, columns: tuple
 
 def _number_key(term: Node) -> tuple[str, str] | None:
     """A literal's lexical form and datatype where it is typed as a computed
-    number can be (``filters.values.RESULT_TYPES``): the key of its negative
+    number can be (``filters.numeric.RESULT_TYPES``): the key of its negative
     code (``QueryTerms.foreign_numbers``); ``None`` for any other term."""
     if isinstance(term, Literal):
         datatype = term.datatype
@@ -629,7 +629,7 @@ class VortexRdflibStore(Store):
         """The negative code standing, for the rest of the query, for the
         literal rdflib makes of a computed number the dictionary lacks:
         ``view`` is that literal's term view
-        (``filters.values.written_number``), and the code the one
+        (``filters.numeric.written_number``), and the code the one
         :meth:`_foreign_code` gives the literal. The view stays with the code
         (``ForeignTerms.views``): a FILTER reads the number from it, and the
         literal is made only once a solution holds it (vortex-rdflib#111)."""

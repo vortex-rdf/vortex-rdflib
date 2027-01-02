@@ -40,7 +40,11 @@ feature, and where in the code each step happens.
 | &nbsp;&nbsp;[`solutions.py`](../src/vortex_rdflib/pushdown/solutions.py) | turning rows into rdflib solutions; |
 | [`filters/`](../src/vortex_rdflib/filters/__init__.py) | `FILTER` expressions: splitting them into conjuncts and evaluating each, over the modules: |
 | &nbsp;&nbsp;[`exprs.py`](../src/vortex_rdflib/filters/exprs.py) | walking expression trees: their variables, MINUS and EXISTS, the `&&` chain; |
-| &nbsp;&nbsp;[`values.py`](../src/vortex_rdflib/filters/values.py) | SPARQL 1.1's value semantics over parsed spellings: numbers and their arithmetic, equality, order, truth, `REGEX`; |
+| &nbsp;&nbsp;[`values.py`](../src/vortex_rdflib/filters/values.py) | SPARQL 1.1's value semantics over parsed spellings: value spaces, equality, order, truth and the casts; |
+| &nbsp;&nbsp;[`numeric.py`](../src/vortex_rdflib/filters/numeric.py) | numbers: their lexical forms, promotion, arithmetic, sums and averages; |
+| &nbsp;&nbsp;[`dates.py`](../src/vortex_rdflib/filters/dates.py) | dateTimes and dates: their lexical forms and XML Schema's partial order; |
+| &nbsp;&nbsp;[`regex.py`](../src/vortex_rdflib/filters/regex.py) | XPath's regular expressions, as Python's `re` runs them; |
+| &nbsp;&nbsp;[`errors.py`](../src/vortex_rdflib/filters/errors.py) | the value of an expression that has none; |
 | &nbsp;&nbsp;[`compiler.py`](../src/vortex_rdflib/filters/compiler.py) | the fast route, a whitelist of shapes compiled to a predicate over parsed spellings; |
 | &nbsp;&nbsp;[`native.py`](../src/vortex_rdflib/filters/native.py) | the shapes vortex-rdf decides: recognized, pushed into a match as keeps, or evaluated over the codes a query produced; |
 | &nbsp;&nbsp;[`columns.py`](../src/vortex_rdflib/filters/columns.py) | the numbers of a column of codes, read from the dictionary's value columns with no term decoded. |
@@ -146,7 +150,7 @@ dictionary.
   with the attributes those set; every other spelling reaches the
   constructors split once. At import, a fixed sample is built both ways, and
   if any term differs the constructors build every term
-  ([`_term_builder`](../src/vortex_rdflib/terms.py#L559)).
+  ([`_term_builder`](../src/vortex_rdflib/terms.py#L562)).
 
 One code is one term. Two literals are the same term only when their lexical
 forms are equal (RDF 1.1 Concepts, §3.3), and the dictionary holds each as the
@@ -154,7 +158,7 @@ file writes it. rdflib's own `Literal` rewrites the form of a datatype it
 converts: `"01"^^xsd:integer` as `"1"`, and `"2020-01-01T00:00:00Z"` as
 `"2020-01-01T00:00:00+00:00"`, a term the file does not hold. A term the store
 returns keeps the file's form
-([`_as_written`](../src/vortex_rdflib/terms.py#L421)), so it is found again
+([`_as_written`](../src/vortex_rdflib/terms.py#L424)), so it is found again
 wherever a query, or an application, looks it up (vortex-rdflib#134), and no
 term is decoded to tell it from another.
 
@@ -162,7 +166,7 @@ Codes rank the terms by type, and the terms of a type by value. So each kind
 of term fills one contiguous range of codes: first the default graph's empty
 name, then literals, then IRIs, then blank nodes. Asking whether a code is an
 IRI is a range check, with no decoding
-([`KindRanges`](../src/vortex_rdflib/terms.py#L325), read once per open file:
+([`KindRanges`](../src/vortex_rdflib/terms.py#L328), read once per open file:
 [`Codes.kind_ranges`](../src/vortex_rdflib/open_file.py#L48)). Among the
 literals, each datatype and each language has a range of its own, with its
 numbers, dates or texts in ascending order: the integers below 300 are one
@@ -457,7 +461,7 @@ as it answers a term the dictionary lacks
 ([`code_of`](../src/vortex_rdflib/boundary.py#L99)). Where there is no
 lookup — a store that reads no codes, and `Store.triples()` — a common
 spelling is decided locally
-([`spelling_verdict`](../src/vortex_rdflib/terms.py#L281)), an ASCII one
+([`spelling_verdict`](../src/vortex_rdflib/terms.py#L284)), an ASCII one
 against forms of ASCII alone, which scan faster; any other by vortex-rdf's
 own parser, once per pattern
 ([`any_refused`](../src/vortex_rdflib/boundary.py#L131)); `Store.triples()`
@@ -861,9 +865,9 @@ every row ([Comparisons decided by value](#comparisons-decided-by-value)).
 It has two routes
 ([`evaluate_column`](../src/vortex_rdflib/filters/__init__.py#L277)):
 
-- **Fast route.** [`compile_fast`](../src/vortex_rdflib/filters/compiler.py#L557)
+- **Fast route.** [`compile_fast`](../src/vortex_rdflib/filters/compiler.py#L550)
   compiles a known set of expression shapes into a Python function that reads
-  the term's spelling ([`parse_spelling`](../src/vortex_rdflib/terms.py#L106))
+  the term's spelling ([`parse_spelling`](../src/vortex_rdflib/terms.py#L110))
   instead of building an rdflib term. It covers comparisons, `IN`/`NOT IN`,
   `sameTerm`, `datatype`, `lang`, `langMatches`, `isIRI`/`isBlank`/`isLiteral`,
   `isNumeric`, `bound`, `str`, `regex`, `strstarts`,
@@ -893,7 +897,7 @@ and `STR` and `sameTerm` of a sum agree with rdflib's.
 
 The seven XSD casts rdflib's evaluator registers, `xsd:string`, `xsd:float`,
 `xsd:double`, `xsd:decimal`, `xsd:integer`, `xsd:boolean` and `xsd:dateTime`
-(§17.5), are XPath's casts ([`cast`](../src/vortex_rdflib/filters/values.py#L962)).
+(§17.5), are XPath's casts ([`cast`](../src/vortex_rdflib/filters/values.py#L281)).
 That holds while rdflib's own cast (`default_cast`) is the function registered
 under the IRI: a function an application registers there instead keeps the
 generic route, which calls it.
@@ -924,27 +928,27 @@ except for an `xsd:dateTime`, which keeps its operand's (rdflib writes Python's
 A term view keeps the number its lexical form reads as, and the value it
 compares as, a date's and a dateTime's among them, once something has read
 them (`TermView.operand`,
-[`numeric_operand`](../src/vortex_rdflib/filters/values.py#L252), and
+[`numeric_operand`](../src/vortex_rdflib/filters/numeric.py#L198), and
 `TermView.compared`,
-[`literal_value`](../src/vortex_rdflib/filters/values.py#L769),
+[`literal_value`](../src/vortex_rdflib/filters/values.py#L88),
 vortex-rdflib#112). A stored literal a conjunct compares on many rows, whose
 view is parsed once per code, and the conjunct's own constant, are parsed
 once: BSBM BI Q3's date range compares each date twice and parses it once.
 A plain numeral, digits with
 at most one point, is in every float lexical space, so it is read without
 the lexical pattern
-([`_parsed_number`](../src/vortex_rdflib/filters/values.py#L224)). Its double
+([`parsed_number`](../src/vortex_rdflib/filters/numeric.py#L170)). Its double
 rounds to the nearest float unless it lies exactly halfway between two
 floats, which in the normal float range its low bits tell; there, and
 outside that range, the exact value decides
-([`_nearest_single`](../src/vortex_rdflib/filters/values.py#L192),
+([`nearest_single`](../src/vortex_rdflib/filters/numeric.py#L138),
 vortex-rdflib#103).
 
 ### Operands of one variable
 
 A conjunct over several variables compiles each of its largest
 subexpressions that reads one of them, and no other variable, apart
-([`Derived`](../src/vortex_rdflib/filters/compiler.py#L37)). In
+([`Derived`](../src/vortex_rdflib/filters/compiler.py#L30)). In
 `xsd:float(xsd:string(?price)) < ?avgPrice`, BSBM BI Q8's FILTER, that is the
 cast of `?price`. A predicate over codes reads the operand's value from the
 query's table of that expression's values by code (`QueryTerms.values`,
@@ -958,11 +962,11 @@ Q8's FILTER reads the casts its sub-SELECT's `AVG` computed, one per price.
 An operand that casts its variable's string to a type other than
 `xsd:string`, `T(xsd:string(?v))` or `T(STR(?v))`, as BSBM BI Q5 and Q8 cast
 a price, is computed from the code's spelling instead, without its view
-([`spelled_value`](../src/vortex_rdflib/filters/compiler.py#L527)). Its value
+([`spelled_value`](../src/vortex_rdflib/filters/compiler.py#L520)). Its value
 depends only on a literal's lexical form, whatever the literal's datatype or
 tag, or on an IRI's string: the cast reads that text in the target's lexical
 space, as it reads the simple literal `STR` makes
-([`spelled_cast`](../src/vortex_rdflib/filters/values.py#L1040)), and a blank
+([`spelled_cast`](../src/vortex_rdflib/filters/values.py#L359)), and a blank
 node has none, an error. A spelling that escapes a character is read from its
 view, which unescapes it. The codes a table lacks are decoded in one batch,
 as spellings ([`operand_values`](../src/vortex_rdflib/filters/__init__.py#L463)).
@@ -974,7 +978,7 @@ of its own, an integer's in `int`, a float's in `float`, and in `number` the
 number another datatype's text spells, such as BSBM's prices, which are typed
 with a currency. Where an operand is a variable, or a cast of the variable or
 of its string to `xsd:float` or `xsd:double`
-([`number_read`](../src/vortex_rdflib/filters/compiler.py#L541)), one native
+([`number_read`](../src/vortex_rdflib/filters/compiler.py#L534)), one native
 call reads the numbers of a whole column of codes, with no term decoded
 ([`column_numbers`](../src/vortex_rdflib/filters/columns.py#L90),
 `TermDict.values_of_codes`, vortex-rdflib#69). BSBM BI Q8's `AVG` and its
@@ -996,7 +1000,7 @@ values, computes each operand in place.
 A conjunct that is one comparison (`=`, `!=`, `<`, `>`, `<=`, `>=`) of two
 operands, each a variable of its own or an operand of one compiled apart, is
 recognized when it is compiled
-([`compared`](../src/vortex_rdflib/filters/compiler.py#L626)). BSBM BI Q8's
+([`compared`](../src/vortex_rdflib/filters/compiler.py#L619)). BSBM BI Q8's
 FILTER, `xsd:float(xsd:string(?price)) < ?avgPrice`, is one, over the rows
 of a join with the sub-SELECT of averages. Over rows held in full, it
 decides the rows a column at a time, before the conjuncts that need a
@@ -1020,7 +1024,7 @@ and an average being new.
   every row's are, as BSBM BI Q8's are, that comparison is all there is, in
   one pass over the two columns with no step per row in Python. Promotion
   within a kind is exact: an integer is the decimal it equals, a float the
-  double it equals ([`BINARY_RANKS`](../src/vortex_rdflib/filters/values.py#L152)).
+  double it equals ([`BINARY_RANKS`](../src/vortex_rdflib/filters/numeric.py#L98)).
   Python then compares the values SPARQL compares after promotion; in both,
   a NaN is less than, equal to and greater than nothing.
 - The conjunct's predicate decides every other row: one whose operand is no
@@ -1036,15 +1040,15 @@ stops the test early.
 How a single-variable conjunct is decided is settled once, when it is
 compiled ([`_compile_conjunct`](../src/vortex_rdflib/filters/__init__.py#L179)),
 by the switches. vortex-rdf decides some
-([`native_shape`](../src/vortex_rdflib/filters/native.py#L440)): as a **keep**,
+([`native_shape`](../src/vortex_rdflib/filters/native.py#L442)): as a **keep**,
 which narrows the native match itself, or by **candidate evaluation**, over
 the codes the query produced. Neither reads the whole dictionary, and nothing
 is remembered between calls.
 
 **Keeps.** Where the codes that pass are a few ranges, or the codes of a few
 IRIs, the conjunct narrows the match of every pattern that binds its variable
-([`as_keep`](../src/vortex_rdflib/filters/native.py#L536),
-[`native_restriction`](../src/vortex_rdflib/filters/native.py#L550)), and the
+([`as_keep`](../src/vortex_rdflib/filters/native.py#L538),
+[`native_restriction`](../src/vortex_rdflib/filters/native.py#L552)), and the
 rows that fail never leave vortex-rdf:
 
 | Conjunct | What the match keeps |
@@ -1082,7 +1086,7 @@ are true for every term but those IRIs, literals included (`RDFterm-equal`
 is an error only between two literals). They are decided over the candidate
 codes: every one passes but the IRIs' own codes, looked up as a keep's are,
 with nothing decoded and no other call
-([`IriNotIn`](../src/vortex_rdflib/filters/native.py#L181)). An IRI the
+([`IriNotIn`](../src/vortex_rdflib/filters/native.py#L183)). An IRI the
 dictionary lacks excludes no code. This is no keep: it would admit all codes
 but a few, and cost each probe more than the rows it drops.
 
@@ -1098,7 +1102,7 @@ The candidates are the codes the variable first has: the distinct codes of
 its matched column, of the join step that binds it, or of the rows the
 probes reached. They go to `TermDict.filter_codes(kind, arg, codes)`, which
 answers each code passed, failed or undecided
-([`evaluate`](../src/vortex_rdflib/filters/native.py#L239)). The undecided codes
+([`evaluate`](../src/vortex_rdflib/filters/native.py#L241)). The undecided codes
 go on to the Python routes.
 
 Only the codes in a predicate's domain are sent:
@@ -1114,7 +1118,7 @@ a constant outside the dictionary, is left undecided under every shape.
 
 A variable's predicates that read the same codes are one
 `TermDict.filter_codes_all` call
-([`AllOf`](../src/vortex_rdflib/filters/native.py#L113)): all its literal
+([`AllOf`](../src/vortex_rdflib/filters/native.py#L115)): all its literal
 predicates but `!=`, all its `!=` comparisons, and all its `STR(?v)` texts,
 two or more of a kind. Two searches of one text, `CONTAINS(?label, "a") &&
 CONTAINS(?label, "b")`, then read its candidates once, where a call per search
@@ -1304,13 +1308,13 @@ hold. Without a `GROUP BY` there is always one group, and over no rows its
 ### SUM, AVG, MIN, MAX and SAMPLE
 
 The other aggregates are folded over each group's codes
-([`_Fold`](../src/vortex_rdflib/pushdown/folding.py#L32)). The argument is
+([`_Fold`](../src/vortex_rdflib/pushdown/folding.py#L33)). The argument is
 a variable, or an expression of one variable that the FILTER fast route
-compiles ([`compile_value`](../src/vortex_rdflib/filters/compiler.py#L591)).
+compiles ([`compile_value`](../src/vortex_rdflib/filters/compiler.py#L584)).
 The block is solved and grouped as for `COUNT`.
 
 vortex-rdf folds the numbers its dictionary keeps by code
-([`_fold_numbers`](../src/vortex_rdflib/pushdown/folding.py#L163),
+([`_fold_numbers`](../src/vortex_rdflib/pushdown/folding.py#L164),
 vortex-rdflib#69). One native call reads the argument's numbers for the whole
 column of codes ([Operands of one variable](#operands-of-one-variable)),
 another gives each group's sum, least or greatest
@@ -1327,7 +1331,7 @@ written with as many digits as its operands are; and for a sum of the
 
 Over terms, the argument is evaluated once per distinct code, the codes
 decoded in one batch
-([`_arguments`](../src/vortex_rdflib/pushdown/folding.py#L246)): a
+([`_arguments`](../src/vortex_rdflib/pushdown/folding.py#L247)): a
 variable's value is its term, and an expression's is what the fast route
 gives, or rdflib's evaluator where the fast route leaves the value open. The
 fast route's values of an expression go in the query's table of that
@@ -1339,13 +1343,13 @@ Either way each group is folded in row order, as SPARQL 1.1 defines its set
 function (§18.5.1), so a value that is an error leaves the aggregate unbound:
 
 - `SUM` adds the values with `op:numeric-add`, from `0`
-  ([`numeric_sum`](../src/vortex_rdflib/filters/values.py#L355)). The sum
+  ([`numeric_sum`](../src/vortex_rdflib/filters/numeric.py#L301)). The sum
   has the widest type among them (integer, decimal, float, double); integers
   and decimals are added exactly, floats at single precision. A value that
   is not a number, or an error, makes the sum an error. An unbound variable
   is an error (§18.5).
 - `AVG` divides that sum by the count of values
-  ([`numeric_average`](../src/vortex_rdflib/filters/values.py#L519)). An
+  ([`numeric_average`](../src/vortex_rdflib/filters/numeric.py#L465)). An
   integer or decimal sum gives a decimal, to 28 digits as rdflib divides; a
   float sum gives a float. Over no value that is not an error, the average is
   `0`.
@@ -1357,7 +1361,7 @@ function (§18.5.1), so a value that is an error leaves the aggregate unbound:
   and the block is not solved again. But where an expression is an error on
   a row of the group (`xsd:integer("x")`, or its variable unbound), the
   aggregate is an error, so unbound, as Oxigraph has it
-  ([`_extremum`](../src/vortex_rdflib/pushdown/folding.py#L365)): rdflib's
+  ([`_extremum`](../src/vortex_rdflib/pushdown/folding.py#L366)): rdflib's
   fold cannot order the error, and raises, or binds the error's message. A
   variable's unbound rows are still rdflib's fold's, which skips them.
 - `SAMPLE` of a variable is its first bound value.
@@ -1384,7 +1388,7 @@ batch, and otherwise the query's own, which the query's constant of that
 literal has too
 ([`_number_code`](../src/vortex_rdflib/store.py#L628)). Its term view is that
 literal's, built without it
-([`written_number`](../src/vortex_rdflib/filters/values.py#L594)): rdflib
+([`written_number`](../src/vortex_rdflib/filters/numeric.py#L540)): rdflib
 writes a float's or a double's lexical form as Python spells the double it
 reads as, `"9250.0"` for `"9.25e+03"`, and an infinite sum as `"inf"`, which
 no XML Schema float spells, so that literal is no number. A `FILTER`, a
@@ -1497,7 +1501,7 @@ feature over the offers
 - A sum of integers or decimals of one type is exact, so it is the value
   group's total less the values of the rows a `NOT EXISTS` skips, or the
   values of the rows an `EXISTS` keeps
-  ([`ExactSums`](../src/vortex_rdflib/filters/values.py#L441)): the work is
+  ([`ExactSums`](../src/vortex_rdflib/filters/numeric.py#L387)): the work is
   the value rows and the matched pairs, not every pair. A decimal is written
   as a sum in order writes it: `1.10` plus `2.5` is `3.60`, where the total
   `3.601` less `0.001` is `3.600`. Values of several types, errors and
@@ -1508,11 +1512,11 @@ precision, one addition after another, each key row's kept values in turn.
 One native call (`vortex_rdf.sum_selections`) makes the sums of every group
 of one key row, each group a selection of the value rows: all but those its
 `NOT EXISTS` skips, or those its `EXISTS` keeps
-([`selected_sums`](../src/vortex_rdflib/filters/values.py#L411)). In BI Q4 a
+([`selected_sums`](../src/vortex_rdflib/filters/numeric.py#L357)). In BI Q4 a
 group is a feature, so 1,308 sums over 21,781 prices, 28 million additions,
 take 34 ms instead of 1,470 ms (vortex-rdflib#69). The sum of a group of
 several key rows runs on from one to the next, and stays in Python
-([`uniform_sum`](../src/vortex_rdflib/filters/values.py#L372)). The query
+([`uniform_sum`](../src/vortex_rdflib/filters/numeric.py#L318)). The query
 trace records each fold as a `product_fold_complete`
 event, with the rows of both sides, the pairs the spanning conjunct
 matched among the codes it was read for, the groups and the rows folded.
@@ -2395,7 +2399,7 @@ a relation, which then joins like any other:
 - All constants are looked up in one `TermDict.encode_many` call
   ([`_constant_codes`](../src/vortex_rdflib/pushdown/blocks.py#L220)), spelled the
   way the dictionary stores terms
-  ([`canonical_spelling`](../src/vortex_rdflib/terms.py#L159)). An IRI of no
+  ([`canonical_spelling`](../src/vortex_rdflib/terms.py#L162)). An IRI of no
   IRI's form is not looked up, and a spelling vortex-rdf's parser refuses
   reads as absent ([`codes_of`](../src/vortex_rdflib/boundary.py#L86)): no file
   holds either.
@@ -2531,16 +2535,16 @@ vortex-rdf opens a file-backed store memory-mapped.
 | `match_codes`, `count_quads` | Every pattern match and count. |
 | `count_quads_many`, `match_codes_many` | Counting several scanning patterns at once ([`_count_patterns`](../src/vortex_rdflib/pushdown/planner.py#L31)); batched probes for joins, `OPTIONAL` and `EXISTS` ([`_run_probes`](../src/vortex_rdflib/pushdown/probes.py#L176)), whose answers are pulled one at a time as the join reaches them ([`_batch_answers`](../src/vortex_rdflib/pushdown/probes.py#L300)). `lookahead=` sets how far ahead of the pulls a batch of scanning probes runs; a batch of point lookups keeps the binding's default ([`_in_a_batch`](../src/vortex_rdflib/pushdown/probes.py#L235)). |
 | `match_code_chunks` | The chunks a streamed join step is fed from and the chunks of a pattern that repeats a variable ([`variable_chunks`](../src/vortex_rdflib/pushdown/matching.py#L304)), and the chunks `Store.triples` reads a large pattern in ([`_code_matches`](../src/vortex_rdflib/store.py#L500)). |
-| `keep=` on a match or count | What the order of the codes settles of a FILTER ([`native_restriction`](../src/vortex_rdflib/filters/native.py#L550)), dropping the default graph under `GRAPH ?g` ([`_exclude_default_graph`](../src/vortex_rdflib/pushdown/matching.py#L491)), the codes a keep-scan joins on ([`_keep_scan`](../src/vortex_rdflib/pushdown/planner.py#L843)), exact `ASK` and `COUNT` answers. |
+| `keep=` on a match or count | What the order of the codes settles of a FILTER ([`native_restriction`](../src/vortex_rdflib/filters/native.py#L552)), dropping the default graph under `GRAPH ?g` ([`_exclude_default_graph`](../src/vortex_rdflib/pushdown/matching.py#L491)), the codes a keep-scan joins on ([`_keep_scan`](../src/vortex_rdflib/pushdown/planner.py#L843)), exact `ASK` and `COUNT` answers. |
 | `limit=` on a match or count | `LIMIT` over a single pattern ([`_limit_reaches_match`](../src/vortex_rdflib/pushdown/matching.py#L353)), `ASK`, `EXISTS` probes, the existence probes of a join in a fixed graph, the counts that only decide probe or match ([`_count_pattern`](../src/vortex_rdflib/pushdown/matching.py#L156)), a keep-scan's match (one row past the budget) and `Store.triples`' first match of a pattern (one row past a chunk). `offset=` is not used: an `OFFSET` is applied to the code rows. |
-| `TermDict.filter_ranges_all`, `TermPredicate` | The code ranges that pass a variable's comparisons, language and datatype tests and prefixes ([`native_restriction`](../src/vortex_rdflib/filters/native.py#L550)). |
-| `TermDict.filter_codes` | FILTER predicates over the codes a query produced ([`evaluate`](../src/vortex_rdflib/filters/native.py#L239)). |
+| `TermDict.filter_ranges_all`, `TermPredicate` | The code ranges that pass a variable's comparisons, language and datatype tests and prefixes ([`native_restriction`](../src/vortex_rdflib/filters/native.py#L552)). |
+| `TermDict.filter_codes` | FILTER predicates over the codes a query produced ([`evaluate`](../src/vortex_rdflib/filters/native.py#L241)). |
 | `TermDict.filter_codes_all` | A variable's FILTER predicates that read the same codes, in one call ([`_steps`](../src/vortex_rdflib/filters/__init__.py#L301)). |
 | `TermDict.encode` | The terms of every pattern, each once per query ([`_coded`](../src/vortex_rdflib/pushdown/matching.py#L422)). |
-| `TermDict.encode_many` | `VALUES` constants ([`_constant_codes`](../src/vortex_rdflib/pushdown/blocks.py#L220)), the numbers of computed results ([`_number_codes`](../src/vortex_rdflib/pushdown/blocks.py#L244)) and the IRIs of an IRI equality or inequality ([`_iri_codes`](../src/vortex_rdflib/filters/native.py#L217)). |
+| `TermDict.encode_many` | `VALUES` constants ([`_constant_codes`](../src/vortex_rdflib/pushdown/blocks.py#L220)), the numbers of computed results ([`_number_codes`](../src/vortex_rdflib/pushdown/blocks.py#L244)) and the IRIs of an IRI equality or inequality ([`_iri_codes`](../src/vortex_rdflib/filters/native.py#L219)). |
 | `TermDict.decode_many` | Decoding results ([`_prime_decode_cache`](../src/vortex_rdflib/store.py#L576)) and the IRIs `ORDER BY` ranks ([`_rank_codes`](../src/vortex_rdflib/pushdown/head.py#L321)). |
 | `TermDict.sections`, `values_of_codes` | The numbers of a column of codes, for a FILTER's comparison and an aggregate's fold ([`column_numbers`](../src/vortex_rdflib/filters/columns.py#L90)). |
-| `TermDict.prefix_range` | The code range of each term kind ([`KindRanges`](../src/vortex_rdflib/terms.py#L325)). |
+| `TermDict.prefix_range` | The code range of each term kind ([`KindRanges`](../src/vortex_rdflib/terms.py#L328)). |
 | `U64Column.distinct`, `value_counts` | `DISTINCT` over one variable and a variable's candidate codes ([`_distinct_codes`](../src/vortex_rdflib/pushdown/relation.py#L372)), the keys of an `EXISTS` or `MINUS` body sharing one variable ([`_key_set`](../src/vortex_rdflib/pushdown/relation.py#L652)). |
 | `U64Column.group_ids`, `fold_by_group` | The groups of an aggregate's rows, their counts and distinct codes ([`Partition`](../src/vortex_rdflib/pushdown/partition.py#L17)), and each group's sum, least and greatest number ([`Numbers.fold`](../src/vortex_rdflib/filters/columns.py#L83)). |
 | `U64Column.join_indices`, `take` | The columnar join ([`_join_columns`](../src/vortex_rdflib/pushdown/relation.py#L462)), which passes the pair budget as `max_pairs=` past the product bound, so the kernel counts the pairs before it builds any; compacting a match to the rows a FILTER keeps ([`_compact_pattern`](../src/vortex_rdflib/pushdown/matching.py#L601)), intersecting code sets ([`intersect`](../src/vortex_rdflib/keeps.py#L45)). |

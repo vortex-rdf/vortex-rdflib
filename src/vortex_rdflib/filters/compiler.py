@@ -14,17 +14,10 @@ from rdflib.plugins.sparql.parserutils import CompValue
 from rdflib.term import Literal, URIRef
 
 from ..nodes import field, term_class, var_like
-from ..terms import BLANK, IRI, LITERAL, TermView, view_of
-from . import columns, exprs, values
-from .values import (
-    ERROR,
-    FALSE,
-    RDF_LANGSTRING,
-    RDF_NIL,
-    TRUE,
-    UNKNOWN,
-    XSD_STRING,
-)
+from ..terms import BLANK, IRI, LITERAL, XSD_STRING, TermView, view_of
+from . import columns, exprs, numeric, regex, values
+from .errors import ERROR, UNKNOWN
+from .values import FALSE, RDF_LANGSTRING, RDF_NIL, TRUE
 
 _KIND_LEAVES = frozenset({*exprs.KIND_BUILTINS, "Builtin_BOUND"})
 
@@ -264,14 +257,14 @@ def _or(parts):
 
 
 #: The operators of an add-expr and of a mul-expr (§17.3), each XPath's
-#: function of two numbers (:func:`values.add`, :func:`values.multiply`,
-#: :func:`values.divide`); a division of decimals by zero is ``ERROR``.
+#: function of two numbers (:func:`numeric.add`, :func:`numeric.multiply`,
+#: :func:`numeric.divide`); a division of decimals by zero is ``ERROR``.
 _ARITHMETIC = {
     "AdditiveExpression": {
-        "+": lambda a, b: values.add(a, b, False),
-        "-": lambda a, b: values.add(a, b, True),
+        "+": lambda a, b: numeric.add(a, b, False),
+        "-": lambda a, b: numeric.add(a, b, True),
     },
-    "MultiplicativeExpression": {"*": values.multiply, "/": values.divide},
+    "MultiplicativeExpression": {"*": numeric.multiply, "/": numeric.divide},
 }
 
 
@@ -307,7 +300,7 @@ def _compile_arithmetic(node, slots, consts):
             total = operation(total, value)
             if total is ERROR:
                 return total
-        return values.number_term(total)
+        return numeric.number_term(total)
 
     return fn
 
@@ -353,7 +346,7 @@ def _is_kind(kind: str):
 
 
 def _is_numeric(a):
-    return values.numeric_value(a) is not None
+    return numeric.numeric_value(a) is not None
 
 
 def _bound(a):
@@ -392,7 +385,7 @@ def _number(value):
     route cannot evaluate stays ``UNKNOWN``."""
     if value is UNKNOWN:
         return UNKNOWN
-    operand = values.numeric_operand(value) if isinstance(value, TermView) else None
+    operand = numeric.numeric_operand(value) if isinstance(value, TermView) else None
     return ERROR if operand is None else operand
 
 
@@ -445,11 +438,11 @@ _TWO_ARGS = {
 
 def _compile_regex(node, slots, consts):
     """``REGEX`` with a pattern and flags that read no block variable, read
-    as XPath's ``fn:matches`` (:func:`.values.regex_spec`): a pattern or
+    as XPath's ``fn:matches`` (:func:`.regex.regex_spec`): a pattern or
     flags every call errs on make it an error; a pattern ``re`` cannot
     compile, or one read per row, leaves the conjunct to rdflib's
     evaluator."""
-    spec = values.regex_spec(node, consts)
+    spec = regex.regex_spec(node, consts)
     if spec is None:
         raise _NotFast
     if spec is ERROR:
@@ -511,13 +504,13 @@ def _variable_cast(node, var) -> tuple[str, bool] | None:
     ``None`` for any other expression. Each cast is rdflib's own
     (:func:`_cast_target`), as the compiled expression reads it."""
     target = _cast_target(node)
-    if target is None or target == values.XSD_STRING:
+    if target is None or target == XSD_STRING:
         return None
     (of,) = field(node, "expr")
     of_string = True
     if getattr(of, "name", None) == "Builtin_STR":
         of = field(of, "arg")
-    elif _cast_target(of) == values.XSD_STRING:
+    elif _cast_target(of) == XSD_STRING:
         (of,) = field(of, "expr")
     else:
         of_string = False

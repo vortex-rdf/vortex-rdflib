@@ -544,7 +544,7 @@ def test_a_numeric_kind_passes_only_numbers(spelling_store, kind, constant):
     passed, _ = file_codes(spelling_store).term_dict.filter_codes(kind, constant, U64Column(codes))
     for code in memoryview(passed).cast("Q").tolist():
         stored = file_codes(spelling_store).term_dict.decode(code)
-        assert filters.values.numeric_operand(parse_spelling(stored)) is not None, stored
+        assert filters.numeric.numeric_operand(parse_spelling(stored)) is not None, stored
 
 
 @pytest.fixture

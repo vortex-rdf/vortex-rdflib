@@ -40,7 +40,7 @@ from rdflib.plugins.sparql.sparql import FrozenBindings, SPARQLError
 from rdflib.term import Variable
 
 from .. import trace
-from ..filters.values import UNKNOWN
+from ..filters.errors import UNKNOWN
 from ..nodes import field, term_class
 from ..terms import view_of
 from . import computed

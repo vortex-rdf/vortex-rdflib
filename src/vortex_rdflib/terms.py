@@ -24,6 +24,10 @@ from .nodes import TERM_CLASSES, term_class
 #: node of any other class is looked up (:func:`~vortex_rdflib.nodes.term_class`).
 _EXACT_TERMS = frozenset(TERM_CLASSES)
 
+#: XML Schema's namespace, and its datatype of a literal without one.
+XSD = "http://www.w3.org/2001/XMLSchema#"
+XSD_STRING = XSD + "string"
+
 LITERAL = "literal"
 IRI = "iri"
 BLANK = "blank"
@@ -72,7 +76,7 @@ class TermView:
     (``None`` for plain and language-tagged literals) and ``lang`` the
     language tag; for an IRI ``lex`` is the IRI, for a blank node the label.
     ``operand`` is the number the view reads as, kept by the first read
-    (``filters.values.numeric_operand``), and ``compared`` the value it
+    (``filters.numeric.numeric_operand``), and ``compared`` the value it
     compares as, a date's or a dateTime's among them
     (``filters.values.literal_value``); each is :data:`UNREAD` until
     then: a view compared on many rows is parsed once.
@@ -129,7 +133,6 @@ def parse_spelling(spelling: str) -> TermView:
     raise ValueError(f"unrecognized term spelling: {spelling!r}")
 
 
-_XSD_STRING = "http://www.w3.org/2001/XMLSchema#string"
 _ESCAPE_TABLE = {
     "\\": "\\\\",
     '"': '\\"',
@@ -172,7 +175,7 @@ def canonical_spelling(node) -> str:
         if node.language:
             return f"{body}@{node.language.lower()}"
         datatype = node.datatype
-        if datatype is None or str(datatype) == _XSD_STRING:
+        if datatype is None or str(datatype) == XSD_STRING:
             return body
         return f"{body}^^<{datatype}>"
     raise TypeError(f"not an RDF term: {node!r}")
@@ -194,7 +197,7 @@ def view_of(node) -> TermView:
         if node.language:
             return TermView(LITERAL, str(node), lang=node.language.lower())
         datatype = node.datatype
-        if datatype is None or str(datatype) == _XSD_STRING:
+        if datatype is None or str(datatype) == XSD_STRING:
             return TermView(LITERAL, str(node))
         return TermView(LITERAL, str(node), dt=str(datatype))
     raise TypeError(f"not an RDF term: {node!r}")
@@ -381,7 +384,7 @@ class KindRanges:
 
 
 #: xsd:integer, and its suffix after a literal's closing quote.
-XSD_INTEGER = URIRef("http://www.w3.org/2001/XMLSchema#integer")
+XSD_INTEGER = URIRef(XSD + "integer")
 INTEGER_SUFFIX = f"^^<{XSD_INTEGER}>"
 
 

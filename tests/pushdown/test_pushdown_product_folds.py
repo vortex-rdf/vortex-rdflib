@@ -17,7 +17,7 @@ from tests.support import both_ways, captured_trace, left_to_rdflib, store_file
 from vortex_rdf import serialize_rdf
 
 from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
-from vortex_rdflib.filters import values
+from vortex_rdflib.filters import numeric
 from vortex_rdflib.pushdown import planner, product_folds
 from vortex_rdflib.settings import SETTINGS
 
@@ -576,13 +576,13 @@ def test_an_exact_sum_reads_the_matched_rows_alone(quads_file, monkeypatch):
 def _native_sums(monkeypatch) -> list:
     """The batches of native sums made: for each, how many sums it holds."""
     batches: list = []
-    selected = values.selected_sums
+    selected = numeric.selected_sums
 
     def spy(rank, numbers, selections, all_but):
         batches.append(len(selections))
         return selected(rank, numbers, selections, all_but)
 
-    monkeypatch.setattr(values, "selected_sums", spy)
+    monkeypatch.setattr(numeric, "selected_sums", spy)
     return batches
 
 
