@@ -18,7 +18,7 @@ from rdflib.plugins.sparql import algebra, evaluate
 from rdflib.plugins.sparql.operators import register_custom_function, unregister_custom_function
 from rdflib.plugins.sparql.parser import parseQuery
 from tests import oracle
-from tests.support import both_ways, captured_trace, left_to_rdflib
+from tests.support import both_ways, captured_trace, left_to_rdflib, run
 from vortex_rdf import serialize_rdf
 
 from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
@@ -245,8 +245,8 @@ UNLIKE = {
         UNION { SELECT ?o (LCASE(?x) AS ?u) WHERE { ?o <http://ex/price> ?x } } }""",
 }
 
-#: Sub-SELECTs alike but for a language tag's case, which rdflib's literals
-#: leave out of their comparison, though LANG keeps it as written.
+#: Sub-SELECTs alike but for a language tag's case. A tag has none (RDF 1.1,
+#: §3.3): it is read in lower case, as the dictionary holds it.
 LANGUAGE_CASE = """SELECT ?l WHERE {
     { SELECT (LANG("a"@EN) AS ?l) WHERE { } }
     UNION { SELECT (LANG("a"@en) AS ?l) WHERE { } } }"""
@@ -445,10 +445,9 @@ def test_sub_selects_alike_but_for_an_operator_are_each_solved(
     assert _events(captured_trace(capsys), "subselect_shared") == []
 
 
-def test_sub_selects_alike_but_for_a_language_tag_s_case_are_each_solved(quads_file):
-    with_pushdown, without_pushdown = both_ways(_dataset(quads_file), LANGUAGE_CASE)
-    assert with_pushdown == without_pushdown
-    assert sorted(str(row[0]) for row in without_pushdown) == ["EN", "en"]
+def test_a_language_tag_is_read_in_lower_case(quads_file):
+    register_sparql_pushdown()
+    assert run(_dataset(quads_file), LANGUAGE_CASE) == [(Literal("en"),), (Literal("en"),)]
 
 
 def test_a_sub_select_calling_an_application_s_function_is_solved_again(

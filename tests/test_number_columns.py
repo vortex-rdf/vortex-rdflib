@@ -12,7 +12,7 @@ from tests.support import V, file_codes, filter_expr, store_file, typed
 from vortex_rdf import U64Column
 
 from vortex_rdflib import VortexRdflibStore, filters
-from vortex_rdflib.filters import columns, values
+from vortex_rdflib.filters import columns, errors, numeric
 from vortex_rdflib.terms import IRI, parse_spelling
 
 XSD = "http://www.w3.org/2001/XMLSchema#"
@@ -85,9 +85,9 @@ def _of_term(operand: str):
 
     def number(spelling: str):
         value = compiled((parse_spelling(spelling),))
-        if value is values.ERROR or value is values.UNKNOWN:
+        if value is errors.ERROR:
             return None
-        found = values.numeric_operand(value)
+        found = numeric.numeric_operand(value)
         return None if found is None else (found[0], _bits(found[1]))
 
     return number

@@ -13,7 +13,6 @@ from decimal import Decimal
 from fractions import Fraction
 
 import pytest
-import rdflib
 from rdflib import Graph
 from rdflib.term import Literal, URIRef, Variable
 from tests.corpus import CAST_SPELLINGS, FLOAT_NUMERALS, SPELLINGS
@@ -30,15 +29,17 @@ from tests.support import (
 )
 
 from vortex_rdflib import VortexRdflibStore, filters, query_scope
+from vortex_rdflib.filters import dates, errors, numeric
 from vortex_rdflib.terms import (
     BLANK,
     IRI,
     LITERAL,
-    UNREAD,
     KindRanges,
     TermView,
     canonical_spelling,
     parse_spelling,
+    spelling_of,
+    term_of,
     view_of,
 )
 
@@ -182,7 +183,7 @@ def test_fast_route_follows_the_spec(sparql_expr):
     checked = 0
     for spelling in SPELLINGS:
         fast = fast_answer(predicate, spelling)
-        assert fast is not filters.values.UNKNOWN, (sparql_expr, spelling)
+        assert type(fast) is bool, (sparql_expr, spelling)
         if departs(sparql_expr, spelling):
             continue
         checked += 1
@@ -205,7 +206,7 @@ def test_two_variable_fast_route_follows_the_spec(sparql_expr):
     for left in SPELLINGS:
         for right in SPELLINGS:
             fast = predicate((views[left], views[right]))
-            assert fast is not filters.values.UNKNOWN, (sparql_expr, left, right)
+            assert type(fast) is bool, (sparql_expr, left, right)
             if departs(sparql_expr, left, right):
                 continue
             checked += 1
@@ -289,10 +290,10 @@ def test_a_literal_is_parsed_once_however_often_it_is_compared(monkeypatch):
     reads as none: a stored literal a FILTER compares on many rows, and the
     FILTER's own constant, are each parsed once."""
     parsed: list = []
-    original = filters.values._parsed_number
+    original = numeric.parsed_number
     monkeypatch.setattr(
-        filters.values,
-        "_parsed_number",
+        numeric,
+        "parsed_number",
         lambda dt, lex: parsed.append(lex) or original(dt, lex),
     )
     predicate = filters.compiler.compile_fast(filter_expr("?v < 5.5"), (V,), {})
@@ -327,7 +328,7 @@ def test_a_date_is_parsed_once_however_often_it_is_compared(
     parsed once, an ill-typed one too."""
     parsed: list = []
     values = filters.values
-    for dt in (values.XSD_DATE, values.XSD_DATETIME):
+    for dt in (dates.XSD_DATE, dates.XSD_DATETIME):
         space, read = values._SPACES[dt]
         monkeypatch.setitem(
             values._SPACES,
@@ -484,7 +485,7 @@ def test_numbers_of_one_kind_are_compared_without_the_predicate(tmp_path, monkey
 
 #: Conjuncts of one variable: each decision a code can take — an IRI
 #: equality and inequality, a term kind, a predicate vortex-rdf decides —
-#: and two it takes none of, a fast route alone and rdflib's evaluator alone.
+#: and two it takes none of, which each term's view answers.
 ONE_VARIABLE = [
     "?v = <http://ex.org/s0>",
     "?v != <http://ex.org/s0>",
@@ -506,7 +507,7 @@ def test_a_condition_on_one_variable_keeps_the_rows_its_predicate_keeps(tmp_path
     conjunct = filters._compile_conjunct(filter_expr(sparql_expr), (V,), {}, CTX)
     token = query_scope.enter(query_scope.QueryScope())
     try:
-        codes += [store._foreign_code(term) for term in made]
+        codes += [store._terms().foreign.code(view_of(term)) for term in made]
         rows = list(enumerate(codes * 2))
         predicate = filters.tuple_predicate(store, conjunct, [1])
         expected = [row for row in rows if predicate(row)]
@@ -637,18 +638,34 @@ def test_fast_route_answers_the_common_shapes(sparql_expr, spelling, expected):
 @pytest.mark.parametrize(
     "sparql_expr",
     [
-        "coalesce(?v, 0) = 1",
-        "regex(?v, str(?v))",
-        'ucase(?v) = "A"',
-        # a cast rdflib registers no function for, another function, and a
-        # cast of two arguments, which rdflib's cast refuses per row
-        "xsd:int(?v) = 1",
-        "<http://ex.org/f>(?v) = 1",
-        "xsd:float(?v, 1) = 1",
+        "RAND() < ?v",
+        "STR(UUID()) != ?v",
+        "STRUUID() != ?v",
+        "isBlank(BNODE(?v))",
+        "EXISTS { ?v ?p ?o }",
+        "?v = 1 || NOT EXISTS { ?v ?p ?o }",
     ],
 )
-def test_outside_the_whitelist_is_not_compiled(sparql_expr):
+def test_what_has_no_value_of_its_operands_is_rdflibs(sparql_expr):
+    """A call that answers anew each time, and a pattern matched per row."""
     assert filters.compiler.compile_fast(filter_expr(sparql_expr), (V,), {}) is None
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "xsd:int(?v)",  # no cast of SPARQL's, and rdflib registers none
+        "<http://ex.org/f>(?v)",
+        "xsd:float(?v, 1)",  # a cast takes one operand
+        "xsd:float()",
+    ],
+)
+def test_a_call_of_no_function_is_an_error(call):
+    """Negated, still an error, so no row passes."""
+    for sparql_expr in (f"{call} = 1", f"!({call} = 1)"):
+        predicate = filters.compiler.compile_fast(filter_expr(sparql_expr), (V,), {})
+        assert predicate is not None
+        assert not any(fast_answer(predicate, spelling) for spelling in SPELLINGS), sparql_expr
 
 
 @pytest.mark.parametrize(
@@ -690,14 +707,13 @@ SUMS = [
 
 @pytest.mark.parametrize(("left", "right"), SUMS)
 def test_a_sum_is_spelled_as_rdflib_spells_it(left, right):
-    values = filters.values
-    total = values.add(
-        values.numeric_operand(parse_spelling(left)),
-        values.numeric_operand(parse_spelling(right)),
+    total = numeric.add(
+        numeric.numeric_operand(parse_spelling(left)),
+        numeric.numeric_operand(parse_spelling(right)),
         False,
     )
     [row] = Graph().query(f"SELECT ?r WHERE {{ BIND({left} + {right} AS ?r) }}")
-    assert values.number_term(total) == parse_spelling(row[0].n3())
+    assert numeric.number_term(total) == parse_spelling(row[0].n3())
 
 
 def _single_sum(numbers) -> float:
@@ -705,7 +721,7 @@ def _single_sum(numbers) -> float:
     addition, from zero."""
     total = 0.0
     for number in numbers:
-        total = filters.values._single(total + number)
+        total = numeric._single(total + number)
     return total
 
 
@@ -715,7 +731,7 @@ def _single_sum(numbers) -> float:
 _LARGEST_FLOAT = 3.4028234663852886e38
 FLOAT_SUMS = {
     "tenths": [0.10000000149011612] * 1000,
-    "prices": [filters.values._single(1000 + i * 0.37) for i in range(2000)],
+    "prices": [numeric._single(1000 + i * 0.37) for i in range(2000)],
     "near-ties": [16777216.0, 1.0, 1.0, -16777216.0, 1.0],
     "overflow": [_LARGEST_FLOAT, _LARGEST_FLOAT, -_LARGEST_FLOAT],
     "negative-overflow": [-_LARGEST_FLOAT, -_LARGEST_FLOAT, 1.0],
@@ -726,13 +742,12 @@ FLOAT_SUMS = {
 def test_float_sums_round_at_each_addition(numbers):
     """``numeric_sum`` and ``uniform_sum`` — a segment after another — add
     xsd:floats as ``_single`` rounds each addition."""
-    values = filters.values
-    rank = values.numeric_operand(parse_spelling(typed("1", "float")))[0]
+    rank = numeric.numeric_operand(parse_spelling(typed("1", "float")))[0]
     expected = _single_sum(numbers)
-    assert values.numeric_sum([(rank, n) for n in numbers]) == (rank, expected)
+    assert numeric.numeric_sum([(rank, n) for n in numbers]) == (rank, expected)
     middle = len(numbers) // 2
     segments = [numbers[:middle], [], numbers[middle:]]
-    assert values.uniform_sum(rank, segments) == (rank, expected)
+    assert numeric.uniform_sum(rank, segments) == (rank, expected)
 
 
 #: Numbers whose sum depends on what it adds, and in which order: signed
@@ -756,10 +771,9 @@ def test_selected_sums_add_as_one_sum_each(numbers, datatype):
     """``selected_sums`` adds the floats or doubles of each selection, or all
     but those, as ``uniform_sum`` adds those numbers in order: the same bits,
     a NaN's sum NaN."""
-    values = filters.values
-    rank = values.numeric_operand(parse_spelling(typed("1", datatype)))[0]
+    rank = numeric.numeric_operand(parse_spelling(typed("1", datatype)))[0]
     if datatype == "float":
-        numbers = [values._single(number) for number in numbers]
+        numbers = [numeric._single(number) for number in numbers]
     rng = random.Random(len(numbers))
     size = len(numbers)
     selections = [[], list(range(size)), [0], [size - 1]]
@@ -773,11 +787,11 @@ def test_selected_sums_add_as_one_sum_each(numbers, datatype):
             [n for i, n in enumerate(numbers) if (i in selected) is not all_but]
             for selected in selections
         ]
-        expected = [values.uniform_sum(rank, [segment]) for segment in kept]
-        found = values.selected_sums(rank, numbers, selections, all_but)
+        expected = [numeric.uniform_sum(rank, [segment]) for segment in kept]
+        found = numeric.selected_sums(rank, numbers, selections, all_but)
         assert [r for r, _ in found] == [rank] * len(selections)
         assert bits(found) == bits(expected)
-    assert values.selected_sums(rank, numbers, [], True) == []
+    assert numeric.selected_sums(rank, numbers, [], True) == []
 
 
 def _nearest_float(text: str) -> float:
@@ -800,17 +814,16 @@ def test_float_numerals_read_as_their_nearest_float(dt):
     """Every plain numeral, digits with a point or without, reads as the
     float nearest its exact value, ties to even, or as the nearest double
     for xsd:double; a general lexical form as before."""
-    values = filters.values
     for text in FLOAT_NUMERALS:
         expected = _nearest_float(text) if dt == XSD + "float" else float(text)
-        assert values._parsed_number(dt, text) == expected, text
-    assert values._parsed_number(dt, "-1.5E1") == -15.0
-    assert values._parsed_number(dt, "INF") == math.inf
-    assert values._parsed_number(dt, " 1.5") is None
-    assert values._parsed_number(dt, "1_5") is None
-    assert values._parsed_number(dt, "\u0661") is None
-    assert values._parsed_number(dt, "\u0661.5") is None
-    assert values._parsed_number(dt, ".") is None
+        assert numeric.parsed_number(dt, text) == expected, text
+    assert numeric.parsed_number(dt, "-1.5E1") == -15.0
+    assert numeric.parsed_number(dt, "INF") == math.inf
+    assert numeric.parsed_number(dt, " 1.5") is None
+    assert numeric.parsed_number(dt, "1_5") is None
+    assert numeric.parsed_number(dt, "\u0661") is None
+    assert numeric.parsed_number(dt, "\u0661.5") is None
+    assert numeric.parsed_number(dt, ".") is None
 
 
 class _Recorded:
@@ -830,20 +843,19 @@ def test_a_plain_numeral_reads_without_the_lexical_pattern(monkeypatch):
     the lexical pattern; and away from a halfway point between two floats, its
     double rounds to the nearest float without the floats around it being
     built (vortex-rdflib#103)."""
-    values = filters.values
-    pattern = _Recorded(values._FLOAT_LEX)
-    monkeypatch.setattr(values, "_FLOAT_LEX", pattern)
+    pattern = _Recorded(numeric._FLOAT_LEX)
+    monkeypatch.setattr(numeric, "_FLOAT_LEX", pattern)
     adjacent: list = []
-    original = values._adjacent_single
+    original = numeric._adjacent_single
     monkeypatch.setattr(
-        values,
+        numeric,
         "_adjacent_single",
         lambda single, toward: adjacent.append(single) or original(single, toward),
     )
     numerals = ["10.11", "1234.56", "0.1", "7", "1.", ".25", "16777215"]
     for text in numerals:
-        assert values._parsed_number(XSD + "float", text) == _nearest_float(text)
-        assert values._parsed_number(XSD + "double", text) == float(text)
+        assert numeric.parsed_number(XSD + "float", text) == _nearest_float(text)
+        assert numeric.parsed_number(XSD + "double", text) == float(text)
     assert pattern.calls == []
     assert adjacent == []
 
@@ -858,26 +870,24 @@ def test_exact_sums_are_written_as_sums_in_order(taken):
     some are taken away (``without``), of those taken (``only``), and of
     several parts (``join``) as ``uniform_sum`` writes the sum of those
     operands in order: 3.601 less 0.001 is "3.60", not "3.600"."""
-    values = filters.values
-    rank = values.numeric_operand(parse_spelling(typed("1.5", "decimal")))[0]
+    rank = numeric.numeric_operand(parse_spelling(typed("1.5", "decimal")))[0]
     numbers = [None if n is None else Decimal(n) for n in _DECIMALS]
-    sums = values.ExactSums(rank, numbers)
+    sums = numeric.ExactSums(rank, numbers)
     left = [n for i, n in enumerate(numbers) if i not in taken and n is not None]
     gone = [numbers[i] for i in taken if numbers[i] is not None]
 
     def spelled(total):
-        return values.number_term(total).lex
+        return numeric.number_term(total).lex
 
-    assert spelled(sums.join([sums.without(taken)])) == spelled(values.uniform_sum(rank, [left]))
-    assert spelled(sums.join([sums.only(taken)])) == spelled(values.uniform_sum(rank, [gone]))
+    assert spelled(sums.join([sums.without(taken)])) == spelled(numeric.uniform_sum(rank, [left]))
+    assert spelled(sums.join([sums.only(taken)])) == spelled(numeric.uniform_sum(rank, [gone]))
     parts = [sums.only(taken), sums.without(taken)]
-    assert spelled(sums.join(parts)) == spelled(values.uniform_sum(rank, [gone, left]))
+    assert spelled(sums.join(parts)) == spelled(numeric.uniform_sum(rank, [gone, left]))
 
 
 def test_exact_sums_of_integers():
-    values = filters.values
-    rank = values.numeric_operand(parse_spelling(typed("1", "integer")))[0]
-    sums = values.ExactSums(rank, [5, None, -2, 10])
+    rank = numeric.numeric_operand(parse_spelling(typed("1", "integer")))[0]
+    sums = numeric.ExactSums(rank, [5, None, -2, 10])
     assert sums.join([sums.every()]) == (rank, 13)
     assert sums.join([sums.without([0, 1]), sums.only([3])]) == (rank, 18)
 
@@ -888,21 +898,20 @@ def _computed_numbers() -> list[tuple]:
     float the float numerals read as (halfway points, the edges of the
     range, infinity), averages whose shortest spelling has an exponent, and
     the special values; doubles, the special values among them."""
-    values = filters.values
     integer, decimal, single, double = range(4)
-    floats = {values._parsed_number(XSD + "float", text) for text in FLOAT_NUMERALS}
-    floats |= {9250.0, 1e20, 0.1 + 0.2, -0.0, -math.inf, math.nan, values._single(16777217.5)}
-    floats |= {values._single(1.4e-45), values._single(3.4028235e38)}
+    floats = {numeric.parsed_number(XSD + "float", text) for text in FLOAT_NUMERALS}
+    floats |= {9250.0, 1e20, 0.1 + 0.2, -0.0, -math.inf, math.nan, numeric._single(16777217.5)}
+    floats |= {numeric._single(1.4e-45), numeric._single(3.4028235e38)}
     return [
         *((integer, n) for n in (0, -5, 7, 10**30)),
         *(
             (decimal, Decimal(text))
             for text in ("2.5", "2.50", "-0.0", "0E-28", "100", "1E+2", "-12.0625")
         ),
-        values.numeric_average((integer, 10), 3),
-        values.numeric_average((integer, 5), 2),
-        *((single, values._single(value)) for value in sorted(floats, key=repr)),
-        values.numeric_average((single, values._single(3e38) * 2), 2),
+        numeric.numeric_average((integer, 10), 3),
+        numeric.numeric_average((integer, 5), 2),
+        *((single, numeric._single(value)) for value in sorted(floats, key=repr)),
+        numeric.numeric_average((single, numeric._single(3e38) * 2), 2),
         *(
             (double, value)
             for value in (0.1 + 0.2, 1e16, 1e300, 5e-324, -0.0, 9250.0, math.inf, math.nan)
@@ -910,30 +919,25 @@ def _computed_numbers() -> list[tuple]:
     ]
 
 
-@pytest.mark.parametrize("normalize", [True, False], ids=["normalized", "as spelled"])
-def test_a_number_s_written_view_is_the_view_of_the_literal_rdflib_makes(normalize, monkeypatch):
-    """A computed number's literal is made only where a solution holds it
-    (vortex-rdflib#111); until then its term view stands for it: the view
-    of ``Literal(lex, datatype=dt)``, which rdflib writes otherwise for a
-    float or a double ("9.25e+03" as "9250.0", "INF" as "inf") unless
-    ``rdflib.NORMALIZE_LITERALS`` is off, with the number that literal reads
-    as already known, the very one a parse of it gives."""
-    monkeypatch.setattr(rdflib, "NORMALIZE_LITERALS", normalize)
-    values = filters.values
+def _written(operand) -> tuple:
+    """A number with its rank, comparable where it is NaN or a zero: a
+    decimal by its digits, however its exponent writes them."""
+    rank, value = operand
+    return rank, format(value, "f") if isinstance(value, Decimal) else repr(value)
+
+
+def test_a_computed_number_is_the_term_its_spelling_reads_as():
+    """The view of a computed number (vortex-rdflib#111) knows its number
+    without a parse, and a parse of its spelling gives that very number: the
+    term a solution holds, and its code, are that spelling's."""
     for operand in _computed_numbers():
-        number = values.number_term(operand)
-        literal = Literal(number.lex, datatype=number.dt)
-        made = view_of(literal)
-        written = values.written_number(number)
-        assert (written.kind, written.lex, written.dt, written.lang) == (
-            made.kind,
-            made.lex,
-            made.dt,
-            made.lang,
-        ), operand
-        assert written.operand is not UNREAD, operand
-        assert repr(written.operand) == repr(values.numeric_operand(made)), operand
-        assert values.written_spelling(written) == canonical_spelling(literal), operand
+        number = numeric.number_term(operand)
+        parsed = parse_spelling(spelling_of(number))
+        assert number == parsed and hash(number) == hash(parsed), operand
+        assert view_of(term_of(number)) == number, operand
+        assert _written(numeric.numeric_operand(number)) == _written(
+            numeric.numeric_operand(parsed)
+        )
 
 
 #: Casts whose value rdflib's evaluator agrees on. The specification leaves
@@ -1109,6 +1113,11 @@ PRODUCTS = [
     "xsd:float(0) / 0",
     "1e0 / 0",
     "1 / -0.0e0",
+    # A decimal has one zero, whatever sign it is written with or computed from.
+    "1e0 / -0.0",
+    "1e0 / (0.0 * -1)",
+    "xsd:float(1) / (0 / -2)",
+    "xsd:double(0.0 * -1)",
     '2 * xsd:float("NaN")',
     'xsd:float("INF") * 0',
     "-0.0e0 * 1",
@@ -1122,7 +1131,7 @@ PRODUCTS = [
 def _number(view) -> tuple:
     """A numeric term view as ``(rank, value)``, comparable whatever the
     value: NaN as itself, a zero with its sign."""
-    rank, number = filters.values.numeric_operand(view)
+    rank, number = numeric.numeric_operand(view)
     if isinstance(number, float):
         return rank, "NaN" if math.isnan(number) else (number, math.copysign(1, number))
     return rank, number
@@ -1134,15 +1143,14 @@ def test_a_product_or_a_quotient_is_sparqls(sparql_expr):
     assert value is not None
     expected = bound_value(sparql_expr)
     if expected is None:
-        assert value(()) is filters.values.ERROR
+        assert value(()) is errors.ERROR
     else:
         assert _number(value(())) == _number(parse_spelling(expected))
 
 
 def test_an_integer_product_is_exact():
     """xsd:integer is unbounded (Oxigraph holds 64 bits and errs past them)."""
-    values = filters.values
-    assert values.multiply((0, 10**20), (0, 10**20)) == (0, 10**40)
+    assert numeric.multiply((0, 10**20), (0, 10**20)) == (0, 10**40)
 
 
 #: Quotients of decimals and integers, whose precision XPath leaves to the
@@ -1160,14 +1168,13 @@ QUOTIENTS = [
 
 @pytest.mark.parametrize(("left", "right"), QUOTIENTS)
 def test_a_decimal_quotient_is_spelled_as_rdflib_spells_it(left, right):
-    values = filters.values
     left, right = (spelling.replace("xsd:", f"<{XSD}") + ">" for spelling in (left, right))
-    quotient = values.divide(
-        values.numeric_operand(parse_spelling(left)),
-        values.numeric_operand(parse_spelling(right)),
+    quotient = numeric.divide(
+        numeric.numeric_operand(parse_spelling(left)),
+        numeric.numeric_operand(parse_spelling(right)),
     )
     [row] = Graph().query(f"SELECT ?r WHERE {{ BIND({left} / {right} AS ?r) }}")
-    assert values.number_term(quotient) == parse_spelling(row[0].n3())
+    assert numeric.number_term(quotient) == parse_spelling(row[0].n3())
 
 
 #: One expression per leaf the fast route compiles, each a test of ``?v``.
@@ -1196,15 +1203,12 @@ LEAVES = [
 
 @pytest.mark.parametrize("sparql_expr", LEAVES)
 def test_every_leaf_answers_the_operand_protocol_alike(sparql_expr):
-    """An unbound operand or an error makes a leaf an error — negated, still
-    an error, so no row passes — and an operand the fast route cannot
-    evaluate leaves the leaf to rdflib's evaluator."""
+    """An unbound operand or an error makes a leaf an error: negated, still
+    an error, so no row passes."""
     predicate = filters.compiler.compile_fast(filter_expr(f"!({sparql_expr})"), (V,), {})
     assert predicate is not None
-    unknown = filters.values.UNKNOWN
     assert predicate((None,)) is False
-    assert predicate((filters.values.ERROR,)) is False
-    assert predicate((unknown,)) is unknown
+    assert predicate((errors.ERROR,)) is False
 
 
 @pytest.mark.parametrize(
@@ -1218,15 +1222,15 @@ def test_every_leaf_answers_the_operand_protocol_alike(sparql_expr):
         "langMatches(?v, ?w)",
     ],
 )
-def test_an_error_operand_decides_before_an_unknown_one(sparql_expr):
-    """A function of an error is an error (§17.3), whatever its other
-    operand is: an error beside an operand the fast route cannot evaluate
-    is decided here, in either order."""
-    predicate = filters.compiler.compile_fast(filter_expr(sparql_expr), (V, W), {})
-    assert predicate is not None
-    error, unknown = filters.values.ERROR, filters.values.UNKNOWN
-    for env in ((error, unknown), (unknown, error), (None, unknown), (unknown, None)):
-        assert predicate(env) is False, env
+def test_an_error_in_either_operand_is_an_error(sparql_expr):
+    """A function of an error is an error (§17.3), whatever its other operand
+    is: negated too, no row passes."""
+    five, error = parse_spelling(typed("5", "integer")), errors.ERROR
+    for written in (sparql_expr, f"!({sparql_expr})"):
+        predicate = filters.compiler.compile_fast(filter_expr(written), (V, W), {})
+        assert predicate is not None
+        for env in ((error, five), (five, error), (None, five), (five, None), (None, error)):
+            assert predicate(env) is False, (written, env)
 
 
 @pytest.mark.parametrize(
@@ -1266,10 +1270,9 @@ def test_ctx_bound_constants_are_substituted():
     assert fast_answer(unbound, typed("5", "integer")) is False  # unbound ?w is an error
 
 
-def test_fast_reject_predicate_keeps_a_row_the_filter_keeps_over_an_unbound_variable(tmp_path):
-    """The mid-join pre-filter may drop only rows the FILTER drops. With `?w`
-    unbound, `!bound(?w) || ?v < ?w` holds, so the row is kept — the
-    missing code is not looked up as a term."""
+def test_a_row_predicate_reads_an_unbound_variable_as_unbound(tmp_path):
+    """With `?w` unbound, `!bound(?w) || ?v < ?w` holds, so the row is kept:
+    the missing code is not looked up as a term."""
     from vortex_rdf import serialize_rdf
 
     from vortex_rdflib import VortexRdflibStore
@@ -1284,7 +1287,7 @@ def test_fast_reject_predicate_keeps_a_row_the_filter_keeps_over_an_unbound_vari
     assert dictionary is not None  # the code path is active
     expr = filter_expr("!bound(?w) || ?v < ?w")
     conjunct = filters.Conjunct(expr, (V, W), filters.compiler.compile_fast(expr, (V, W), {}))
-    keep = filters.tuple_fast_reject_predicate(store, conjunct, [0, 1])
+    keep = filters.tuple_predicate(store, conjunct, [0, 1])
     assert keep((dictionary.encode(five), None)) is True
 
 
@@ -1305,7 +1308,6 @@ def test_canonical_spelling_round_trips_every_dictionary_term(tmp_path):
     from vortex_rdf import serialize_rdf
 
     from vortex_rdflib import VortexRdflibStore
-    from vortex_rdflib.terms import canonical_spelling
 
     nt = tmp_path / "spellings.nt"
     nt.write_text(
@@ -1370,35 +1372,41 @@ def test_kind_ranges_partition_the_dictionary(tmp_path):
         assert ranges.kind_of(code) == expected, (code, spelling)
 
 
-#: An XML Schema type SPARQL 1.1 names no operator for: what its values equal
-#: and how they order is left to the implementation (§17.4.1.7), and rdflib's
-#: evaluator decides it, as it always has. What SPARQL 1.1 does fix holds:
-#: no ordering against another type, no effective boolean value.
-YEAR = typed("2020", "gYear")
+#: Values of XML Schema types SPARQL 1.1 names no operator for. What they
+#: equal is left to the implementation (§17.4.1.7), and here it is what
+#: rdflib's own operator says; they have no order and no effective boolean
+#: value.
+YEAR, DAYS = typed("2020", "gYear"), typed("P9D", "dayTimeDuration")
 
 
 @pytest.mark.parametrize(
-    ("sparql_expr", "expected"),
+    ("sparql_expr", "spelling", "expected"),
     [
-        ("?v != 5", filters.values.UNKNOWN),
-        ('?v = "2020"', filters.values.UNKNOWN),
-        ('?v = "2021"^^xsd:gYear', filters.values.UNKNOWN),
-        ('?v < "2021"^^xsd:gYear', filters.values.UNKNOWN),
-        ("?v IN (1, 2)", filters.values.UNKNOWN),
-        ('?v = "2020"^^xsd:gYear', True),  # the same term
-        ('?v = "x"@en', False),  # a language-tagged string equals no other literal
-        ("?v = <http://ex.org/x>", False),
-        ('?v = "x"^^<http://ex.org/dt>', False),  # an error: an unknown datatype
-        ("?v < 5", False),  # no ordering across types: an error
-        ('?v < "12:00:00"^^xsd:time', False),
-        ("?v", False),  # no effective boolean value: an error
-        ("datatype(?v) = xsd:gYear", True),
+        ("?v != 5", YEAR, True),
+        ('?v = "2020"', YEAR, False),
+        ('?v = "2020"^^xsd:gYear', YEAR, True),
+        ('?v = "2021"^^xsd:gYear', YEAR, False),
+        ('?v != "2021"^^xsd:gYear', YEAR, False),  # rdflib cannot tell: an error
+        ('?v < "2021"^^xsd:gYear', YEAR, False),
+        ("?v IN (1, 2)", YEAR, False),
+        ("?v NOT IN (1, 2)", YEAR, True),
+        ('?v = "x"@en', YEAR, False),
+        ("?v = <http://ex.org/x>", YEAR, False),
+        ('?v = "x"^^<http://ex.org/dt>', YEAR, False),  # an error: an unknown datatype
+        ('?v != "x"^^<http://ex.org/dt>', YEAR, False),
+        ("?v < 5", YEAR, False),
+        ('?v < "12:00:00"^^xsd:time', YEAR, False),
+        ("?v", YEAR, False),
+        ("datatype(?v) = xsd:gYear", YEAR, True),
+        ('?v = "PT216H"^^xsd:dayTimeDuration', DAYS, True),  # one value
+        ('?v != "P8D"^^xsd:dayTimeDuration', DAYS, True),
+        ('?v > "P8D"^^xsd:dayTimeDuration', DAYS, False),
     ],
 )
-def test_a_type_sparql_leaves_open_is_compared_by_rdflib(sparql_expr, expected):
+def test_a_type_sparql_leaves_open_is_equal_as_rdflib_has_it(sparql_expr, spelling, expected):
     predicate = filters.compiler.compile_fast(filter_expr(sparql_expr), (V,), {})
     assert predicate is not None
-    assert fast_answer(predicate, YEAR) is expected
+    assert fast_answer(predicate, spelling) is expected
 
 
 def test_a_filter_over_rdflib_rows_keeps_nothing_per_row(vortex_files):
@@ -1421,6 +1429,6 @@ def test_a_filter_over_rdflib_rows_keeps_nothing_per_row(vortex_files):
         kept = [n for n in range(100) if keep(FrozenBindings(ctx, {v: Literal(n)}))]
         terms = store._terms()
         assert kept == list(range(11, 100))
-        assert terms.foreign == {} and terms.foreign_codes == {}
+        assert terms.foreign == {} and terms.foreign.codes == {}
     finally:
         query_scope.leave(token)

@@ -8,16 +8,15 @@ blocks.
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from itertools import compress
 from types import MappingProxyType
 
 from rdflib.plugins.sparql.evaluate import evalPart
-from rdflib.term import BNode, URIRef
 
 from .. import boundary, filters, query_scope, trace
-from ..filters import values
 from ..nodes import var_like
 from ..settings import SETTINGS
-from ..terms import BLANK, IRI, canonical_spelling, unparseable_iri
+from ..terms import BLANK, IRI, TermView, parseable_iri, spelling_of, view_of
 from . import algebra, bgp, matching, planner, probes, relation, solutions
 from .algebra import Block
 from .matching import Pattern
@@ -217,46 +216,42 @@ def _solve_subselect(ctx, store, node: algebra.SubSelect, frame: _Frame) -> Rela
     return rel
 
 
-def _constant_codes(store, terms: list) -> list:
-    """The dictionary codes of query constants, private negative ones for the
-    terms it does not hold.
+def _view_codes(store, views: list[TermView]) -> list[int]:
+    """The codes of terms, given by their views: the dictionary's, and a
+    private negative one for each term it does not hold
+    (``ForeignTerms.code``), whose rdflib term is made only once a solution
+    holds it (vortex-rdflib#111).
 
     One ``encode_many`` looks every spelling up, tolerant of spelling: the
     native layer canonicalizes a term the way its pattern parser does, so a
     miss means no match of any pattern could reach the term either. An IRI
-    of no IRI's form (:func:`~vortex_rdflib.terms.unparseable_iri`) is not
+    of no IRI's form (:func:`~vortex_rdflib.terms.parseable_iri`) is not
     looked up, and a term the native parser refuses reads as absent
-    (:func:`~vortex_rdflib.boundary.codes_of`): no file holds either, so
-    each gets a private code, as an unknown term does.
+    (:func:`~vortex_rdflib.boundary.codes_of`): no file holds either.
     """
-    if not terms:
+    if not views:
         return []
-    rejected = [unparseable_iri(term) for term in terms]
-    spellings = [canonical_spelling(t) for t, out in zip(terms, rejected, strict=True) if not out]
-    encoded = iter(boundary.codes_of(store, spellings) if spellings else ())
-    found = [None if out else next(encoded) for out in rejected]
+    possible = [view.kind != IRI or parseable_iri(view.lex) for view in views]
+    spellings = [spelling_of(view) for view in compress(views, possible)]
+    encoded = iter(boundary.codes_of(store, spellings))
+    found = [next(encoded) if held else None for held in possible]
+    foreign = store._terms().foreign
     return [
-        store._foreign_code(term) if code is None else code
-        for term, code in zip(terms, found, strict=True)
+        foreign.code(view) if code is None else code
+        for view, code in zip(views, found, strict=True)
     ]
 
 
-def _number_codes(store, numbers: list) -> list:
-    """The codes of computed numbers (``filters.values.number_term``), as
-    :func:`_constant_codes` gives the literals rdflib makes of them, without
-    making the literals the dictionary lacks (vortex-rdflib#111). One
-    ``encode_many`` looks up every number's spelling, its literal's
-    (``values.written_spelling``); a number it misses gets the negative code
-    its literal would get, with the literal's term view
-    (``store._number_code``)."""
-    if not numbers:
-        return []
-    written = [values.written_number(number) for number in numbers]
-    found = boundary.codes_of(store, [values.written_spelling(view) for view in written])
-    return [
-        store._number_code(view) if code is None else code
-        for view, code in zip(written, found, strict=True)
-    ]
+def _constant_codes(store, terms: list) -> list[int]:
+    """The codes of rdflib terms, constants of the query or values rdflib
+    computed (:func:`_view_codes`): one the dictionary lacks comes back as it
+    was given."""
+    codes = _view_codes(store, [view_of(term) for term in terms])
+    foreign = store._terms().foreign
+    for code, term in zip(codes, terms, strict=True):
+        if code < 0:
+            foreign.setdefault(code, term)
+    return codes
 
 
 def _solve_filter(ctx, store, node: algebra.Filter, frame: _Frame) -> Relation:
@@ -531,7 +526,7 @@ def _binds_terms(store, rel: Relation, rows: list, var, any_kind: bool) -> bool:
     Equal codes are one RDF term, and distinct codes distinct terms, for any
     kind: the dictionary holds twins as one term (``"a"@EN`` is ``"a"@en``,
     ``"b"^^xsd:string`` is ``"b"``), and a query's constant gets a private
-    code only when no stored term is its twin (:func:`_constant_codes`)."""
+    code only when no stored term is its twin (:func:`_view_codes`)."""
     if var in rel.nullable:
         return False
     index = rel.schema.index(var)
@@ -541,11 +536,8 @@ def _binds_terms(store, rel: Relation, rows: list, var, any_kind: bool) -> bool:
     if any_kind:
         return True
     kind_of = store._opened().codes.kind_ranges.kind_of
-    foreign = store._terms().foreign
-    return all(
-        isinstance(foreign[code], (URIRef, BNode)) if code < 0 else kind_of(code) in (IRI, BLANK)
-        for code in codes
-    )
+    views = store._terms().foreign.views
+    return all((views[code].kind if code < 0 else kind_of(code)) in (IRI, BLANK) for code in codes)
 
 
 def _reject_env_references(plan, env) -> None:

@@ -287,16 +287,22 @@ def test_tier3_keeps_the_answer(
     assert [1, 2] in _plans(events)
 
 
-def test_a_filter_over_the_native_rows_keeps_tier3_below_it(graph, monkeypatch, capsys):
-    """A FILTER that pushes nothing into the BGP leaves tier 3 in place under
-    it: its conjunct, over two variables the native rows bind and with no
-    native or fast route, tests those rows before rdflib finishes them, and
-    nothing is handed back."""
+@pytest.mark.parametrize(
+    "condition",
+    [
+        f'CONCAT(STR(?s), STR(?x)) != "{EX}ts0{EX}tx0"',
+        "?s != :ts0",
+        f'STRLEN(STRAFTER(STR(?x), "{EX}tx0")) > 0 || STR(?x) != "{EX}tx0"',
+    ],
+    ids=["two-vars", "keep", "one-var"],
+)
+def test_a_filter_over_the_native_rows_keeps_tier3_below_it(graph, monkeypatch, capsys, condition):
+    """A FILTER over variables the native rows bind leaves tier 3 in place
+    under it: a conjunct of one of them narrowed the pattern that binds it,
+    one over two tests the rows before rdflib finishes them, and nothing is
+    handed back."""
     monkeypatch.setattr(SETTINGS, "pair_budget", 0)
-    sparql = (
-        _PREFIX + f"SELECT ?s ?c ?d WHERE {{ {_TIER_BODY} "
-        f'FILTER(CONCAT(STR(?s), STR(?x)) != "{EX}ts0{EX}tx0") }}'
-    )
+    sparql = _PREFIX + f"SELECT ?s ?c ?d WHERE {{ {_TIER_BODY} FILTER({condition}) }}"
     (with_pushdown, without_pushdown), events = _traced_both_ways(
         graph, monkeypatch, capsys, sparql
     )

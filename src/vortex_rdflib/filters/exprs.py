@@ -8,7 +8,7 @@ body is walked in its translated form.
 from collections.abc import Iterator
 
 from rdflib.plugins.sparql.parserutils import CompValue
-from rdflib.term import Variable
+from rdflib.term import URIRef, Variable
 
 from ..nodes import field, term_class, var_like
 from ..terms import BLANK, IRI, LITERAL
@@ -26,6 +26,16 @@ KIND_BUILTINS = {
 
 
 _EXISTS = ("Builtin_EXISTS", "Builtin_NOTEXISTS")
+
+#: How rdflib's parser spells an empty list of operands, ``IN ()`` say.
+_NIL = URIRef("http://www.w3.org/1999/02/22-rdf-syntax-ns#nil")
+
+
+def operand_list(nodes) -> list:
+    """The operands a field holds where the grammar has a list of them."""
+    if isinstance(nodes, list):
+        return nodes
+    return [] if nodes is None or nodes == _NIL else [nodes]
 
 
 def _walk(node) -> Iterator[object]:
@@ -58,8 +68,15 @@ def _walk(node) -> Iterator[object]:
             stack.extend(reversed(node))
 
 
-def _named(node, names) -> bool:
-    return isinstance(node, CompValue) and node.name in names
+def _nodes(tree, names) -> Iterator[CompValue]:
+    """Every node of ``tree`` whose name is among ``names``."""
+    return (n for n in _walk(tree) if isinstance(n, CompValue) and n.name in names)
+
+
+def _holds(tree, names) -> bool:
+    """Whether ``tree`` has a node whose name is among ``names``. A call
+    without operands, ``RAND()`` say, is an empty mapping, and false itself."""
+    return next(_nodes(tree, names), None) is not None
 
 
 def expr_vars(node) -> list:
@@ -71,19 +88,24 @@ def expr_vars(node) -> list:
 def has_minus(node) -> bool:
     """Whether an algebra tree or an expression holds a MINUS, one in an
     EXISTS body included."""
-    return any(_named(n, ("Minus",)) for n in _walk(node))
+    return _holds(node, ("Minus",))
 
 
 def has_exists(node) -> bool:
     """Whether an expression holds an EXISTS or a NOT EXISTS."""
-    return any(_named(n, _EXISTS) for n in _walk(node))
+    return _holds(node, _EXISTS)
 
 
 def is_impure(node) -> bool:
     """Whether an expression calls a builtin that draws anew on each call
     (``RAND``, ``UUID``, ``STRUUID``, ``BNODE``), one in an EXISTS body
     included."""
-    return any(_named(n, _IMPURE) for n in _walk(node))
+    return _holds(node, _IMPURE)
+
+
+def calls(node) -> Iterator[CompValue]:
+    """Every call of a function by its IRI in an expression, a cast's too."""
+    return _nodes(node, ("Function",))
 
 
 #: What :func:`value_key` puts for the variable an expression reads.

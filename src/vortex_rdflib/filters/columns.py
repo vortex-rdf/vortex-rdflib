@@ -20,7 +20,7 @@ from vortex_rdf import CodeValues, GroupFold, U64Column, fold_by_group
 from .. import boundary
 from ..code_columns import code_column, first_stored
 from ..terms import IRI
-from .values import DECIMAL_RANK, DOUBLE_RANK, FLOAT_RANK, INTEGER_RANK
+from .numeric import DECIMAL_RANK, DOUBLE_RANK, FLOAT_RANK, INTEGER_RANK
 
 
 class NumberRead(NamedTuple):
@@ -159,7 +159,7 @@ def _doubtful_rows(doubles) -> list[int]:
     nearest float may not be the number's: a double exactly halfway between
     two floats, where the number itself decides, and one but zero below the
     normal floats, whose halfway points are elsewhere
-    (:func:`.values._nearest_single`). Found a byte of every double at a
+    (:func:`.numeric.nearest_single`). Found a byte of every double at a
     time, so that a column of numbers without one costs no step a row."""
     raw = memoryview(doubles).cast("B")
     doubtful = []

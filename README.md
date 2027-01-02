@@ -206,16 +206,21 @@ where in the code it runs, is described in
 [docs/pushdown.md](docs/pushdown.md); the switches to disable or narrow it
 are in the table below.
 
-**FILTER semantics.** Where rdflib's evaluator and SPARQL 1.1 disagree —
+**Expression semantics.** Where rdflib's evaluator and SPARQL 1.1 disagree —
 ill-typed literals, NaN, comparisons across types, `IN`, errors through `&&`
-and `||`, numeric type promotion, language-tag case — a FILTER the pushdown
-evaluates gives the specification's answer, over the terms as the data writes
-them. rdflib's semantics remain where rdflib evaluates: with the pushdown off,
-for a node the pushdown hands back (other than a FILTER over its rows), for a
-FILTER expression outside the shapes the pushdown compiles, and for comparisons
-of the XML Schema types SPARQL 1.1 leaves to the implementation (`xsd:time`,
-the durations, `xsd:gYear`, …). [docs/pushdown.md](docs/pushdown.md#sparql-semantics)
-lists every case.
+and `||`, numeric type promotion, language-tag case, `SUBSTR`, dates Python
+does not read — an expression the pushdown evaluates gives the specification's
+answer, over the terms as the data writes them, in a `FILTER`, a `HAVING`, a
+`BIND`, a `SELECT`, an `ORDER BY` and an aggregate alike. rdflib's semantics
+remain where rdflib evaluates: with the pushdown off, and for a node the
+pushdown hands back (other than a FILTER over its rows).
+[docs/pushdown.md](docs/pushdown.md#sparql-semantics) lists every case.
+
+**Your own functions.** A function registered with rdflib's
+`register_custom_function` is called with its operands' terms, as rdflib calls
+it. It is taken to answer alike for the same terms: a `FILTER`, an `ORDER BY`
+and an aggregate call it once for each distinct operands, not once per row. A
+`BIND` or a `SELECT` expression calls it for each solution.
 
 **File-backed vs in-memory.** The default open is file-backed: vortex-rdf
 memory-maps the `.vortex` file, so a query reads only the parts of the file it
@@ -276,7 +281,7 @@ value it refuses raises `ValueError`, naming the variable.
 | `VORTEX_RDF_DISABLE_CODE_PATH=1` | Force the N-Triples string path instead of `u64` codes |
 | `VORTEX_RDF_DISABLE_PUSHDOWN=1` | Keep rdflib's default evaluator for every operator (see [docs/pushdown.md](docs/pushdown.md)) |
 | `VORTEX_RDF_PUSHDOWN_OPS=<list>` | Only push down the listed algebra nodes (`BGP,Filter,Project,...`; `bgp` = basic graph patterns only) |
-| `VORTEX_RDF_FILTER_FAST=0` | Evaluate every FILTER value through rdflib's expression evaluator (still once per distinct value), with rdflib's semantics |
+| `VORTEX_RDF_FILTER_FAST=0` | Evaluate every expression through rdflib's expression evaluator, with rdflib's semantics (a FILTER still once per distinct value) |
 | `VORTEX_RDF_NATIVE_FILTERS=0` | Evaluate no FILTER conjunct inside vortex-rdf (no `filter_codes`, `filter_codes_all` or `filter_ranges_all` calls, and no FILTER applied inside the scans): every value goes through the Python routes |
 | `VORTEX_RDF_PAIR_BUDGET=<n>` | The most row pairs one join step of a basic graph pattern builds at once: an integer of at least 0, 16,777,216 by default. A step over it is streamed, reordered around or left to rdflib (see [docs/pushdown.md](docs/pushdown.md#the-pair-budget)) |
 | `VORTEX_RDF_CODE_PREDICATES=0` | Ablation: answer kind tests, IRI equality and IRI inequality through decoded values, not as code ranges and code sets |
@@ -427,7 +432,7 @@ python -m bench.bsbm.compare bench/bsbm-data/baseline.json bench/bsbm-data/run.j
 
 A rule found by profiling one benchmark can fit that benchmark's data, or the
 way its queries are written. `bench/generic` looks for such rules on seven
-generated graphs that resemble neither BSBM nor WatDiv, in three ways:
+generated graphs that resemble neither BSBM nor WatDiv, in four ways:
 
 ```bash
 # 81 questions, each asked in several forms that mean the same: how far apart are their times?
@@ -435,6 +440,8 @@ python -m bench.generic.run wiki 60
 python -m bench.generic.run wiki 60 --first 10 --only labels   # does a LIMIT stop each form early?
 # random patterns with the answers Oxigraph gives, for any engine to check against
 python -m bench.generic.patterns 1 2000 patterns.jsonl
+# random expressions, each in several clauses and forms: has it one value?
+python -m bench.generic.expressions 1 500
 # the graphs and the questions as files, for another engine
 python -m bench.generic.graphs wiki 60 wiki.nt
 python -m bench.generic.questions questions.json

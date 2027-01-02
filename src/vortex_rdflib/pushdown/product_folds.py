@@ -10,7 +10,7 @@ from itertools import compress
 from typing import Any
 
 from .. import trace
-from ..filters import values
+from ..filters import numeric
 from . import folding, grouping, products
 from .answers import Answer
 
@@ -291,8 +291,8 @@ class _Kept:
             found = self._classes[column] = _Classes(self.column(column))
         return found
 
-    def total(self, sums: values.ExactSums, member: int) -> tuple:
-        """The part (:class:`~vortex_rdflib.filters.values.ExactSums`) of
+    def total(self, sums: numeric.ExactSums, member: int) -> tuple:
+        """The part (:class:`~vortex_rdflib.filters.numeric.ExactSums`) of
         the numbers of the value rows the key row keeps: of them all, less
         those of the rows a NOT EXISTS skips, or those of the rows an EXISTS
         keeps."""
@@ -403,9 +403,9 @@ def _fold_kept(ctx, store, folds, columns, value_rows, slices: list, folded: dic
     adds up each key row's kept numbers (:func:`_sum_kept`); a DISTINCT one
     sums each class of equal values the group keeps once."""
     for fold, j in zip(folds, columns, strict=True):
-        table, results = folding._arguments(ctx, store, fold, {row[j] for row in value_rows})
+        table, results = folding._arguments(store, fold, {row[j] for row in value_rows})
         name, answer = fold.agg.name, folded[fold.res]
-        # MIN, MAX and SAMPLE answer a code, whose term is decoded below.
+        # MIN, MAX and SAMPLE pick a code, whose value is read below.
         picked: list = []
         for kept, groups, at in slices:
             column = kept.column(j)
@@ -426,7 +426,7 @@ def _fold_kept(ctx, store, folds, columns, value_rows, slices: list, folded: dic
                         picked.append((i, code, None))
                     else:
                         picked.append((i, folding._extremum(seq, table, fold), seq))
-        for i, term in folding._answer_picked(ctx, store, fold, picked, results).items():
+        for i, term in folding._answer_picked(ctx, fold, picked, results).items():
             answer[i] = term
 
 
@@ -448,8 +448,8 @@ def _sum_kept(fold: folding._Fold, entries: list, kept: _Kept, groups: list) -> 
         if alike:
             total = next(totals)
             if average:
-                total = values.numeric_average(total, group.rows)
-            terms.append(values.number_term(total))
+                total = numeric.numeric_average(total, group.rows)
+            terms.append(numeric.number_term(total))
         else:
             terms.append(folding._sum(kept.gather(entries, group.members), average))
     return terms
@@ -459,24 +459,24 @@ def _uniform_totals(rank: int, entries: list, kept: _Kept, groups: list) -> list
     """The sum of each of ``groups``, whose values are all numbers of the
     rank ``rank``. Integers and decimals add up exactly, so their sum is the
     value group's total less the numbers of the rows a NOT EXISTS skips, or
-    the numbers an EXISTS keeps (:class:`~vortex_rdflib.filters.values.ExactSums`).
+    the numbers an EXISTS keeps (:class:`~vortex_rdflib.filters.numeric.ExactSums`).
     Floats and doubles are summed in order, a key row's kept numbers after
     another: the groups of one key row each in one native call, those whose
     key rows keep the same value rows once
-    (:func:`~vortex_rdflib.filters.values.selected_sums`), and a group of
+    (:func:`~vortex_rdflib.filters.numeric.selected_sums`), and a group of
     several in Python, as its sum runs on from one key row to the next."""
     numbers = [entry[1] if type(entry) is tuple and entry[0] == rank else None for entry in entries]
-    if values.sums_exactly(rank):
-        sums = values.ExactSums(rank, numbers)
+    if numeric.sums_exactly(rank):
+        sums = numeric.ExactSums(rank, numbers)
         return [sums.join([kept.total(sums, m) for m in group.members]) for group in groups]
     alone = {kept.part(g.members[0]): g.members[0] for g in groups if len(g.members) == 1}
     selections = [kept.picked(m) or () for m in alone.values()]
     all_but = kept.negate or kept.matched is None
-    found = values.selected_sums(rank, numbers, selections, all_but)
+    found = numeric.selected_sums(rank, numbers, selections, all_but)
     of_part = dict(zip(alone, found, strict=True))
     return [
         of_part[kept.part(group.members[0])]
         if len(group.members) == 1
-        else values.uniform_sum(rank, [kept.select(numbers, m) for m in group.members])
+        else numeric.uniform_sum(rank, [kept.select(numbers, m) for m in group.members])
         for group in groups
     ]

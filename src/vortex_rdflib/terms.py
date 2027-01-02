@@ -24,6 +24,10 @@ from .nodes import TERM_CLASSES, term_class
 #: node of any other class is looked up (:func:`~vortex_rdflib.nodes.term_class`).
 _EXACT_TERMS = frozenset(TERM_CLASSES)
 
+#: XML Schema's namespace, and its datatype of a literal without one.
+XSD = "http://www.w3.org/2001/XMLSchema#"
+XSD_STRING = XSD + "string"
+
 LITERAL = "literal"
 IRI = "iri"
 BLANK = "blank"
@@ -72,7 +76,7 @@ class TermView:
     (``None`` for plain and language-tagged literals) and ``lang`` the
     language tag; for an IRI ``lex`` is the IRI, for a blank node the label.
     ``operand`` is the number the view reads as, kept by the first read
-    (``filters.values.numeric_operand``), and ``compared`` the value it
+    (``filters.numeric.numeric_operand``), and ``compared`` the value it
     compares as, a date's or a dateTime's among them
     (``filters.values.literal_value``); each is :data:`UNREAD` until
     then: a view compared on many rows is parsed once.
@@ -129,7 +133,6 @@ def parse_spelling(spelling: str) -> TermView:
     raise ValueError(f"unrecognized term spelling: {spelling!r}")
 
 
-_XSD_STRING = "http://www.w3.org/2001/XMLSchema#string"
 _ESCAPE_TABLE = {
     "\\": "\\\\",
     '"': '\\"',
@@ -156,26 +159,22 @@ def escape(text: str) -> str:
     return "".join(out)
 
 
+def spelling_of(view: TermView) -> str:
+    """The spelling the dictionary holds the term of ``view`` by, the inverse
+    of :func:`parse_spelling`: no ``^^xsd:string``, the store's escapes."""
+    if view.kind == IRI:
+        return f"<{view.lex}>"
+    if view.kind == BLANK:
+        return f"_:{view.lex}"
+    body = f'"{escape(view.lex)}"'
+    if view.lang:
+        return f"{body}@{view.lang}"
+    return body if view.dt is None or view.dt == XSD_STRING else f"{body}^^<{view.dt}>"
+
+
 def canonical_spelling(node) -> str:
-    """The spelling the dictionary would hold for an rdflib term — the
-    inverse of ``parse_spelling`` for what ``encode`` needs: lowercase
-    language tags, no ``^^xsd:string``, the store's escapes."""
-    cls = type(node)
-    if cls not in _EXACT_TERMS:
-        cls = term_class(node)
-    if cls is URIRef:
-        return f"<{node}>"
-    if cls is BNode:
-        return f"_:{node}"
-    if cls is Literal:
-        body = f'"{escape(str(node))}"'
-        if node.language:
-            return f"{body}@{node.language.lower()}"
-        datatype = node.datatype
-        if datatype is None or str(datatype) == _XSD_STRING:
-            return body
-        return f"{body}^^<{datatype}>"
-    raise TypeError(f"not an RDF term: {node!r}")
+    """The spelling the dictionary would hold for an rdflib term."""
+    return spelling_of(view_of(node))
 
 
 def view_of(node) -> TermView:
@@ -194,7 +193,7 @@ def view_of(node) -> TermView:
         if node.language:
             return TermView(LITERAL, str(node), lang=node.language.lower())
         datatype = node.datatype
-        if datatype is None or str(datatype) == _XSD_STRING:
+        if datatype is None or str(datatype) == XSD_STRING:
             return TermView(LITERAL, str(node))
         return TermView(LITERAL, str(node), dt=str(datatype))
     raise TypeError(f"not an RDF term: {node!r}")
@@ -205,14 +204,11 @@ def view_of(node) -> TermView:
 _IRI_FORM = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*:[^\x00-\x20<>"{}|^`\\]*')
 
 
-def unparseable_iri(node) -> bool:
-    """Whether ``node`` is an IRI without the form of every IRI vortex-rdf
-    parses — a relative one (no BASE), say. It is no term of a file, and the
-    native parser rejects its spelling."""
-    cls = type(node)
-    if cls not in _EXACT_TERMS:
-        cls = term_class(node)
-    return cls is URIRef and _IRI_FORM.fullmatch(node) is None
+def parseable_iri(iri: str) -> bool:
+    """Whether ``iri`` has the form of every IRI vortex-rdf parses. One
+    without it — a relative one (no BASE), say — is no term of a file, and
+    the native parser rejects its spelling."""
+    return _IRI_FORM.fullmatch(iri) is not None
 
 
 #: The characters of an ASCII IRI (RFC 3986) besides its delimiters: the
@@ -381,7 +377,7 @@ class KindRanges:
 
 
 #: xsd:integer, and its suffix after a literal's closing quote.
-XSD_INTEGER = URIRef("http://www.w3.org/2001/XMLSchema#integer")
+XSD_INTEGER = URIRef(XSD + "integer")
 INTEGER_SUFFIX = f"^^<{XSD_INTEGER}>"
 
 
@@ -433,6 +429,18 @@ def _as_written(lexical: str, datatype: URIRef) -> Literal:
     for slot in Literal.__slots__:
         setattr(written, slot, getattr(literal, slot))
     return written
+
+
+def term_of(view: TermView) -> URIRef | BNode | Literal:
+    """The rdflib term of a term view, the inverse of :func:`view_of`: a
+    literal with the view's lexical form (:func:`_as_written`)."""
+    if view.kind == IRI:
+        return URIRef(view.lex)
+    if view.kind == BLANK:
+        return BNode(view.lex)
+    if view.lang:
+        return Literal(view.lex, lang=view.lang)
+    return Literal(view.lex) if view.dt is None else _as_written(view.lex, URIRef(view.dt))
 
 
 #: rdflib's own language-tag check, which ``Literal`` applies; ``None`` in an

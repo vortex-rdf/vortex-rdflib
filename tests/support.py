@@ -5,7 +5,7 @@ small stores, and FILTER expressions as rdflib's parser builds them."""
 import json
 import weakref
 
-from rdflib import Dataset, Graph, Variable
+from rdflib import Dataset, Graph, Literal, Variable
 from rdflib.plugins.sparql.algebra import translateQuery
 from rdflib.plugins.sparql.parser import parseQuery
 from rdflib.plugins.sparql.sparql import QueryContext
@@ -13,11 +13,13 @@ from vortex_rdf import U64Column, serialize_rdf
 
 from vortex_rdflib import (
     VortexRdflibStore,
+    query_scope,
     register_sparql_pushdown,
     trace,
     unregister_sparql_pushdown,
 )
 from vortex_rdflib.open_file import Codes
+from vortex_rdflib.pushdown import answers
 from vortex_rdflib.terms import KindRanges
 
 XSD = "http://www.w3.org/2001/XMLSchema#"
@@ -27,6 +29,29 @@ def row_key(row):
     # rdflib's term ordering is not total (NaN literals), so sort on the
     # N-Triples spellings, which is.
     return tuple("" if term is None else term.n3() for term in row)
+
+
+#: The special values of a float and a double as rdflib writes those it
+#: computes, which no XML Schema number spells, and as XML Schema does.
+_SPECIAL = {"inf": "INF", "-inf": "-INF", "nan": "NaN"}
+
+
+def as_rdf_writes(rows) -> list[tuple]:
+    """rdflib's ``rows`` with each term as RDF 1.1 and XML Schema write it:
+    an ``xsd:string`` a simple literal, and a special value it computed by
+    its XML Schema name."""
+
+    def written(term):
+        if not isinstance(term, Literal):
+            return term
+        if str(term.datatype) == f"{XSD}string":
+            return Literal(str(term))
+        if str(term.datatype) not in (f"{XSD}float", f"{XSD}double"):
+            return term
+        lexical = _SPECIAL.get(str(term), str(term))
+        return Literal(lexical, datatype=term.datatype, normalize=False)
+
+    return [tuple(map(written, row)) for row in rows]
 
 
 def run(graph, sparql):
@@ -277,6 +302,22 @@ class NativeSpy:
 
     def names(self) -> list[str]:
         return [name for name, _ in self.calls]
+
+
+def terms_made(monkeypatch) -> list:
+    """The rdflib term made of each value a solution holds that no
+    dictionary does, in order: one a code stands for (``ForeignTerms``) or a
+    group's (``answers.Answer.solutions``)."""
+    made: list = []
+    plain = query_scope.term_of
+
+    def spy(view):
+        made.append(term := plain(view))
+        return term
+
+    for module in (query_scope, answers):
+        monkeypatch.setattr(module, "term_of", spy)
+    return made
 
 
 def native_spy(graph) -> NativeSpy:

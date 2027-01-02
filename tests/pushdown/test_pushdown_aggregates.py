@@ -16,6 +16,7 @@ from rdflib import Graph, Literal, URIRef
 from rdflib.namespace import XSD
 from tests import oracle
 from tests.support import (
+    as_rdf_writes,
     counting_term_dict,
     left_to_rdflib,
     row_key,
@@ -26,7 +27,7 @@ from tests.support import (
 )
 
 from vortex_rdflib import VortexRdflibStore, filters, register_sparql_pushdown
-from vortex_rdflib.filters import values
+from vortex_rdflib.filters import numeric
 from vortex_rdflib.pushdown import relation
 from vortex_rdflib.settings import SETTINGS
 
@@ -262,7 +263,8 @@ def test_departures_from_rdflib_give_the_specification(
 
 #: Where rdflib folds as the specification does: each aggregate's exact
 #: term equals rdflib's over the same rows, in the same order — ties and
-#: SAMPLE included, which take the first row.
+#: SAMPLE included, which take the first row — but for the names rdflib
+#: writes an infinity and NaN by (``as_rdf_writes``).
 AGREEMENTS = {
     "an average past 28 digits": (
         [typed("1", "integer"), typed("2", "integer"), typed("2", "integer")],
@@ -313,7 +315,8 @@ def test_agrees_with_rdflib_where_rdflib_folds_as_specified(
     ):
         rows, taken = _taken(graph, sparql, capsys, monkeypatch)
         assert taken, sparql
-        assert rows == _rdflib_over_the_same_rows(graph, sparql, monkeypatch), sparql
+        theirs = _rdflib_over_the_same_rows(graph, sparql, monkeypatch)
+        assert rows == as_rdf_writes(theirs), sparql
 
 
 def test_groups_without_values(tmp_path, capsys, monkeypatch):
@@ -497,7 +500,8 @@ def test_min_and_max_beyond_numbers_are_rdflibs(tmp_path, capsys, monkeypatch, v
         ):
             rows, taken = _taken(graph, sparql, capsys, monkeypatch)
             assert taken, sparql
-            assert rows == _rdflib_over_the_same_rows(graph, sparql, monkeypatch), sparql
+            theirs = _rdflib_over_the_same_rows(graph, sparql, monkeypatch)
+            assert rows == as_rdf_writes(theirs), sparql
 
 
 #: MIN and MAX of an expression that is an error on a row of a group
@@ -703,7 +707,7 @@ def test_a_columnar_group_folds_its_rows_in_order(tmp_path, capsys, monkeypatch)
     assert taken
     expected = {group: (held[0], firsts[group]) for group, held in sums.items()}
     # A float's shortest spelling reads back as that float at single precision.
-    found = {group: (values._single(float(total)), first) for group, total, first in rows}
+    found = {group: (numeric._single(float(total)), first) for group, total, first in rows}
     assert found == expected
 
 
@@ -722,9 +726,9 @@ def test_bi_q8_decodes_no_price(tmp_path, monkeypatch):
     counting = counting_term_dict(graph)
     register_sparql_pushdown()
     parsed: list = []
-    original = values._parsed_number
+    original = numeric.parsed_number
     monkeypatch.setattr(
-        values, "_parsed_number", lambda dt, lex: parsed.append(lex) or original(dt, lex)
+        numeric, "parsed_number", lambda dt, lex: parsed.append(lex) or original(dt, lex)
     )
     rows = run(graph, PREFIXES + _BSBM_Q8)
     assert counting.decoded == len(rows) == 7
@@ -804,9 +808,9 @@ def test_an_average_only_a_filter_reads_is_kept_as_its_number(tmp_path, monkeypa
     register_sparql_pushdown()
     averages = {str(avg) for _, avg in run(graph, PREFIXES + _BSBM_AVERAGE)}
     parsed: list = []
-    original = values._parsed_number
+    original = numeric.parsed_number
     monkeypatch.setattr(
-        values, "_parsed_number", lambda dt, lex: parsed.append(lex) or original(dt, lex)
+        numeric, "parsed_number", lambda dt, lex: parsed.append(lex) or original(dt, lex)
     )
     with _floats_made(monkeypatch) as made:
         rows = run(graph, PREFIXES + _BSBM_Q8)
@@ -832,9 +836,9 @@ def test_a_having_reads_its_averages_as_numbers(tmp_path, monkeypatch):
     register_sparql_pushdown()
     averages = {str(avg) for _, avg in run(graph, PREFIXES + _BSBM_AVERAGE)}
     parsed: list = []
-    original = values._parsed_number
+    original = numeric.parsed_number
     monkeypatch.setattr(
-        values, "_parsed_number", lambda dt, lex: parsed.append(lex) or original(dt, lex)
+        numeric, "parsed_number", lambda dt, lex: parsed.append(lex) or original(dt, lex)
     )
     with _floats_made(monkeypatch) as made:
         rows = run(graph, PREFIXES + sparql)
@@ -845,11 +849,10 @@ def test_a_having_reads_its_averages_as_numbers(tmp_path, monkeypatch):
     assert {str(product): int(below) for product, below in rows} == theirs
 
 
-#: Groups whose sums and averages rdflib writes otherwise than the number's
-#: shortest spelling: an average whose shortest float spelling has an
-#: exponent (``"9.25e+03"``, which rdflib writes ``"9250.0"``), a float sum
-#: past the float range (``"INF"``, written ``"inf"``), a double, a
-#: decimal average and an integer sum.
+#: Groups of each number type: a float average whose shortest digits Python
+#: would write with an exponent (``"9.25e+03"``), a float sum past the float
+#: range, a double whose shortest digits are seventeen, a decimal average and
+#: an integer sum.
 WRITTEN = {
     "g0": [typed("9250", "float"), typed("9250", "float")],
     "g1": [typed("3e38", "float"), typed("3e38", "float")],
@@ -858,12 +861,11 @@ WRITTEN = {
 }
 
 
-def test_an_aggregate_s_number_is_written_as_rdflib_writes_its_literal(tmp_path):
-    """A sub-SELECT's sums and averages, kept as codes and joined, are
-    written out as the literals rdflib makes of them, the terms the
-    aggregate alone answers: a number given its code without its literal
-    (vortex-rdflib#111) has it made, as rdflib writes it, once a solution
-    holds it."""
+def test_an_aggregate_s_number_is_one_term_alone_and_joined(tmp_path):
+    """A sub-SELECT's sums and averages, kept as codes and joined, are the
+    terms the aggregate alone answers: a number given its code without its
+    literal (vortex-rdflib#111) has it made once a solution holds it, written
+    as rdflib writes it but for an infinity, which has XML Schema's name."""
     lines = []
     for group, held in WRITTEN.items():
         for i, value in enumerate(held):
@@ -883,7 +885,7 @@ def test_an_aggregate_s_number_is_written_as_rdflib_writes_its_literal(tmp_path)
     written = {str(g)[len(EX) :]: (total, average) for g, total, average in joined}
     assert written["g0"][1] == Literal("9250.0", datatype=XSD.float)
     assert str(written["g0"][1]) == "9250.0"
-    assert str(written["g1"][0]) == str(written["g1"][1]) == "inf"
+    assert str(written["g1"][0]) == str(written["g1"][1]) == "INF"
     assert written["g2"][0] == Literal(repr(0.1 + 0.2), datatype=XSD.double)
     assert written["g3"] == (Literal(3), Literal("1.5", datatype=XSD.decimal))
 

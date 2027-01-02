@@ -46,27 +46,20 @@ shape.
 """
 
 import re
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import ClassVar, NamedTuple
 
 from rdflib.plugins.sparql.parserutils import CompValue
-from rdflib.term import Literal, URIRef
 from vortex_rdf import TermPredicate, U64Column
 
 from .. import boundary, keeps, trace
-from ..nodes import field, term_class, var_like
-from ..terms import (
-    BLANK,
-    IRI,
-    LITERAL,
-    KindRanges,
-    canonical_spelling,
-    unparseable_iri,
-    view_of,
-)
-from . import values
-from .values import NUMERIC_TYPES, RDF_NIL, XSD_DATE, XSD_DATETIME
+from ..nodes import field, var_like
+from ..terms import BLANK, IRI, LITERAL, KindRanges, TermView, parseable_iri, spelling_of
+from . import compiler, exprs, regex, values
+from .dates import XSD_DATE, XSD_DATETIME
+from .errors import ERROR
+from .numeric import NUMERIC_TYPES
 
 
 class FilterCodes(NamedTuple):
@@ -356,88 +349,90 @@ def _text_shape(node, var) -> tuple[str | None, bool] | None:
     return None
 
 
-def _string_function_shape(expr, var, consts) -> FilterCodes | None:
+#: The term view an operand evaluates to that reads none of the block's
+#: variables, ``None`` for any other operand (:func:`.compiler.constant`).
+Constant = Callable[[object], TermView | None]
+
+
+def _string_function_shape(expr, var, constant: Constant) -> FilterCodes | None:
     """CONTAINS, STRSTARTS or STRENDS of ``var``'s text and a string constant.
 
-    rdflib's ``_compatibleStrings`` makes a tagged constant demand the text's
-    own tag, compared as written: ``STR()`` text has none (an error for every
-    value) and a stored tag is lower-case, so a tag that is not lower-case
-    never matches either. Both stay with the Python routes."""
+    A tagged constant demands the text's own tag (argument compatibility,
+    §17.4.3.1.2), and ``STR()`` text has none: that is an error for every
+    value, which the Python routes answer."""
     text = _text_shape(field(expr, "arg1"), var)
-    constant = _constant_term(field(expr, "arg2"), consts)
-    if text is None or constant is None or not values.string_like(view_of(constant)):
+    string = constant(field(expr, "arg2"))
+    if text is None or string is None or not values.string_like(string):
         return None
     case, as_str = text
-    language = constant.language
-    if language is not None and (as_str or language != language.lower()):
+    if string.lang and as_str:
         return None
-    kind = _STRING_FUNCTIONS[expr.name]
-    return FilterCodes(kind, canonical_spelling(constant), case=case, as_str=as_str)
+    return FilterCodes(_STRING_FUNCTIONS[expr.name], spelling_of(string), case=case, as_str=as_str)
 
 
-def _regex_shape(expr, var, consts) -> FilterCodes | None:
-    """REGEX of ``var``'s text with a pattern and flags read once, as the
-    fast route reads them (:func:`values.regex_spec`). A pattern or flags
-    every call errs on, a pattern only rdflib can compile, and XPath's ``x``
-    and ``q``, which vortex-rdf does not read, stay with the Python
-    routes."""
+#: The flags vortex-rdf reads as XPath does. It has no ``x`` and no ``q``.
+_NATIVE_FLAGS = frozenset("ism")
+
+
+def _regex_shape(expr, var, constant: Constant) -> FilterCodes | None:
+    """REGEX of ``var``'s text with a constant pattern and flags. A pattern
+    or flags every call errs on, and a pattern the Python routes cannot
+    compile, which then fails the query, stay with them."""
     text = _text_shape(field(expr, "text"), var)
-    if text is None:
+    given = field(expr, "flags")
+    pattern = constant(field(expr, "pattern"))
+    flags = regex.NO_FLAGS if given is None else constant(given)
+    if text is None or pattern is None or flags is None:
         return None
-    spec = values.regex_spec(expr, consts)
-    if not isinstance(spec, values.RegexSpec) or "x" in spec.flags or "q" in spec.flags:
+    if not (values.simple_literal(pattern) and values.simple_literal(flags)):
+        return None
+    if not _NATIVE_FLAGS.issuperset(flags.lex):
+        return None
+    try:
+        if regex.compiled(pattern.lex, flags.lex) is ERROR:
+            return None
+    except regex.COMPILE_ERRORS:
         return None
     case, as_str = text
-    return FilterCodes("regex", spec.pattern, flags=spec.flags, case=case, as_str=as_str)
+    return FilterCodes("regex", pattern.lex, flags=flags.lex, case=case, as_str=as_str)
 
 
-def _iri_spelling(node, consts) -> str | None:
-    """The spelling of the IRI an operand without block variables evaluates
-    to, or ``None`` when it is not an IRI of the form the native parser takes
-    (:func:`~vortex_rdflib.terms.unparseable_iri`)."""
-    iri = _constant_term(node, consts)
-    if term_class(iri) is not URIRef or unparseable_iri(iri):
+def _iri_spelling(node, constant: Constant) -> str | None:
+    """The spelling of the IRI an operand evaluates to, or ``None`` when it
+    is not an IRI of the form the native parser takes
+    (:func:`~vortex_rdflib.terms.parseable_iri`)."""
+    view = constant(node)
+    if view is None or view.kind != IRI or not parseable_iri(view.lex):
         return None
-    return canonical_spelling(iri)
+    return spelling_of(view)
 
 
-def _iri_equality(left, right, var, consts) -> IriIn | None:
+def _iri_equality(left, right, var, constant: Constant) -> IriIn | None:
     """The IRI of ``var = <iri>`` or ``<iri> = var`` (``=``, ``sameTerm`` and
-    ``!=`` alike): ``=`` is true for exactly that IRI — rdflib's ``eq`` and
-    ``==`` are term equality for an IRI, and no literal or blank node equals
-    one — and ``!=`` for every other term."""
+    ``!=`` alike): ``=`` is true for exactly that IRI, as no literal or blank
+    node equals one, and ``!=`` for every other term."""
     for side, other in ((left, right), (right, left)):
         if var_like(side) and side == var:
-            spelling = _iri_spelling(other, consts)
+            spelling = _iri_spelling(other, constant)
             return None if spelling is None else IriIn((spelling,))
     return None
 
 
-def _iri_list(left, right, var, consts) -> IriIn | None:
+def _iri_list(left, right, var, constant: Constant) -> IriIn | None:
     """The IRIs of ``var IN (<iri>, ...)``, true for exactly those IRIs, or of
-    ``var NOT IN (...)``, its negation. rdflib's parser spells an empty list
-    as rdf:nil, which its evaluator reads back as the empty list."""
+    ``var NOT IN (...)``, its negation."""
     if not (var_like(left) and left == var):
         return None
-    if not isinstance(right, list):
-        return IriIn(()) if right == RDF_NIL else None
     spellings = []
-    for node in right:
-        spelling = _iri_spelling(node, consts)
+    for node in exprs.operand_list(right):
+        spelling = _iri_spelling(node, constant)
         if spelling is None:
             return None
         spellings.append(spelling)
     return IriIn(tuple(dict.fromkeys(spellings)))
 
 
-def _constant_term(node, consts: dict):
-    """The rdflib term an operand without block variables evaluates to
-    (:func:`values.fold`), or ``None`` — for an error too."""
-    term = values.fold(node, consts)
-    return term if term_class(term) in (Literal, URIRef) else None
-
-
-def native_shape(expr, var, consts: dict) -> IriIn | IriNotIn | FilterCodes | None:
+def native_shape(expr, var, consts: dict, ctx=None) -> IriIn | IriNotIn | FilterCodes | None:
     """The native decision ``expr`` is as a test of ``var`` alone — any other
     variable seen only through ``consts`` — an IRI equality (:class:`IriIn`),
     an IRI inequality (:class:`IriNotIn`), a predicate ``filter_codes``
@@ -459,68 +454,70 @@ def native_shape(expr, var, consts: dict) -> IriIn | IriNotIn | FilterCodes | No
     """
     if not isinstance(expr, CompValue):
         return None
+
+    def constant(node) -> TermView | None:
+        return compiler.constant(node, consts, ctx)
+
     name = expr.name
     if name == "Builtin_LANGMATCHES":
         if not _call_on(field(expr, "arg1"), "Builtin_LANG", var):
             return None
         # A range is a simple literal (§17.4.3.12); any other is an error
         # for every value, which the Python routes answer.
-        rng = _constant_term(field(expr, "arg2"), consts)
-        if rng is None or not values.simple_literal(view_of(rng)):
+        rng = constant(field(expr, "arg2"))
+        if rng is None or not values.simple_literal(rng):
             return None
-        return FilterCodes("lang_matches", str(rng)) if _LANG_RANGE.fullmatch(str(rng)) else None
+        return FilterCodes("lang_matches", rng.lex) if _LANG_RANGE.fullmatch(rng.lex) else None
     if name == "Builtin_STRSTARTS" and _call_on(field(expr, "arg1"), "Builtin_STR", var):
-        prefix = _constant_term(field(expr, "arg2"), consts)
-        if prefix is not None and values.simple_literal(view_of(prefix)):
-            return FilterCodes("str_prefix", str(prefix), as_str=True)
+        prefix = constant(field(expr, "arg2"))
+        if prefix is not None and values.simple_literal(prefix):
+            return FilterCodes("str_prefix", prefix.lex, as_str=True)
     if name in _STRING_FUNCTIONS:
-        return _string_function_shape(expr, var, consts)
+        return _string_function_shape(expr, var, constant)
     if name == "Builtin_REGEX":
-        return _regex_shape(expr, var, consts)
+        return _regex_shape(expr, var, constant)
     if name == "Builtin_sameTerm":
-        return _iri_equality(field(expr, "arg1"), field(expr, "arg2"), var, consts)
+        return _iri_equality(field(expr, "arg1"), field(expr, "arg2"), var, constant)
     right = field(expr, "other") if name == "RelationalExpression" else None
     if right is None:
         return None
     op, left = field(expr, "op"), field(expr, "expr")
     if op == "IN":
-        return _iri_list(left, right, var, consts)
+        return _iri_list(left, right, var, constant)
     if op == "NOT IN":
-        listed = _iri_list(left, right, var, consts)
+        listed = _iri_list(left, right, var, constant)
         return None if listed is None else IriNotIn(listed.spellings)
-    if isinstance(right, list):
-        return None
     if op == "=":
         for call, other in ((left, right), (right, left)):
             if _call_on(call, "Builtin_DATATYPE", var):
-                datatype = _constant_term(other, consts)
-                if term_class(datatype) is not URIRef:
+                datatype = constant(other)
+                if datatype is None or datatype.kind != IRI:
                     return None
-                return FilterCodes("datatype", str(datatype))
+                return FilterCodes("datatype", datatype.lex)
             if _call_on(call, "Builtin_LANG", var):
-                tag = _constant_term(other, consts)
-                if tag is None or not values.simple_literal(view_of(tag)):
+                tag = constant(other)
+                if tag is None or not values.simple_literal(tag):
                     return None
-                return FilterCodes("lang", str(tag))
-        iri = _iri_equality(left, right, var, consts)
+                return FilterCodes("lang", tag.lex)
+        iri = _iri_equality(left, right, var, constant)
         if iri is not None:
             return iri
     if op == "!=":
-        iri = _iri_equality(left, right, var, consts)
+        iri = _iri_equality(left, right, var, constant)
         if iri is not None:
             return IriNotIn(iri.spellings)
     if var_like(left) and left == var:
-        constant = _constant_term(right, consts)
+        against = constant(right)
     elif var_like(right) and right == var:
-        constant, op = _constant_term(left, consts), _SWAPPED[op]
+        against, op = constant(left), _SWAPPED[op]
     else:
         return None
     # A well-typed constant: vortex-rdf compares numbers as XPath does, an
     # xsd:float at single precision, and dates in XML Schema's partial order.
-    family = None if term_class(constant) is not Literal else _FAMILIES.get(str(constant.datatype))
-    if family is None or values.literal_value(view_of(constant)) is None:
+    family = None if against is None or against.dt is None else _FAMILIES.get(against.dt)
+    if against is None or family is None or values.literal_value(against) is None:
         return None
-    return FilterCodes(f"{family}_{_COMPARISONS[op]}", canonical_spelling(constant))
+    return FilterCodes(f"{family}_{_COMPARISONS[op]}", spelling_of(against))
 
 
 #: The ``filter_codes`` kinds the order of the codes decides: the codes that

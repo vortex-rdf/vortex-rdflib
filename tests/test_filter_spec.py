@@ -15,10 +15,14 @@ from collections import Counter
 from dataclasses import dataclass
 
 import pytest
-from rdflib import BNode, Dataset, Literal, URIRef
+from rdflib import BNode, Dataset, Graph, Literal, URIRef
+from rdflib.plugins.sparql import prepareQuery
+from tests.support import run, store_file
 from vortex_rdf import serialize_rdf
 
 from vortex_rdflib import VortexRdflibStore
+from vortex_rdflib.filters import exprs
+from vortex_rdflib.pushdown import register_sparql_pushdown
 from vortex_rdflib.settings import SETTINGS
 
 EX = "http://ex.org/"
@@ -640,20 +644,37 @@ def test_w3c_filter_case(stores, case):
     assert got == want
 
 
-def test_impure_function_inside_exists_is_seen():
-    """RAND() and BNODE() draw anew per row, so a FILTER holding one is left
-    to rdflib, which evaluates it per row — one in an EXISTS body included,
-    whose FILTERs rdflib keeps only in the translated body."""
-    from rdflib.plugins.sparql import prepareQuery
-
-    from vortex_rdflib.filters import exprs
-
+@pytest.mark.parametrize("call", ["RAND()", "UUID()", "STRUUID()", "BNODE()", "BNODE(?o)"])
+@pytest.mark.parametrize(
+    "condition", ["{0} = ?o", "!EXISTS {{ ?s ex:p ?x FILTER({0} = ?x) }}"], ids=["filter", "exists"]
+)
+def test_a_call_that_draws_anew_is_seen(call, condition):
+    """RAND(), UUID(), STRUUID() and BNODE() draw anew per row, so a FILTER
+    holding one is left to rdflib, which evaluates it per row — one in an
+    EXISTS body included, whose FILTERs rdflib keeps only in the translated
+    body."""
     query = prepareQuery(
-        PREFIXES
-        + "SELECT ?s WHERE { ?s ex:p ?o FILTER(!EXISTS { ?s ex:p ?x FILTER(RAND() < 0.5) }) }"
+        PREFIXES + f"SELECT ?s WHERE {{ ?s ex:p ?o FILTER({condition.format(call)}) }}"
     )
-    expr = query.algebra.p.p.expr
-    assert exprs.is_impure(expr)
+    assert exprs.is_impure(query.algebra.p.p.expr)
+
+
+def test_a_filter_that_draws_draws_for_each_row(tmp_path):
+    """Alone, compared with a row's value, over what a BIND computes, and in
+    the body of an EXISTS: one draw for all rows, or for all rows of one
+    value, keeps all or none of the 100 rows whose value is 1."""
+    lines = [f'<{EX}s{i}> <{EX}v> "{i % 2}"^^<{XSD}integer> .\n' for i in range(200)]
+    graph = Graph(store=VortexRdflibStore(store_file(tmp_path, lines)))
+    register_sparql_pushdown()
+    for condition in (
+        "?s ex:v ?v FILTER(RAND() < 0.5)",
+        "?s ex:v ?v FILTER(?v = 1 && ?v < 2 * RAND())",
+        "?s ex:v ?v BIND(?v + 1 AS ?w) FILTER(RAND() < 0.5)",
+        "?s ex:v ?v FILTER EXISTS { ?s ex:v ?w FILTER(RAND() < 0.5) }",
+        "?s ex:v ?v FILTER(?v > 5 || EXISTS { ?s ex:v ?w FILTER(RAND() < 0.5) })",
+    ):
+        rows = run(graph, PREFIXES + f"SELECT ?v WHERE {{ {condition} }}")
+        assert 0 < rows.count((Literal(1),)) < 100, condition
 
 
 #: Two dateTimes without a timezone: one within 14 hours of the instant

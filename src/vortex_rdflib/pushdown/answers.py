@@ -9,8 +9,9 @@ from dataclasses import dataclass, field
 from rdflib.plugins.sparql.sparql import FrozenBindings
 from rdflib.term import Literal, Variable
 
-from ..terms import TermView
-from . import blocks, folding
+from ..filters import numeric
+from ..terms import term_of, view_of
+from . import blocks
 
 
 @dataclass(slots=True)
@@ -18,10 +19,10 @@ class Answer:
     """An aggregate's ``size`` groups, answered: each column holds an entry a
     group, in order, by the variable it answers.
 
-    ``counts`` holds each COUNT (``res``), an int a group; ``folded`` each
-    other aggregate's term, ``None`` where it is unbound, a SUM's or an AVG's
-    the number's term view, whose literal only :meth:`solutions` makes
-    (vortex-rdflib#111). ``keys`` holds the codes of each GROUP BY variable
+    ``counts`` holds each COUNT (``res``), an int a group; ``folded`` the
+    term view of each other aggregate, ``None`` where it is unbound, whose
+    rdflib term only :meth:`solutions` makes (vortex-rdflib#111). ``keys``
+    holds the codes of each GROUP BY variable
     the rows bind, those of the group's first row, ``None`` unbound, and
     ``samples`` names each ``SAMPLE`` of a GROUP BY variable as ``(res,
     var)``: rdflib carries a key into a group's solution so."""
@@ -55,32 +56,31 @@ class Answer:
             if res in self.counts:
                 columns[res] = coded.numbers(self.counts[res])
             elif res in self.folded:
-                columns[res] = coded.terms(self.folded[res])
+                columns[res] = coded.views(self.folded[res])
             elif sampled[res] in self.keys:
                 columns[res] = self.keys[sampled[res]]
             else:
-                columns[res] = coded.terms([ctx[sampled[res]]]) * self.size
+                term = ctx[sampled[res]]
+                columns[res] = coded.views([None if term is None else view_of(term)]) * self.size
         return columns
 
     def solutions(self, ctx, store) -> Iterator[FrozenBindings]:
         """rdflib's solution of each group, binding its counts, its folded
-        aggregates and the SAMPLEs of its keys. Each count and each computed
-        number becomes the literal rdflib makes of it before rdflib reads a
-        solution: in one pass over the groups, the literals cost less than
-        made one per solution, between rdflib's steps over it. Equal numbers
-        share one literal, as an aggregate folded once for two names binds
-        (vortex-rdflib#117)."""
+        aggregates and the SAMPLEs of its keys. Each count and each folded
+        value becomes an rdflib term before rdflib reads a solution: in one
+        pass over the groups, the terms cost less than made one per solution,
+        between rdflib's steps over it. Equal values share one term, as an
+        aggregate folded once for two names binds (vortex-rdflib#117)."""
         counted = {n: Literal(n) for column in self.counts.values() for n in set(column)}
-        numbers = [t for column in self.folded.values() for t in column if isinstance(t, TermView)]
-        made = {number: folding._number_literal(number) for number in dict.fromkeys(numbers)}
-        columns = {res: [counted[n] for n in column] for res, column in self.counts.items()}
+        views = {view for column in self.folded.values() for view in column}
+        made = {view: None if view is None else term_of(view) for view in views}
+        columns: dict[Variable, list] = {
+            res: [counted[n] for n in column] for res, column in self.counts.items()
+        }
         for res, var in self.samples:
             codes = self.keys.get(var)
             columns[res] = [ctx[var]] * self.size if codes is None else _key_terms(store, codes)
-        folded = {
-            res: [made[term] if isinstance(term, TermView) else term for term in column]
-            for res, column in self.folded.items()
-        }
+        folded = {res: [made[view] for view in column] for res, column in self.folded.items()}
 
         def solutions() -> Iterator[FrozenBindings]:
             for i in range(self.size):
@@ -101,36 +101,28 @@ def _key_terms(store, codes: list) -> list:
 
 
 class _TermCodes:
-    """The codes of an aggregate's terms, each term's looked up once
-    (``blocks._constant_codes``): a term the dictionary does not hold gets a
-    negative code. A computed number, a SUM's or an AVG's term view, is
-    looked up by its literal's spelling without the literal being made
-    (``blocks._number_codes``, vortex-rdflib#111)."""
+    """The codes of an aggregate's values, each value's looked up once
+    (``blocks._view_codes``): one the dictionary does not hold gets a negative
+    code, without its rdflib term being made (vortex-rdflib#111)."""
 
     __slots__ = ("_store", "_codes", "_numbers")
 
     def __init__(self, store) -> None:
         self._store = store
-        self._codes: dict = {}
+        self._codes: dict = {None: None}
         self._numbers: dict[int, int] = {}
 
-    def terms(self, terms: list) -> list:
-        """The code of each of ``terms``, ``None`` for ``None``."""
+    def views(self, views: list) -> list:
+        """The code of each of ``views``, ``None`` for ``None``."""
         codes = self._codes
-        missing = [t for t in dict.fromkeys(terms) if t is not None and t not in codes]
-        if missing:
-            numbers = [t for t in missing if isinstance(t, TermView)]
-            others = [t for t in missing if not isinstance(t, TermView)]
-            store = self._store
-            codes.update(zip(numbers, blocks._number_codes(store, numbers), strict=True))
-            codes.update(zip(others, blocks._constant_codes(store, others), strict=True))
-        return [None if t is None else codes[t] for t in terms]
+        missing = [view for view in dict.fromkeys(views) if view not in codes]
+        codes.update(zip(missing, blocks._view_codes(self._store, missing), strict=True))
+        return [codes[view] for view in views]
 
     def numbers(self, counts: list[int]) -> list:
         """The code of each of ``counts``, as an ``xsd:integer``."""
         numbers = self._numbers
         missing = [n for n in dict.fromkeys(counts) if n not in numbers]
-        if missing:
-            found = blocks._constant_codes(self._store, [Literal(n) for n in missing])
-            numbers.update(zip(missing, found, strict=True))
+        views = [numeric.number_term((numeric.INTEGER_RANK, n)) for n in missing]
+        numbers.update(zip(missing, blocks._view_codes(self._store, views), strict=True))
         return [numbers[n] for n in counts]

@@ -196,6 +196,8 @@ STRING_MAPPED = [
     ),
     ('contains(?v, "b")', FilterCodes("contains", '"b"')),
     ('contains(?v, "b"@en)', FilterCodes("contains", '"b"@en')),
+    # a language tag has no case: the dictionary's are lower-case
+    ('contains(?v, "a"@EN)', FilterCodes("contains", '"a"@en')),
     ('contains(?v, "x"^^xsd:string)', FilterCodes("contains", '"x"')),
     ('contains(str(?v), "+")', FilterCodes("contains", '"+"', as_str=True)),
     ('contains(lcase(?v), "école")', FilterCodes("contains", '"école"', case="lower")),
@@ -297,9 +299,6 @@ UNMAPPED = [
     "datatype(?v) != xsd:integer",
     "?v + 1 > 3",
     "!isIRI(?v)",
-    # vortex-rdf compares a constant's language tag as written, SPARQL
-    # case-insensitively: an upper-case tag stays with the Python routes
-    'contains(?v, "a"@EN)',
     # STR() drops the tag, so a tagged constant is an error for every value
     'contains(str(?v), "a"@en)',
     # an invalid pattern, an error for every value
@@ -544,7 +543,7 @@ def test_a_numeric_kind_passes_only_numbers(spelling_store, kind, constant):
     passed, _ = file_codes(spelling_store).term_dict.filter_codes(kind, constant, U64Column(codes))
     for code in memoryview(passed).cast("Q").tolist():
         stored = file_codes(spelling_store).term_dict.decode(code)
-        assert filters.values.numeric_operand(parse_spelling(stored)) is not None, stored
+        assert filters.numeric.numeric_operand(parse_spelling(stored)) is not None, stored
 
 
 @pytest.fixture
@@ -639,7 +638,7 @@ def test_an_iri_without_the_parsers_form_is_never_looked_up(
     spelling_store, monkeypatch, sparql_expr
 ):
     """A relative IRI, or one whose scheme starts with a digit, has no form
-    the native parser takes (``terms.unparseable_iri``): the mapping leaves
+    the native parser takes (``terms.parseable_iri``): the mapping leaves
     its equality to the Python routes without asking the dictionary, and the
     answer is the specification's."""
     from rdflib import Graph
