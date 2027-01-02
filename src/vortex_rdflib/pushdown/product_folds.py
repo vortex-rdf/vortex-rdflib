@@ -98,7 +98,7 @@ def _fold_product(ctx, store, solved, group_vars, counts, samples, folds, starte
     folded = {fold.res: [None] * size for fold in folds}
     if slices:
         values_of = [col[fold.var] - width for fold in folds]
-        _fold_kept(ctx, store, folds, values_of, value_rows, slices, folded)
+        _fold_kept(store, folds, values_of, value_rows, slices, folded)
     trace.event(
         "product_fold_complete",
         key_rows=len(key_rows),
@@ -393,7 +393,7 @@ class _Classes:
         return sorted([self.first[key] for key in found])
 
 
-def _fold_kept(ctx, store, folds, columns, value_rows, slices: list, folded: dict) -> None:
+def _fold_kept(store, folds, columns, value_rows, slices: list, folded: dict) -> None:
     """Each group's folded aggregates over a product (:func:`_fold_product`),
     into ``folded``, ``res`` to a term a group — the groups of each value
     group, ``(kept, groups, at)`` of ``slices``, ``at`` the groups' numbers —
@@ -405,29 +405,21 @@ def _fold_kept(ctx, store, folds, columns, value_rows, slices: list, folded: dic
     for fold, j in zip(folds, columns, strict=True):
         table, results = folding._arguments(store, fold, {row[j] for row in value_rows})
         name, answer = fold.agg.name, folded[fold.res]
-        # MIN, MAX and SAMPLE pick a code, whose value is read below.
-        picked: list = []
+        choose = None if name in folding._SUMS else folding._chooser(fold, results)
         for kept, groups, at in slices:
             column = kept.column(j)
-            if name in folding._SUMS and fold.distinct:
+            if choose is not None:
+                for i, group in zip(at, groups, strict=True):
+                    answer[i] = choose(kept.gather(column, group.members))
+            elif fold.distinct:
                 classes = _Classes(folding._distinct_keys(column, fold, results))
                 for i, group in zip(at, groups, strict=True):
                     entries = [table[column[p]] for p in classes.firsts(kept, group.members)]
                     answer[i] = folding._sum(entries, name == "Aggregate_Avg")
-            elif name in folding._SUMS:
+            else:
                 terms = _sum_kept(fold, [table[code] for code in column], kept, groups)
                 for i, term in zip(at, terms, strict=True):
                     answer[i] = term
-            else:
-                for i, group in zip(at, groups, strict=True):
-                    seq = kept.gather(column, group.members)
-                    if name == "Aggregate_Sample":
-                        code = next((code for code in seq if code is not None), folding._NONE)
-                        picked.append((i, code, None))
-                    else:
-                        picked.append((i, folding._extremum(seq, table, fold), seq))
-        for i, term in folding._answer_picked(ctx, fold, picked, results).items():
-            answer[i] = term
 
 
 def _sum_kept(fold: folding._Fold, entries: list, kept: _Kept, groups: list) -> list:

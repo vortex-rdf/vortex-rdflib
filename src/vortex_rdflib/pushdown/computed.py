@@ -114,8 +114,7 @@ class OverRows:
 
         keys = {key(row) for row in rows}
         # The dictionary codes are parsed in one batch, not one call each.
-        read = {code for codes in keys for code in codes if code is not None and code >= 0}
-        filters.decode_views(self.store, list(read), self.views)
+        filters.decode_views(self.store, {code for codes in keys for code in codes}, self.views)
         return key, {codes: result(codes) for codes in keys}
 
     def _outside(self, var, kept: frozenset | None):

@@ -329,9 +329,9 @@ def test_a_date_is_parsed_once_however_often_it_is_compared(
     parsed: list = []
     values = filters.values
     for dt in (dates.XSD_DATE, dates.XSD_DATETIME):
-        space, read = values._SPACES[dt]
+        space, read = values.COMPARED[dt]
         monkeypatch.setitem(
-            values._SPACES,
+            values.COMPARED,
             dt,
             (space, lambda view, read=read: parsed.append(view.lex) or read(view)),
         )

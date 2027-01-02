@@ -272,8 +272,8 @@ def test_distinct_of_a_variable_nothing_binds_is_one_empty_solution(graph, body,
 
 def test_order_by_is_a_rank_sort_in_code_space(graph, monkeypatch):
     ordered = []
-    original = pd.head._order_rows
-    monkeypatch.setattr(pd.head, "_order_rows", lambda *a: ordered.append(a[4]) or original(*a))
+    original = pd.sorting.order_rows
+    monkeypatch.setattr(pd.sorting, "order_rows", lambda *a: ordered.append(a[3]) or original(*a))
     register_sparql_pushdown()
     rows = run_ordered(
         graph, "SELECT ?x ?a WHERE { ?x <http://ex.org/age> ?a } ORDER BY ?a ?x LIMIT 2"

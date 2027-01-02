@@ -3,13 +3,15 @@ extensibility): the equality of two values of an XML Schema type it names no
 operator for, such as two durations, and a date, a time or a duration added to
 or taken from another. rdflib's own operators answer them, over two terms at a
 time, so a value is the same wherever a query computes it; what they refuse is
-a type error.
+a type error. And what such a value is sorted by (:func:`magnitude`).
 """
 
+from datetime import UTC, time, timedelta
 from types import SimpleNamespace
 
 from rdflib.plugins.sparql import operators
 from rdflib.term import Literal
+from rdflib.xsd_datetime import Duration
 
 from ..terms import XSD, TermView, term_of, view_of
 from .dates import canonical
@@ -43,6 +45,30 @@ def add(op: str, a: TermView, b: TermView):
         return ERROR
     view = view_of(found)
     return TermView(view.kind, canonical(view.lex), dt=view.dt)
+
+
+_MICROSECOND = timedelta(microseconds=1)
+
+#: The mean month of the Gregorian calendar, 400 years of 146,097 days, in
+#: microseconds.
+_MONTH = 146_097 * 86_400 * 1_000_000 // 4_800
+
+
+def magnitude(view: TermView):
+    """What a literal of a type SPARQL has no order for is sorted by, among
+    those of its type: the value rdflib reads in it, or ``None`` where it
+    reads none. A duration's is its length, a month the mean one, which keeps
+    the order of any two whose lengths no calendar turns round; a time
+    without a timezone is read in UTC."""
+    value = getattr(term_of(view), "value", None)
+    if isinstance(value, Duration):
+        months = 12 * value.years + value.months
+        return value.tdelta // _MICROSECOND + int(months * _MONTH)
+    if isinstance(value, timedelta):
+        return value // _MICROSECOND
+    if isinstance(value, time) and value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value
 
 
 def _asked(operator, **operands) -> Literal | None:

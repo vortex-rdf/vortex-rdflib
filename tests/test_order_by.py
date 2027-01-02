@@ -110,13 +110,13 @@ def ranked(monkeypatch) -> list:
     """Registers the pushdown and records each code set its ORDER BY ranks."""
     register_sparql_pushdown()
     calls = []
-    rank_codes = pd.head._rank_codes
+    rank_codes = pd.sorting.rank_codes
 
     def spy(store, codes):
         calls.append(codes)
         return rank_codes(store, codes)
 
-    monkeypatch.setattr(pd.head, "_rank_codes", spy)
+    monkeypatch.setattr(pd.sorting, "rank_codes", spy)
     return calls
 
 
@@ -176,6 +176,6 @@ def test_an_iri_code_without_a_spelling_raises_the_store_error(order_files):
 
     file_codes(store).term_dict = _Dict()
     with pytest.raises(ValueError) as raised:
-        pd.head._rank_codes(store, iris)
+        pd.sorting.rank_codes(store, iris)
     assert len(handed) == 2 and set(handed) == iris
     assert str(raised.value) == f"term code {handed[1]} is not in the store dictionary"

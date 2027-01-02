@@ -406,9 +406,7 @@ class RecordingTermDict:
 
 
 def outcome(graph, sparql):
-    """The answer, or the exception rdflib raises — a NaN double against a
-    decimal raises `decimal.InvalidOperation` in rdflib's own comparator,
-    and the pushdown, which leaves that value to rdflib, raises it too."""
+    """The answer, or the type of the exception the query raises."""
     try:
         return run(graph, sparql)
     except Exception as error:  # noqa: BLE001 - the exception is the answer

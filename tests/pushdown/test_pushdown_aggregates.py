@@ -1,9 +1,9 @@
 """SUM, AVG, MIN, MAX and SAMPLE over a block, taken as COUNT is: the block
 solved and grouped on codes, the argument evaluated once per distinct code
-and each group folded as SPARQL 1.1 (§18.5.1) defines. Where rdflib breaks
-the specification the answer is the specification's; a MIN or MAX of
-values other than numbers is rdflib's own fold of the group's rows, and the
-aggregates the route does not take stay with rdflib."""
+and each group folded as SPARQL 1.1 (§18.5.1) defines, a MIN and a MAX in
+ORDER BY's order of terms. Where rdflib breaks the specification the answer is
+the specification's, and the aggregates the route does not take stay with
+rdflib."""
 
 from array import array
 from collections.abc import Generator
@@ -30,6 +30,7 @@ from vortex_rdflib import VortexRdflibStore, filters, register_sparql_pushdown
 from vortex_rdflib.filters import numeric
 from vortex_rdflib.pushdown import relation
 from vortex_rdflib.settings import SETTINGS
+from vortex_rdflib.terms import parse_spelling, term_of
 
 EX = "http://ex.org/"
 PREFIXES = f"PREFIX xsd: <{XSD}> PREFIX ex: <{EX}> "
@@ -461,47 +462,43 @@ def test_an_unbound_value_is_an_error(tmp_path, capsys, monkeypatch, aggregate, 
     assert ("raises" if isinstance(theirs, str) else theirs[0][1].n3()) == rdflib
 
 
-_EXTREMA = ("MIN(?v)", "MAX(?v)")
-
-#: MIN and MAX over values other than numbers, which SPARQL orders only in
-#: part: rdflib's fold of the group's rows. Each value set with the
-#: aggregates that are no error on any of its values (an error is
-#: ``ERRORS``').
-BEYOND_NUMBERS = [
-    pytest.param(['"b"', '"a"', '"c"'], [*_EXTREMA, "MIN(xsd:string(?v))"], id="strings"),
-    pytest.param([typed("1", "integer"), f"<{EX}z>", "_:b"], _EXTREMA, id="terms-of-every-kind"),
-    pytest.param(
-        [typed("2", "integer"), typed("NaN", "double"), typed("1", "integer")],
-        [*_EXTREMA, "MIN(xsd:string(?v))", "MAX(?v + 0)"],
-        id="nan",
-    ),
-    pytest.param(
-        [typed("1", "integer"), typed("abc", "integer")],
-        [*_EXTREMA, "MIN(xsd:string(?v))"],
-        id="ill-typed",
-    ),
-    pytest.param(
-        [typed("2020-01-02", "date"), typed("2020-01-01", "date"), typed("1", "integer")],
-        [*_EXTREMA, "MIN(xsd:string(?v))"],
-        id="dates",
-    ),
-]
+#: Values beyond numbers, each set in ORDER BY's order, by which MIN and MAX
+#: choose (§18.5.1.5, §18.5.1.6).
+IN_ORDER = {
+    "strings": ['"a"', '"b"', '"c"'],
+    "terms of every kind": ["_:b", f"<{EX}z>", typed("1", "integer")],
+    "NaN": [typed("NaN", "double"), typed("1", "integer"), typed("2", "integer")],
+    "ill-typed": [typed("1", "integer"), typed("abc", "integer")],
+    "dates": [typed("2020-01-01", "date"), typed("2020-01-02", "date"), typed("1", "integer")],
+}
 
 
-@pytest.mark.parametrize(("values", "aggregates"), BEYOND_NUMBERS)
-def test_min_and_max_beyond_numbers_are_rdflibs(tmp_path, capsys, monkeypatch, values, aggregates):
-    """The pushdown takes the aggregate, and its answer is rdflib's over the
-    same rows."""
-    graph = _graph(tmp_path, _lines(values, groups=2))
-    for aggregate in aggregates:
-        for sparql in (
-            f"SELECT ({aggregate} AS ?r) WHERE {{ ?s ex:p ?v }}",
-            f"SELECT ?g ({aggregate} AS ?r) WHERE {{ ?s ex:p ?v ; ex:g ?g }} GROUP BY ?g",
-        ):
+@pytest.mark.parametrize("groups", [1, 2])
+@pytest.mark.parametrize("values", IN_ORDER)
+def test_min_and_max_beyond_numbers_are_the_ends_of_the_order(
+    tmp_path, capsys, monkeypatch, values, groups
+):
+    """Of a variable, of an expression, and of its string, whose order is the
+    strings' own; whichever row comes first."""
+    in_order = IN_ORDER[values]
+    for rows_in in (in_order, in_order[::-1]):
+        graph = _graph(tmp_path, _lines(rows_in, groups))
+        of_group = [[v for v in in_order if rows_in.index(v) % groups == g] for g in range(groups)]
+        ends = [tuple(term_of(parse_spelling(v)) for v in (g[0], g[-1])) for g in of_group]
+        for argument in ("?v", "COALESCE(?v)"):
+            sparql = f"""SELECT (MIN({argument}) AS ?a) (MAX({argument}) AS ?b) WHERE {{
+                ?s ex:p ?v ; ex:g ?g }} GROUP BY ?g"""
             rows, taken = _taken(graph, sparql, capsys, monkeypatch)
             assert taken, sparql
-            theirs = _rdflib_over_the_same_rows(graph, sparql, monkeypatch)
-            assert rows == as_rdf_writes(theirs), sparql
+            assert set(rows) == set(ends), sparql
+        if values == "terms of every kind":
+            continue  # a blank node has no string
+        texts = [sorted(parse_spelling(v).lex for v in found) for found in of_group]
+        sparql = """SELECT (MIN(STR(?v)) AS ?a) (MAX(STR(?v)) AS ?b) WHERE {
+            ?s ex:p ?v ; ex:g ?g } GROUP BY ?g"""
+        rows, taken = _taken(graph, sparql, capsys, monkeypatch)
+        assert taken
+        assert set(rows) == {(Literal(g[0]), Literal(g[-1])) for g in texts}
 
 
 #: MIN and MAX of an expression that is an error on a row of a group
