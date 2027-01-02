@@ -71,12 +71,6 @@ class Partition:
         ids = None if self.ids is None else self.ids.take(firsts)
         return Partition(rows.size, self.size, ids), firsts
 
-    def merged(self, into: "Partition") -> "Partition":
-        """The same rows, its groups made one where ``into``, a partition of
-        the groups, has them in one group."""
-        ids = None if self.ids is None else into.row_groups().take(self.ids)
-        return Partition(self.rows, into.size, ids, self.weights)
-
     def gather(self, column: U64Column, groups: Sequence[int]) -> list[list]:
         """The codes of ``column`` in each of ``groups``, in row order,
         ``None`` unbound."""

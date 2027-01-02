@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from rdflib.plugins.sparql.evaluate import evalPart
-from rdflib.term import BNode, Literal, URIRef
+from rdflib.term import BNode, URIRef
 
 from .. import boundary, filters, query_scope, trace
 from ..filters import values
@@ -235,20 +235,10 @@ def _constant_codes(store, terms: list) -> list:
     spellings = [canonical_spelling(t) for t, out in zip(terms, rejected, strict=True) if not out]
     encoded = iter(boundary.codes_of(store, spellings) if spellings else ())
     found = [None if out else next(encoded) for out in rejected]
-    store._prime_decode_cache([code for code in found if code is not None])
-    codes = []
-    for term, code in zip(terms, found, strict=True):
-        if code is None:
-            codes.append(store._foreign_code(term))
-            continue
-        # rdflib would carry the query's own object into the solutions; when
-        # that object is not the decoded dictionary term (a query literal
-        # rdflib's parser left unnormalized, "042"^^xsd:integer), the two are
-        # observably different rows, so the query is left to rdflib.
-        if store._decode_term(code) != term:
-            raise NotImplementedError
-        codes.append(code)
-    return codes
+    return [
+        store._foreign_code(term) if code is None else code
+        for term, code in zip(terms, found, strict=True)
+    ]
 
 
 def _number_codes(store, numbers: list) -> list:
@@ -258,23 +248,15 @@ def _number_codes(store, numbers: list) -> list:
     ``encode_many`` looks up every number's spelling, its literal's
     (``values.written_spelling``); a number it misses gets the negative code
     its literal would get, with the literal's term view
-    (``store._number_code``). A number the dictionary holds gets its stored
-    term's code, and where that term is not the literal, as
-    :func:`_constant_codes` has it, the query is left to rdflib."""
+    (``store._number_code``)."""
     if not numbers:
         return []
     written = [values.written_number(number) for number in numbers]
     found = boundary.codes_of(store, [values.written_spelling(view) for view in written])
-    store._prime_decode_cache([code for code in found if code is not None])
-    codes = []
-    for view, code in zip(written, found, strict=True):
-        if code is None:
-            codes.append(store._number_code(view))
-            continue
-        if store._decode_term(code) != Literal(view.lex, datatype=view.dt):
-            raise NotImplementedError
-        codes.append(code)
-    return codes
+    return [
+        store._number_code(view) if code is None else code
+        for view, code in zip(written, found, strict=True)
+    ]
 
 
 def _solve_filter(ctx, store, node: algebra.Filter, frame: _Frame) -> Relation:

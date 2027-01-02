@@ -148,13 +148,17 @@ def test_numbers_fold_as_oxigraph_folds_them(tmp_path, capsys, monkeypatch, valu
     """Each aggregate over each value set, taken by the pushdown, has
     Oxigraph's value and datatype; a MIN or MAX the value alone, as Oxigraph
     reads every number into its canonical type (``"7"^^xsd:byte`` comes back
-    an ``xsd:integer``), where the pushdown returns the term as written."""
+    an ``xsd:integer``), where the pushdown returns the term as written. It
+    reads each into its canonical spelling too, so that two spellings of a
+    value, two terms to a DISTINCT, are one there: it is asked for the plain
+    aggregate over each term once."""
     lines = _lines(NUMBERS[values])
     sparql = f"SELECT ({aggregate} AS ?r) WHERE {{ ?s ex:p ?v }}"
     rows, taken = _taken(_graph(tmp_path, lines), sparql, capsys, monkeypatch)
     assert taken
     [[ours]] = rows
-    [theirs] = _oxigraph(lines, sparql)
+    once = _lines(list(dict.fromkeys(NUMBERS[values]))) if "DISTINCT ?v" in aggregate else lines
+    [theirs] = _oxigraph(once, sparql.replace("DISTINCT ?v", "?v"))
     if aggregate.startswith(("MIN", "MAX")) and "(?v)" in aggregate:
         assert _ours(ours)[1] == _theirs(theirs)[1]
     else:

@@ -122,21 +122,19 @@ def test_no_row_is_read_one_by_one(grouped, monkeypatch, body, keys, read):
 _FLOATS = ["16777216", "1", "1", "-16777216", "1", "0.25", "1", "3"]
 
 
-def test_a_group_of_two_spellings_of_its_key_folds_its_rows_in_order(tmp_path):
-    """``01`` and ``1`` are one term to rdflib, so their rows are one group
-    (:mod:`vortex_rdflib.pushdown.aliasing`): its values fold in the order of
-    the rows, as any group's do."""
+def test_two_spellings_of_a_key_are_two_groups_folded_in_order(tmp_path):
+    """``01`` and ``1`` are two terms, so their rows are two groups, and the
+    values of each fold in the order of its rows."""
     lines = []
     for i, value in enumerate(_FLOATS * 3):
         lines.append(f"<{EX}s{i:02}> <{EX}p> {typed(value, 'float')} .\n")
         lines.append(f"<{EX}s{i:02}> <{EX}k> {typed(('1', '01')[i % 2], 'integer')} .\n")
     graph = Graph(store=VortexRdflibStore(store_file(tmp_path, lines)))
     register_sparql_pushdown()
-    held, first = array("f", [0.0]), None
-    for _, value in graph.query(PREFIXES + "SELECT ?k ?v WHERE { ?s ex:p ?v ; ex:k ?k }"):
-        held[0] += float(value)
-        first = value if first is None else first
-    sparql = "SELECT (SUM(?v) AS ?a) (SAMPLE(?v) AS ?b) WHERE { ?s ex:p ?v ; ex:k ?k } GROUP BY ?k"
-    [(total, sampled)] = run(graph, PREFIXES + sparql)
-    assert array("f", [float(total)]) == held
-    assert sampled == first
+    sums: dict = {}
+    for key, value in graph.query(PREFIXES + "SELECT ?k ?v WHERE { ?s ex:p ?v ; ex:k ?k }"):
+        sums.setdefault(key, array("f", [0.0]))[0] += float(value)
+    assert sorted(map(str, sums)) == ["01", "1"]
+    sparql = "SELECT ?k (SUM(?v) AS ?a) WHERE { ?s ex:p ?v ; ex:k ?k } GROUP BY ?k"
+    found = {key: array("f", [float(total)]) for key, total in run(graph, PREFIXES + sparql)}
+    assert found == sums

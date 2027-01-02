@@ -165,7 +165,6 @@ The modules, from the hook down:
 - :mod:`.algebra` — what a block holds and binds, and its graph scope;
 - :mod:`.relation` — code-space relations, their rows, the join kernels;
 - :mod:`.solutions` — decoding rows into rdflib solutions;
-- :mod:`.aliasing` — codes whose terms another code represents.
 
 The package exports the two registration functions; the modules are its
 internals. Within the package a module calls another's functions through it
@@ -180,7 +179,6 @@ their entries.
 from . import (  # noqa: F401
     aggregate,
     algebra,
-    aliasing,
     answers,
     bgp,
     blocks,

@@ -44,7 +44,7 @@ _QUOTE = '"q\\"uote"'
 _FRANK, _ALICE, _CAROL = (f"<http://ex.org/{name}>" for name in ("frank", "alice", "carol"))
 
 
-_INT42, _INT7 = typed("42", "integer"), typed("7", "integer")
+_INT42, _INT042, _INT7 = (typed(lexical, "integer") for lexical in ("42", "042", "7"))
 
 
 _HANK = "<http://ex.org/hank>"
@@ -82,13 +82,6 @@ _ILL_TYPED = (
 _NAN_ORDER = "gina's score is NaN, less than nothing and greater than nothing (XPath)"
 
 
-_AS_WRITTEN = (
-    'dave\'s age is the term "042"^^xsd:integer as written: not the term 42, and its STR '
-    'is "042" (§17.4.1.8, §17.4.2.5); rdflib normalizes the lexical form as it builds the '
-    "term, which is also why the row shows 42"
-)
-
-
 #: The corpus queries rdflib answers against the specification, keyed by their
 #: text with its whitespace collapsed.
 RDFLIB_DIVERGES: dict[str, Divergence] = {
@@ -99,20 +92,16 @@ RDFLIB_DIVERGES: dict[str, Divergence] = {
         _NAN_ORDER, drop=((_GINA, _NAN),)
     ),
     "SELECT ?x ?a WHERE { ?x <http://ex.org/age> ?a FILTER(?a IN (42, 7)) }": Divergence(
-        'IN compares by value (§17.4.1.9): gina\'s "7"^^xsd:byte is 7',
-        add=((_GINA, _BYTE7),),
+        'IN compares by value (§17.4.1.9): dave\'s "042" is 42, gina\'s "7"^^xsd:byte is 7; '
+        "rdflib compares the terms",
+        add=((_DAVE, _INT042), (_GINA, _BYTE7)),
     ),
     "SELECT ?x ?a WHERE { ?x <http://ex.org/age> ?a FILTER(?a NOT IN (42)) }": Divergence(
-        _ILL_TYPED, drop=((_ERIN, _ABC),)
-    ),
-    "SELECT ?x WHERE { ?x <http://ex.org/age> ?a FILTER(sameTerm(?a, 42)) }": Divergence(
-        _AS_WRITTEN, drop=((_DAVE,),)
+        'NOT IN compares by value (§17.4.1.10): dave\'s "042" is 42; ' + _ILL_TYPED,
+        drop=((_DAVE, _INT042), (_ERIN, _ABC)),
     ),
     "SELECT ?x WHERE { ?x <http://ex.org/age> ?a FILTER(isNumeric(?a)) }": Divergence(
         "an ill-typed literal is no number (§17.4.2.4)", drop=((_ERIN,),)
-    ),
-    'SELECT ?x WHERE { ?x <http://ex.org/age> ?a FILTER(str(?a) = "42") }': Divergence(
-        _AS_WRITTEN, drop=((_DAVE,),)
     ),
     "SELECT ?a ?b WHERE { ?x <http://ex.org/age> ?a . ?y <http://ex.org/age> ?b "
     "FILTER(?a < ?b) }": Divergence(_ILL_TYPED, drop=((_BYTE7, _ABC),)),
@@ -168,9 +157,6 @@ RDFLIB_DIVERGES: dict[str, Divergence] = {
         "share a tag, so CONTAINS takes them (§17.4.3.1.1)",
         add=((_BOB,), (_GINA,)),
     ),
-    'SELECT ?x ?a WHERE { ?x <http://ex.org/age> ?a FILTER(strstarts(str(?a), "4")) }': (
-        Divergence(_AS_WRITTEN, drop=((_DAVE, typed("42", "integer")),))
-    ),
     'SELECT ?s WHERE { ?s ?p ?o FILTER(regex(str(?s), "^b")) }': Divergence(
         "STR of a blank node is a type error (§17.4.2.5)", drop=(("_:b0",), ("_:b0",))
     ),
@@ -205,7 +191,7 @@ RDFLIB_DIVERGES: dict[str, Divergence] = {
         "LeftJoin), so whoever knows bob or dave takes their age; rdflib solves the group "
         "under the enclosing join's ?x, forgets ?x before the FILTER (an error, so false), "
         "finds the match when it re-checks the unmatched row, and yields neither row",
-        add=((_ALICE, _BOB, _INT42), (_CAROL, _DAVE, _INT42), (_DAVE, _BOB, _INT42)),
+        add=((_ALICE, _BOB, _INT42), (_CAROL, _DAVE, _INT042), (_DAVE, _BOB, _INT42)),
         of="optional",
     ),
     "SELECT ?x ?n WHERE { ?x <http://ex.org/knows> ?y . { SELECT ?x (COUNT(?y) AS ?n) "
@@ -244,7 +230,7 @@ RDFLIB_DIVERGES: dict[str, Divergence] = {
         _PER_ROW.format("OPTIONAL")
         + "its LIMIT keeps one age per row where the specification keeps bob's alone",
         drop=(
-            (_DAVE, _INT42),
+            (_DAVE, _INT042),
             (_ERIN, _ABC),
             (_FRANK, typed("-3", "integer")),
             (_GINA, _BYTE7),

@@ -63,9 +63,7 @@ def one_per_triple(rows: Iterable[tuple]) -> Iterator[tuple]:
     hands out one term object per code — per spelling, on a layout without
     codes — for the length of a ``triples()`` call
     (``VortexRdflibStore._quad_rows``), so this is the triple of codes the
-    union is a set of, as ``len()`` and the pushdown count it: two codes
-    rdflib reads as equal terms (``"042"^^xsd:integer`` and
-    ``"42"^^xsd:integer``) stay two triples."""
+    union is a set of, as ``len()`` and the pushdown count it."""
     triple, first, merged = None, (), None
     s = p = o = None
     for row_triple, row_contexts in rows:

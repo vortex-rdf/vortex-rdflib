@@ -299,16 +299,15 @@ def test_a_minus_in_the_body_answers_as_rdflib_does(graph, body):
 
 @pytest.mark.parametrize(
     "kind, expected",
-    [("EXISTS", ['"x"@en', "_:n1"]), ("NOT EXISTS", ['"42"^^xsd:integer', '"y"@fr', "_:n2"])],
+    [("EXISTS", ['"042"^^xsd:integer', '"x"@en', "_:n1"]), ("NOT EXISTS", ['"y"@fr', "_:n2"])],
     ids=["exists", "not"],
 )
 def test_literal_and_blank_node_values_are_looked_up_as_rdflibs_patterns_would(
     graph, kind, expected
 ):
     """A batch looks each value up by the spelling rdflib's pattern would
-    match: a language tag and a blank node the body binds find their rows;
-    the typed literal stored as "042" reads "42" once rdflib has decoded it,
-    and a pattern finds no "42"."""
+    match: a typed literal as the file writes it, a language tag and a blank
+    node the body binds find their rows."""
     sparql = f"""{PREFIX}SELECT ?v WHERE {{ {{ SELECT ?v WHERE {{ :a :val ?v }} }}
         FILTER {kind} {{ :b :ref ?v }} }}"""
     pushed, plain = both_ways(graph, sparql)

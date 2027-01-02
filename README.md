@@ -73,9 +73,7 @@ for row in dataset.query("""
 A plain `Graph(store=VortexRdflibStore(path))` — as in the example above — is
 the view over the **whole file**, every graph included. Like the union
 default graph of a `Dataset`, it is a set of triples — a triple in two graphs
-is yielded once, with both graphs as its contexts. Triples are the file's own:
-two spellings rdflib reads as one value, such as `"042"^^xsd:integer` and
-`"42"^^xsd:integer`, are two triples, as `len()` and SPARQL count them. A match over every graph
+is yielded once, with both graphs as its contexts. A match over every graph
 returns a triple's quads next to each other (every sort order a store holds
 ends in the graph), so the store keeps one row of each run as it streams them
 (`vortex_rdflib.union`). A file where no triple is in two graphs — a file of
@@ -84,6 +82,20 @@ no runs to drop and pays nothing for it: whether a triple repeats is read once
 per open file, from one pass over its triple codes when it holds several
 graphs. A layout without term codes takes a file of several graphs to have
 repeats.
+
+Literals are the file's own too. `"2020-01-01T00:00:00Z"^^xsd:dateTime` and
+`"01"^^xsd:integer` come back as they are written, where rdflib's `Literal`
+writes `2020-01-01T00:00:00+00:00` and `1`. As in SPARQL, `"01"` and `"1"` are
+two terms of one value: a join, `DISTINCT` and `GROUP BY` tell them apart, and
+`=`, `<`, `ORDER BY` and `SUM` compare their values. Two things to know:
+
+- To look a literal up from Python, build it as the file writes it:
+  `Literal("2020-01-01T00:00:00Z", datatype=XSD.dateTime, normalize=False)`.
+  A literal the store returned needs nothing.
+- rdflib's Turtle, N3 and TriG writers shorten numbers and booleans by their
+  datatype alone, so they write `"1"^^xsd:boolean` as `1`, which reads back as
+  an integer. Its N-Triples and RDF/XML writers keep every literal as it is,
+  and `Literal.normalize()` gives rdflib's own form (`true`).
 
 To produce a `.vortex` file from an RDF file, use the binding layer directly
 (or the [vortex-rdf CLI](https://github.com/vortex-rdf/vortex-rdf)):

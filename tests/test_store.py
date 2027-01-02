@@ -224,8 +224,8 @@ _OTHER_TYPED = (
     ("true", f"{XSD}boolean"),
     ("1", f"{XSD}boolean"),
     ("2020-01-01", f"{XSD}date"),
+    ("2020-01-01T00:00:00Z", f"{XSD}dateTime"),
     ("42", f"{XSD}int"),
-    ("x  y", f"{XSD}token"),
     ("abc", f"{XSD}integer"),
 )
 
@@ -264,14 +264,15 @@ def _generated_spellings(rng: random.Random, n: int) -> list[str]:
 
 
 def _by_rdflib(spelling: str) -> Node:
-    """The term rdflib's constructors make from a spelling."""
+    """The term rdflib's constructors make from a spelling, its lexical form
+    kept (``normalize=False``)."""
     if spelling.startswith("<"):
         return URIRef(spelling[1:-1])
     if spelling.startswith("_:"):
         return BNode(spelling[2:])
     view = parse_spelling(spelling)
     if view.dt is not None:
-        return Literal(view.lex, datatype=URIRef(view.dt))
+        return Literal(view.lex, datatype=URIRef(view.dt), normalize=False)
     return Literal(view.lex, lang=view.lang)
 
 
@@ -336,16 +337,14 @@ def test_an_ill_typed_integer_logs_as_through_the_constructors(caplog):
     assert record.exc_info is not None and record.exc_info[1].__context__ is None
 
 
-@pytest.mark.parametrize("lexical", ["042", "+5", " 7", "-0", "42"])
-def test_without_normalization_an_integer_is_built_as_rdflib_keeps_it(monkeypatch, lexical):
-    """With ``rdflib.NORMALIZE_LITERALS`` switched off after import, rdflib
-    keeps a non-canonical xsd:integer as written; the direct path reads the
-    switch at each call and builds the same term."""
-    monkeypatch.setattr(rdflib, "NORMALIZE_LITERALS", False)
-    spelling = f'"{lexical}"^^{INTEGER}'
-    term = terms_mod._term_built_directly(spelling)
-    assert terms_mod._same_term(term, terms_mod._term_by_constructors(spelling))
-    assert str(term) == lexical
+@pytest.mark.parametrize("normalize", [True, False])
+def test_rdflibs_normalization_switch_changes_no_term(monkeypatch, normalize):
+    """A term is the file's, whatever ``rdflib.NORMALIZE_LITERALS`` has
+    rdflib make of a literal the application builds."""
+    monkeypatch.setattr(rdflib, "NORMALIZE_LITERALS", normalize)
+    for lexical, datatype in (("042", "integer"), ("1E0", "double"), ("2020-01-01Z", "date")):
+        term = VortexRdflibStore._from_n3_safe(f'"{lexical}"^^<{XSD}{datatype}>')
+        assert str(term) == lexical
 
 
 @pytest.mark.parametrize("failure", ["mismatch", "error", "no-langtag-check"])
@@ -395,21 +394,19 @@ def test_the_self_check_catches_an_xsd_strict_integer_converter(monkeypatch, cap
     assert terms_mod._term_builder() is terms_mod._term_by_constructors
 
 
-def test_an_rdflib_without_the_private_names_still_imports():
-    """``rdflib.term._is_valid_langtag`` and ``_toPythonMapping`` are looked
-    up, not imported: with both gone the package imports, the store builds
-    terms with rdflib's constructors, and the alias pass has no converter
-    table. A fresh interpreter, so the deletion stays there."""
+def test_an_rdflib_without_the_private_name_still_imports():
+    """``rdflib.term._is_valid_langtag`` is looked up, not imported: with it
+    gone the package imports, and the store builds terms with rdflib's
+    constructors. A fresh interpreter, so the deletion stays there."""
     code = (
         "import sys\n"
         "import vortex_rdflib\n"  # rdflib's own modules, imported with their names
         "for name in [m for m in sys.modules if m.startswith('vortex_rdflib')]:\n"
         "    del sys.modules[name]\n"
         "import rdflib.term\n"
-        "del rdflib.term._is_valid_langtag, rdflib.term._toPythonMapping\n"
-        "from vortex_rdflib import pushdown, store, terms\n"
+        "del rdflib.term._is_valid_langtag\n"
+        "from vortex_rdflib import store, terms\n"
         "assert store.VortexRdflibStore._from_n3_safe is terms._term_by_constructors\n"
-        "assert pushdown.aliasing._toPythonMapping is None\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
 
