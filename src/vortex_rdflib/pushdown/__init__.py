@@ -155,7 +155,7 @@ The modules, from the hook down:
 - :mod:`.product_folds` — the same over a cross product never made;
 - :mod:`.answers` — an aggregate's answer, as solutions or as codes;
 - :mod:`.blocks` — FILTER, joins, OPTIONAL, MINUS, EXISTS, VALUES, GRAPH;
-- :mod:`.pushed` — the FILTER conjuncts a FILTER hands down into its block;
+- :mod:`.pushed` — what a FILTER hands down into a block: conjuncts and codes;
 - :mod:`.bgp` — basic graph patterns;
 - :mod:`.planner` — the incremental join planner of a BGP;
 - :mod:`.tracing` — a BGP plan's trace events;

@@ -518,35 +518,37 @@ def _set_native_keep(pat: Pattern, position: int, keep) -> None:
     pat.nkeep = nkeep
 
 
-def _keep_only(pat: Pattern, var, codes) -> None:
+def keep_only(pat: Pattern, var, codes: U64Column) -> None:
     """Narrow the pattern's native match to ``codes``, ascending dictionary
-    codes, at every position ``var`` takes (:func:`_set_native_keep`)."""
-    keep = U64Column(codes)
+    codes, at every position ``var`` takes (:func:`_set_native_keep`). None
+    at all make the pattern unsatisfiable."""
+    if not len(codes):
+        pat.unsatisfiable = True
+        return
     for position in pat.varpos[var]:
-        _set_native_keep(pat, position, keep)
+        _set_native_keep(pat, position, codes)
+
+
+def codes_of(rel: Relation, var) -> U64Column:
+    """The dictionary codes the relation binds ``var`` to, ascending. A
+    columnar body's codes are the dictionary's, read natively; a row body may
+    hold a query constant outside the dictionary (a negative code), which
+    joins nothing and is left out."""
+    index = rel.schema.index(var)
+    if rel.cols is not None:
+        return U64Column(sorted(relation._distinct_codes(rel.cols[index])))
+    assert rel.rows is not None, "a keep is read from a held body"
+    return U64Column(sorted(code for code in {row[index] for row in rel.rows} if code >= 0))
 
 
 def narrow_to(pat: Pattern, rel: Relation) -> None:
     """Narrow ``pat``'s native match, at every position of a variable the
-    relation binds, to the dictionary codes it binds that variable to —
-    a keep-scan's narrowing, for a BGP step and a block's side alike. A
-    columnar body's codes are the dictionary's, read natively; a row body
-    may hold a query constant outside the dictionary (a negative code), which
-    joins nothing and is left out, and a variable bound to no dictionary
-    code makes the pattern unsatisfiable."""
+    relation binds, to the dictionary codes it binds that variable to
+    (:func:`codes_of`) — a keep-scan's narrowing, for a BGP step and a
+    block's side alike."""
     for var in pat.varpos:
-        if var not in rel.schema:
-            continue
-        index = rel.schema.index(var)
-        if rel.cols is not None:
-            codes = sorted(relation._distinct_codes(rel.cols[index]))
-        else:
-            assert rel.rows is not None, "a keep-scan narrows to a held body"
-            codes = sorted(code for code in {row[index] for row in rel.rows} if code >= 0)
-        if not codes:
-            pat.unsatisfiable = True
-            return
-        _keep_only(pat, var, codes)
+        if var in rel.schema:
+            keep_only(pat, var, codes_of(rel, var))
 
 
 def _restrict_pattern(store, pat: Pattern, var_preds) -> None:

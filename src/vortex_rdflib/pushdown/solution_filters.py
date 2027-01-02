@@ -11,14 +11,17 @@ gives the expression (:func:`filters.solution_bindings`). rdflib decides an
 EXISTS once per row, the row's bindings substituted into the body. Here the
 rows are read in batches, from ``SETTINGS.chunk_start`` rows growing four
 times up to ``SETTINGS.chunk_max`` — a consumer that stops early
-(``LIMIT``) reads no further than the batch its last row is in — and a
+(``LIMIT``) reads no further than the batch its last row is in — or, from a
+sub-SELECT whose own ``LIMIT`` is below ``SETTINGS.chunk_max``, in one. A
 batch is decided at once (vortex-rdflib#50): its rows grouped by the
 variables they bind beyond the context's, each group's values looked up as
 rdflib's patterns would match them (:func:`blocks._constant_codes`), and its
 distinct tuples semi- or anti-joined with the body as an EXISTS in a block
 is (:func:`blocks._apply_exists`). The body is solved under the context's
-bindings, as rdflib's is under the row's, which hold those the EXISTS names;
-one solved apart from the rows is solved once for every batch.
+bindings, as rdflib's is under the row's, which hold those the EXISTS names.
+Where one batch holds every row, a body of several patterns is solved for
+those rows alone; where more may follow, a body solved apart from the rows
+is solved once for every batch.
 
 A row whose bindings the body would see otherwise keeps rdflib's per-row
 evaluation: one left with no binding (rdflib's EXISTS then reads the whole
@@ -27,9 +30,7 @@ graph, and one whose binding of a context variable the EXISTS names is not
 the context's — a binding the FILTER forgets — the ``initBindings`` aside,
 which rdflib binds in every body. So do a group whose values the dictionary
 lookup refuses, and its rows on a conjunct the analysis
-(:func:`filters.analyze_filter`) or the semi-join hands back — rows that end
-within the first batch among them, on a conjunct whose body of several
-patterns the semi-join would solve whole: so few lookups cost less.
+(:func:`filters.analyze_filter`) or the semi-join hands back.
 """
 
 from collections.abc import Callable, Iterator
@@ -138,7 +139,10 @@ def filtered(ctx, store, part) -> Iterator:
     rows = iter(evalPart(ctx, inner))
     if not exists:
         return (row for row in rows if test(bindings(row)))
-    return _Batches(ctx, store, part, exists).filtered(rows, test, bindings)
+    limit = algebra.subselect_limit(inner)
+    one_batch = limit is not None and limit < SETTINGS.chunk_max
+    size = SETTINGS.chunk_max if one_batch else SETTINGS.chunk_start
+    return _Batches(ctx, store, part, exists).filtered(rows, test, bindings, size)
 
 
 class _Batches:
@@ -170,19 +174,19 @@ class _Batches:
             self.scope = None  # no graph the file holds: every row per row
         self.plans: dict = {}
         self.held: list[dict] = [{} for _ in conjuncts]
+        self.more = False  # whether rows may follow those read so far
         self.rows = self.per_row = self.batches = self.kept_rows = 0
 
-    def filtered(self, rows: Iterator, test: Callable, bindings: Callable) -> Iterator:
+    def filtered(self, rows: Iterator, test: Callable, bindings: Callable, size: int) -> Iterator:
         """The ``rows`` that pass ``test`` on their ``bindings`` and every
-        EXISTS conjunct, in order, read and decided in batches."""
+        EXISTS conjunct, in order, read and decided in batches, the first of
+        up to ``size`` rows."""
         started = trace.stopwatch()
-        size, first = SETTINGS.chunk_start, True
         try:
             while chunk := list(islice(rows, size)):
-                # rdflib's rows all read, and fewer than a first batch.
-                few, first = first and len(chunk) < size, False
+                self.more = self.more or len(chunk) == size
                 candidates = [(row, bound) for row in chunk if test(bound := bindings(row))]
-                decided = self._decide(candidates, few)
+                decided = self._decide(candidates)
                 for (row, _), passes in zip(candidates, decided, strict=True):
                     if passes:
                         self.kept_rows += 1
@@ -204,10 +208,8 @@ class _Batches:
                 elapsed_ns=started(),
             )
 
-    def _decide(self, candidates: list, few: bool) -> list[bool]:
-        """Whether each ``(row, bindings)`` passes every EXISTS conjunct;
-        ``few``, the rows are all there are and fewer than a first batch
-        (see :func:`blocks._apply_exists`)."""
+    def _decide(self, candidates: list) -> list[bool]:
+        """Whether each ``(row, bindings)`` passes every EXISTS conjunct."""
         context, pinned, ctx, graph = self.context, self.pinned, self.ctx, self.graph
         self.rows += len(candidates)
         passes = [True] * len(candidates)
@@ -231,14 +233,14 @@ class _Batches:
                 group = groups[shape] = (tuple(v for v in shape if v not in context), [])
             group[1].append((i, values))
         for schema, members in groups.values():
-            self._decide_group(candidates, schema, members, passes, alone, few)
+            self._decide_group(candidates, schema, members, passes, alone)
         for i in alone:
             self.per_row += 1
             bound = candidates[i][1]
             passes[i] = all(filters.rdflib_ebv(expr, bound) for expr in self.conjuncts)
         return passes
 
-    def _decide_group(self, candidates, schema, members, passes, alone, few) -> None:
+    def _decide_group(self, candidates, schema, members, passes, alone) -> None:
         """Decide the rows of one group, which bind ``schema`` beyond the
         context, in a batch: rows a conjunct cannot take in it are decided on
         it per row, and a group whose values cannot be looked up goes to
@@ -258,9 +260,8 @@ class _Batches:
             try:
                 if exists is None:
                     raise NotImplementedError
-                rel = blocks._apply_exists(
-                    self.ctx, self.store, rel, exists, self.scope, self.held[k], few
-                )
+                held = self.held[k] if self.more else None
+                rel = blocks._apply_exists(self.ctx, self.store, rel, exists, self.scope, held)
             except NotImplementedError:
                 undecided.append(self.conjuncts[k])
         self.batches += 1

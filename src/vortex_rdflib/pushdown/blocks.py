@@ -16,6 +16,7 @@ from rdflib.term import BNode, Literal, URIRef
 from .. import boundary, filters, query_scope, trace
 from ..filters import values
 from ..nodes import var_like
+from ..settings import SETTINGS
 from ..terms import BLANK, IRI, canonical_spelling, unparseable_iri
 from . import algebra, bgp, matching, planner, probes, relation, solutions
 from .algebra import Block
@@ -40,7 +41,7 @@ class _Frame:
     OPTIONAL binds row by row in rdflib's evaluation — here the sides are
     solved independently and joined, which is only exact while nothing
     inside depends on those values (a FILTER that could see them falls
-    back). ``pushed`` are the filter conjuncts a FILTER above handed down
+    back). ``pushed`` is what a FILTER above handed down: conjuncts, or codes
     (:class:`.pushed.Pushed`). ``limit`` says only that many rows will be read:
     a block that is one native match fetches no more (see
     :func:`bgp._solve_bgp`); any other ignores it. ``stream`` says the
@@ -321,7 +322,11 @@ def _solve_filter(ctx, store, node: algebra.Filter, frame: _Frame) -> Relation:
             per_var[var] = [*per_var.get(var, ()), *conjuncts]
     fast_tuples = tuple(conjunct for conjunct in plan.tuples if conjunct.fast is not None)
     views = {} if outer.views is None else outer.views
-    pushed = Pushed(MappingProxyType(per_var), outer.tuples + fast_tuples, views)
+    # A step joins two patterns on an equality ?a = ?b only where neither is
+    # restricted on its own (planner._equality_link).
+    equated = {var for c in fast_tuples for var in filters.equated_variables(c) or ()}
+    codes = {var: codes for var, codes in outer.codes.items() if var not in equated}
+    pushed = Pushed(MappingProxyType(per_var), outer.tuples + fast_tuples, views, codes)
     rel = _solve_block(
         ctx,
         store,
@@ -356,37 +361,36 @@ def _solve_filter(ctx, store, node: algebra.Filter, frame: _Frame) -> Relation:
     return rel
 
 
-def _apply_exists(
-    ctx, store, rel: Relation, exists, scope, held: dict | None = None, few: bool = False
-) -> Relation:
+def _apply_exists(ctx, store, rel: Relation, exists, scope, held: dict | None = None) -> Relation:
     """``FILTER (NOT) EXISTS { body }`` as a semi- or anti-join on the
     variables the body shares with the block: the body is solved once (or,
     for a one-pattern body, as :func:`_plan_side` plans it: for a small
     block, probed per row with counts capped at one row, in native batches)
-    instead of once per row. A body FILTER that equates a variable of the
-    body with one of the block's is read as that variable shared, where it
-    answers alike (:func:`_shared_equalities`). Shapes
-    rdflib would evaluate differently on an independently solved body — a
-    shared variable the block or the body's solutions may leave unbound, a
-    body the solver cannot take, another body FILTER that sees the block's
-    bindings — take the generic route, rdflib's own evaluator per distinct
-    tuple of the variables the EXISTS names. The FILTER is left to rdflib where that
-    route would differ: under a ``GRAPH`` scoping the block to a graph other
-    than the context's (see :func:`_reject_graph_exists`), and where the
-    body holds a MINUS and the EXISTS names no variable of the block, or one
-    the block may leave unbound.
+    instead of once per row. Where the block has no more rows than a largest
+    batch (``SETTINGS.chunk_max``), a body of several patterns is solved for
+    them alone: each of its patterns that binds a shared variable is matched
+    for the codes the rows bind it to (``Pushed.codes``,
+    vortex-rdflib#131); over more rows, that may cost more than the body
+    solved whole. A body FILTER that equates a variable of the body with one
+    of the block's is read as that variable shared, where it answers alike
+    (:func:`_shared_equalities`). Shapes rdflib would evaluate differently on
+    an independently solved body — a shared variable the block or the body's
+    solutions may leave unbound, a body the solver cannot take, another body
+    FILTER that sees the block's bindings — take the generic route, rdflib's
+    own evaluator per distinct tuple of the variables the EXISTS names. The
+    FILTER is left to rdflib where that route would differ: under a ``GRAPH``
+    scoping the block to a graph other than the context's (see
+    :func:`_reject_graph_exists`), and where the body holds a MINUS and the
+    EXISTS names no variable of the block, or one the block may leave
+    unbound.
 
-    ``held``, where given, keeps the keys of a body solved apart from the
-    rows — one of several patterns, a pattern matched whole, a body that
-    shares no variable — by the relation's schema and the equalities read
-    as shared variables: the next relation of that schema whose rows let
-    the body be read alike (the next batch of rdflib's rows,
-    :mod:`.solution_filters`) is joined to them, the body not solved
-    again. ``few`` says the rows are
-    all there are, and fewer than a first batch: a body of several patterns,
-    which would be solved whole, costs more than their lookups one by one,
-    and is not solved — ``NotImplementedError``, for the caller to decide
-    each row as rdflib does."""
+    ``held``, given where more rows may follow these (the next batch of
+    rdflib's rows, :mod:`.solution_filters`), keeps the keys of a body solved
+    apart from the rows — one of several patterns, then solved whole, a
+    pattern matched whole, a body that shares no variable — by the
+    relation's schema and the equalities read as shared variables: the next
+    relation of that schema whose rows let the body be read alike is joined
+    to them, the body not solved again."""
     body, negate = algebra._unwrap_empty_joins(exists.body), exists.negate
     rows = relation._rows_of(rel)
     if not rows:
@@ -425,8 +429,6 @@ def _apply_exists(
     keys = None if held is None else held.get(reading)
     if keys is not None:
         return joined(keys)
-    if few and shared and node.single is None:
-        raise NotImplementedError
     env, apart = frozenset(rel.schema), True
     try:
         if not shared:
@@ -450,7 +452,11 @@ def _apply_exists(
             # A keep-scan's match is narrowed to these rows' codes.
             apart = strategy == "hash"
         else:
-            inner = _solve_block(ctx, store, node, _Frame(scope, env))
+            pushed = NOTHING
+            if held is None and len(rows) <= SETTINGS.chunk_max:
+                found_rows = Relation.from_rows(rel.schema, rows)
+                pushed = Pushed(codes={v: matching.codes_of(found_rows, v) for v in shared})
+            inner = _solve_block(ctx, store, node, _Frame(scope, env, pushed))
     except NotImplementedError:
         return generic()
     if any(v not in inner.schema or v in inner.nullable for v in shared):

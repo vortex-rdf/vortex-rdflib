@@ -374,6 +374,16 @@ def is_subselect(node) -> bool:
     )
 
 
+def subselect_limit(node) -> int | None:
+    """The ``LIMIT`` of a sub-SELECT's query (:func:`is_subselect`), which
+    rdflib translates to an outermost ``Slice``; ``None`` for a query without
+    one, and for any other node."""
+    if not is_subselect(node) or getattr(query := field(node, "p"), "name", None) != "Slice":
+        return None
+    length = field(query, "length")
+    return None if length is None else int(length)
+
+
 def _projected(node) -> tuple | None:
     """The variables a sub-SELECT projects: its ``Project``'s, which rdflib
     wraps in a ``Distinct`` or a ``Reduced`` and then a ``Slice``; ``None``
