@@ -15,7 +15,7 @@ apart."""
 import pytest
 from rdflib import Dataset, Literal, URIRef, Variable
 from tests import oracle
-from tests.support import both_ways, captured_trace
+from tests.support import both_ways, captured_trace, terms_made
 from vortex_rdf import serialize_rdf
 
 from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
@@ -198,24 +198,11 @@ def test_a_having_the_route_leaves_is_not_decided_over_the_codes(
     assert _events(captured_trace(capsys), "having_over_codes") == []
 
 
-def _literals(monkeypatch) -> list:
-    """The literal made of each computed number, in order."""
-    made: list = []
-    number_literal = folding._number_literal
-
-    def spy(view):
-        made.append(literal := number_literal(view))
-        return literal
-
-    monkeypatch.setattr(folding, "_number_literal", spy)
-    return made
-
-
 def test_literals_are_made_for_the_groups_kept_alone(quads_file, monkeypatch):
     """BSBM BI Q6's shape: of the five reviewers' averages, a literal is
     made of the three the HAVING keeps, and of no other."""
     dataset = _dataset(quads_file)
-    made = _literals(monkeypatch)
+    made = terms_made(monkeypatch)
     answer = list(dataset.query(HAVING["average"]))
     assert len(answer) == 3
     assert set(made) == {row[1] for row in answer}

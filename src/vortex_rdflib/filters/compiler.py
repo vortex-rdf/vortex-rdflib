@@ -1,30 +1,43 @@
-"""The fast route: a whitelist of expression shapes compiled to a predicate
-over the term views of a conjunct's variables (:func:`compile_fast`). Every
-leaf answers as SPARQL 1.1 does (:mod:`.values`); a comparison the
-specification leaves to the implementation (values of an XML Schema type it
-names no operator for) is left ``UNKNOWN`` for rdflib's evaluator.
+"""SPARQL expressions compiled to functions of their variables' term views.
+
+Every expression has one evaluation here, whatever clause it stands in: a
+FILTER's conjunct (:func:`compile_fast`), a BIND, a SELECT expression, an ORDER
+BY or an aggregate's argument (:func:`compile_value`) and an operand that reads
+none of a block's variables (:func:`constant`) are compiled alike. The leaves
+answer as SPARQL 1.1 does (:mod:`.values`, :mod:`.functions`).
+
+What is not compiled is rdflib's to evaluate: ``EXISTS``, the calls that make a
+new value each time (``RAND``, ``UUID``, ``STRUUID``, ``BNODE``), an
+application's function that takes the expression unevaluated (``raw``), and a
+variable an application bound to something that is no RDF term.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import partial
 from typing import Any, NamedTuple
 
 from rdflib.plugins.sparql import operators as sparql_operators
 from rdflib.plugins.sparql.parserutils import CompValue
+from rdflib.plugins.sparql.sparql import SPARQLError
 from rdflib.term import Literal, URIRef
 
 from ..nodes import field, term_class, var_like
-from ..terms import BLANK, IRI, LITERAL, XSD_STRING, TermView, view_of
-from . import columns, exprs, numeric, regex, values
-from .errors import ERROR, UNKNOWN
-from .values import FALSE, RDF_LANGSTRING, RDF_NIL, TRUE
+from ..terms import XSD_STRING, TermView, term_of, view_of
+from . import columns, exprs, extensions, functions, numeric, values
+from .errors import ERROR
+from .values import FALSE, TRUE
 
 _KIND_LEAVES = frozenset({*exprs.KIND_BUILTINS, "Builtin_BOUND"})
 
+#: The functions registered with rdflib by IRI, its own casts among them, and
+#: its cast. rdflib keeps the registry private: without it every call of a
+#: function by its IRI is rdflib's.
+_REGISTERED = getattr(sparql_operators, "_CUSTOM_FUNCTIONS", None)
+_CAST = getattr(sparql_operators, "default_cast", None)
+
 
 class _NotFast(Exception):
-    """The expression is outside the whitelist; the conjunct takes the
-    generic route for every value."""
+    """The expression is rdflib's to evaluate."""
 
 
 class Derived(NamedTuple):
@@ -33,7 +46,7 @@ class Derived(NamedTuple):
     other variable. ``index`` is that variable's place in the env, ``key``
     the subexpression's :func:`~.exprs.value_key`, ``value`` its value for
     the one-tuple of that variable's view (``(view,) -> value``, as
-    :func:`compile_value` answers: a term view, ``ERROR`` or ``UNKNOWN``),
+    :func:`compile_value` answers: a term view or ``ERROR``),
     and ``viewed`` whether the predicate reads the view elsewhere too: where
     no operand does, an env that carries the operands' values needs no view
     at ``index``. ``spelled`` is the subexpression's value at a term's
@@ -49,23 +62,14 @@ class Derived(NamedTuple):
     read: columns.NumberRead | None = None
 
 
-class _Slots(dict):
-    """The env index of each variable of a conjunct (the dict) and, while its
-    operands of one variable are compiled apart, their list (``derived``),
-    the number of variables (``width``), past which the env carries their
-    values, and the indexes of the variables read otherwise (``viewed``)."""
-
-    __slots__ = ("derived", "width", "viewed")
-
-
 def _const(value):
     return lambda env: value
 
 
 def _as_term(value):
-    """An operand as a function reads it — the operand protocol: an unbound
-    operand or an error is ``ERROR``, a comparison's bool the
-    ``xsd:boolean`` term it is, and a term view or ``UNKNOWN`` itself."""
+    """An operand as a function reads it: an unbound operand or an error is
+    ``ERROR``, a comparison's bool the ``xsd:boolean`` term it is, and a term
+    view itself."""
     if value is None or value is ERROR:
         return ERROR
     if value is True:
@@ -75,151 +79,31 @@ def _as_term(value):
     return value
 
 
-def _strict(fn, arg):
-    """``fn``, a function of one term view, over the operand ``arg``
-    computes (:func:`_as_term`): an error is an error, and an operand this
-    route cannot evaluate leaves the call to rdflib's evaluator."""
+def _strict(fn, operands: list):
+    """``fn``, a function of term views, over the values ``operands``
+    compute: an unbound operand or an error in any is an error (§17.2)."""
+    if len(operands) == 1:
+        (one,) = operands
 
-    def apply(env):
-        a = _as_term(arg(env))
-        return a if a is ERROR or a is UNKNOWN else fn(a)
+        def unary(env):
+            a = _as_term(one(env))
+            return a if a is ERROR else fn(a)
 
-    return apply
+        return unary
+    if len(operands) == 2:
+        left, right = operands
 
+        def binary(env):
+            a, b = _as_term(left(env)), _as_term(right(env))
+            return ERROR if a is ERROR or b is ERROR else fn(a, b)
 
-def _strict2(fn, left, right):
-    """``fn``, a function of two term views, over two operands: an error in
-    either is an error (a function of an error is one, §17.3), else an
-    operand this route cannot evaluate leaves the call to rdflib's
-    evaluator."""
+        return binary
 
-    def apply(env):
-        a, b = left(env), right(env)
-        if a is None or a is ERROR or b is None or b is ERROR:
-            return ERROR
-        if a is UNKNOWN or b is UNKNOWN:
-            return UNKNOWN
-        return fn(_as_term(a), _as_term(b))
+    def call(env):
+        read = [_as_term(operand(env)) for operand in operands]
+        return ERROR if any(value is ERROR for value in read) else fn(*read)
 
-    return apply
-
-
-def _view(term):
-    """A context-bound term's view; a value no view holds leaves the
-    conjunct to rdflib's evaluator."""
-    try:
-        return view_of(term)
-    except TypeError as error:
-        raise _NotFast from error
-
-
-def _folded(node, consts: dict):
-    """A subexpression without block variables the whitelist leaves
-    undecided, evaluated once by rdflib (:func:`values.fold`); one rdflib
-    cannot evaluate leaves the conjunct to its evaluator."""
-    value = values.fold(node, consts)
-    if value is None:
-        raise _NotFast
-    return value if value is ERROR else view_of(value)
-
-
-def _compile(node, slots: dict, consts: dict):
-    """Compile an expression node to ``env -> value`` where ``env`` is the
-    tuple of term views of the conjunct's block variables (``None`` for an
-    unbound variable) and the value is a term view, a bool, ``None``
-    (unbound), ``ERROR`` or ``UNKNOWN``. ``consts`` maps the context-bound
-    variables to rdflib terms. A subexpression that reads no block variable
-    is evaluated once, here: by the whitelist, else by rdflib."""
-    if var_like(node):
-        if node in slots:
-            index = slots[node]
-            if type(slots) is _Slots:
-                slots.viewed.add(index)
-            return lambda env: env[index]
-        term = consts.get(node)
-        return _const(None if term is None else _view(term))
-    if term_class(node) in (Literal, URIRef):
-        return _const(view_of(node))
-    if not isinstance(node, CompValue):
-        raise _NotFast
-    names = exprs.expr_vars(node)
-    if not any(v in slots for v in names):
-        try:
-            value = _compile_node(node, slots, consts)(())
-        except _NotFast:
-            value = UNKNOWN
-        return _const(_folded(node, consts) if value is UNKNOWN else value)
-    if type(slots) is _Slots and len(names) == 1 and not exprs.is_impure(node):
-        return _derive(node, names[0], slots, consts)
-    return _compile_node(node, slots, consts)
-
-
-def _derive(node, var, slots: _Slots, consts: dict):
-    """``node``, an operand of the one variable ``var``, compiled apart
-    (:class:`Derived`): its value is read from the env past the variables'
-    views where the caller puts it there, and computed otherwise. Two
-    operands of one key and one variable share one place. One whose key
-    does not hash, which no table can be keyed by, is compiled in place."""
-    index, key = slots[var], exprs.value_key(node, var)
-    try:
-        hash(key)
-    except TypeError:
-        return _compile_node(node, slots, consts)
-    derived = slots.derived
-    at = next(
-        (slots.width + k for k, d in enumerate(derived) if d.index == index and d.key == key),
-        None,
-    )
-    if at is None:
-        # Over the variable's view alone, a plain dict: nothing inside it is
-        # compiled apart.
-        inner = _compile_node(node, {var: 0}, consts)
-
-        def value(alone):
-            return _as_term(inner(alone))
-
-        at = slots.width + len(derived)
-        spelled, read = spelled_value(node, var), number_read(node, var)
-        derived.append(Derived(index, key, value, spelled=spelled, read=read))
-    else:
-        value = derived[at - slots.width].value
-    return lambda env: env[at] if len(env) > at else value((env[index],))
-
-
-def _compile_node(node, slots: dict, consts: dict):
-    name = node.name
-    if name == "RelationalExpression":
-        return _compile_relational(node, slots, consts)
-    if name in _ARITHMETIC:
-        return _compile_arithmetic(node, slots, consts)
-    if name in ("ConditionalAndExpression", "ConditionalOrExpression"):
-        other = field(node, "other")
-        if other is None:
-            raise _NotFast
-        parts = [_compile(x, slots, consts) for x in [field(node, "expr"), *other]]
-        return _and(parts) if name == "ConditionalAndExpression" else _or(parts)
-    if name == "UnaryNot":
-        inner = _compile(field(node, "expr"), slots, consts)
-        return lambda env: values.logical_not(values.truth(inner(env)))
-    if name == "Builtin_BOUND":
-        target = field(node, "arg")
-        if not var_like(target):
-            raise _NotFast
-        arg = _compile(target, slots, consts)
-        return lambda env: _bound(arg(env))
-    one_arg = _ONE_ARG.get(name)
-    if one_arg is not None:
-        return _strict(one_arg, _compile(field(node, "arg"), slots, consts))
-    two_args = _TWO_ARGS.get(name)
-    if two_args is not None:
-        a = _compile(field(node, "arg1"), slots, consts)
-        b = _compile(field(node, "arg2"), slots, consts)
-        return _strict2(two_args, a, b)
-    if name == "Builtin_REGEX":
-        return _compile_regex(node, slots, consts)
-    if name == "Function":
-        return _compile_cast(node, slots, consts)
-    raise _NotFast
+    return call
 
 
 def _and(parts):
@@ -227,14 +111,14 @@ def _and(parts):
     any errs, else true."""
 
     def fn(env):
-        pending = None
+        answer = True
         for part in parts:
             r = values.truth(part(env))
             if r is False:
                 return False
-            if r is not True and pending is not UNKNOWN:
-                pending = r
-        return True if pending is None else pending
+            if r is ERROR:
+                answer = ERROR
+        return answer
 
     return fn
 
@@ -244,257 +128,326 @@ def _or(parts):
     errs, else false."""
 
     def fn(env):
-        pending = None
+        answer = False
         for part in parts:
             r = values.truth(part(env))
             if r is True:
                 return True
-            if r is not False and pending is not UNKNOWN:
-                pending = r
-        return False if pending is None else pending
+            if r is ERROR:
+                answer = ERROR
+        return answer
+
+    return fn
+
+
+def _is_in(negate: bool, left, items: list):
+    """``A IN (B, ...)``, which is ``A = B || ...``: true when one comparison
+    holds, an error when none does and one errs (§17.4.1.9); ``NOT IN`` is its
+    negation, an error included."""
+
+    def fn(env):
+        a = _as_term(left(env))
+        if a is ERROR:
+            return ERROR
+        answer = negate
+        for item in items:
+            b = _as_term(item(env))
+            r = ERROR if b is ERROR else values.value_eq(a, b)
+            if r is True:
+                return not negate
+            if r is ERROR:
+                answer = ERROR
+        return answer
 
     return fn
 
 
 #: The operators of an add-expr and of a mul-expr (§17.3), each XPath's
-#: function of two numbers (:func:`numeric.add`, :func:`numeric.multiply`,
-#: :func:`numeric.divide`); a division of decimals by zero is ``ERROR``.
+#: function of two numbers; a division of decimals by zero is ``ERROR``.
 _ARITHMETIC = {
-    "AdditiveExpression": {
-        "+": lambda a, b: numeric.add(a, b, False),
-        "-": lambda a, b: numeric.add(a, b, True),
-    },
-    "MultiplicativeExpression": {"*": numeric.multiply, "/": numeric.divide},
+    "+": lambda a, b: numeric.add(a, b, False),
+    "-": lambda a, b: numeric.add(a, b, True),
+    "*": numeric.multiply,
+    "/": numeric.divide,
 }
-
-
-def _compile_arithmetic(node, slots, consts):
-    """Compile ``+`` and ``-``, or ``*`` and ``/``, left to right (§17.3):
-    numbers promoted to the wider of their types (:data:`_ARITHMETIC`),
-    anything else a type error."""
-    others, first_operand = field(node, "other"), field(node, "expr")
-    if others is None:
-        # The add-expr and mul-expr productions wrap a bare operand; rdflib's
-        # own evaluator returns `expr` unchanged, so compile straight through.
-        return _compile(first_operand, slots, consts)
-    others = others if isinstance(others, list) else [others]
-    operators = field(node, "op")
-    operators = operators if isinstance(operators, list) else [operators]
-    functions = _ARITHMETIC[node.name]
-    if len(others) != len(operators) or any(op not in functions for op in operators):
-        raise _NotFast
-    first = _compile(first_operand, slots, consts)
-    steps = [
-        (functions[op], _compile(part, slots, consts))
-        for op, part in zip(operators, others, strict=True)
-    ]
-
-    def fn(env):
-        total = _number(first(env))
-        if total is ERROR or total is UNKNOWN:
-            return total
-        for operation, operand in steps:
-            value = _number(operand(env))
-            if value is ERROR or value is UNKNOWN:
-                return value
-            total = operation(total, value)
-            if total is ERROR:
-                return total
-        return numeric.number_term(total)
-
-    return fn
-
-
-def _compile_relational(node, slots, consts):
-    op, other = field(node, "op"), field(node, "other")
-    if other is None:
-        raise _NotFast
-    left = _compile(field(node, "expr"), slots, consts)
-    if op in ("IN", "NOT IN"):
-        others = other
-        if not isinstance(others, list):
-            others = [] if others == RDF_NIL else [others]
-        items = [_compile(x, slots, consts) for x in others]
-        negate = op == "NOT IN"
-
-        def fn_in(env):
-            # A IN (B, ...) is A = B || ...: true when one comparison holds,
-            # an error when none does and one errs (§17.4.1.9); NOT IN is its
-            # negation, an error included.
-            a = _as_term(left(env))
-            if a is ERROR or a is UNKNOWN:
-                return a
-            pending = None
-            for item in items:
-                b = _as_term(item(env))
-                r = b if b is ERROR or b is UNKNOWN else values.value_eq(a, b)
-                if r is True:
-                    return not negate
-                if r is not False and pending is not UNKNOWN:
-                    pending = r
-            return negate if pending is None else pending
-
-        return fn_in
-    if op not in ("=", "!=", "<", ">", "<=", ">="):
-        raise _NotFast
-    right = _compile(other, slots, consts)
-    return _strict2(partial(values.compare, op), left, right)
-
-
-def _is_kind(kind: str):
-    return lambda a: a.kind == kind
-
-
-def _is_numeric(a):
-    return numeric.numeric_value(a) is not None
-
-
-def _bound(a):
-    """``BOUND``, the one function of an unbound operand."""
-    if a is UNKNOWN:
-        return UNKNOWN
-    return a is not None
-
-
-def _datatype(a):
-    if a.kind != LITERAL:
-        return ERROR
-    if a.lang:
-        return TermView(IRI, RDF_LANGSTRING)
-    return TermView(IRI, a.dt or XSD_STRING)
-
-
-def _lang(a):
-    if a.kind != LITERAL:
-        return ERROR
-    return TermView(LITERAL, a.lang or "")
-
-
-def _str(a):
-    """``STR``: an IRI's string or a literal's lexical form as written; a
-    blank node has none (§17.4.2.5)."""
-    if a.kind == BLANK:
-        return ERROR
-    return TermView(LITERAL, a.lex)
 
 
 def _number(value):
-    """An operand of arithmetic as the ``(rank, value)`` it contributes:
-    only a well-typed numeric literal is a number (§17.3), so any other
-    value — unbound, an error, a comparison's bool — is ``ERROR``; one this
-    route cannot evaluate stays ``UNKNOWN``."""
-    if value is UNKNOWN:
-        return UNKNOWN
-    operand = numeric.numeric_operand(value) if isinstance(value, TermView) else None
-    return ERROR if operand is None else operand
-
-
-def _lang_matches(tag, range_):
-    """``langMatches``: RFC 4647 basic filtering (§17.4.3.13), over two
-    simple literals. ``*`` matches any non-empty tag; another range matches a
-    tag equal to it or starting with it and a hyphen, case-insensitively."""
-    if not (values.simple_literal(tag) and values.simple_literal(range_)):
+    """An operand of arithmetic as the ``(rank, value)`` it contributes,
+    where it is a well-typed number, else the term it is or ``ERROR``."""
+    value = _as_term(value)
+    if value is ERROR:
         return ERROR
-    text, wanted = tag.lex.lower(), range_.lex.lower()
-    if text == "":
-        return False
-    if wanted == "*":
-        return True
-    return text == wanted or text.startswith(wanted + "-")
+    return numeric.numeric_operand(value) or value
 
 
-def _str_op(op: Callable[[str, str], bool]):
-    """A string function of two string literals (§17.4.3), the second's
-    language tag, if any, the first's (argument compatibility,
-    §17.4.3.1.2)."""
-
-    def fn(a, b):
-        if not (values.string_like(a) and values.string_like(b)):
-            return ERROR
-        if b.lang and a.lang != b.lang:
-            return ERROR
-        return op(a.lex, b.lex)
-
-    return fn
-
-
-_ONE_ARG = {
-    **{name: _is_kind(kind) for name, kind in exprs.KIND_BUILTINS.items()},
-    "Builtin_isNUMERIC": _is_numeric,
-    "Builtin_DATATYPE": _datatype,
-    "Builtin_LANG": _lang,
-    "Builtin_STR": _str,
-}
-
-
-_TWO_ARGS = {
-    "Builtin_LANGMATCHES": _lang_matches,
-    "Builtin_STRSTARTS": _str_op(str.startswith),
-    "Builtin_STRENDS": _str_op(str.endswith),
-    "Builtin_CONTAINS": _str_op(lambda a, b: b in a),
-    "Builtin_sameTerm": values.same_term,
-}
-
-
-def _compile_regex(node, slots, consts):
-    """``REGEX`` with a pattern and flags that read no block variable, read
-    as XPath's ``fn:matches`` (:func:`.regex.regex_spec`): a pattern or
-    flags every call errs on make it an error; a pattern ``re`` cannot
-    compile, or one read per row, leaves the conjunct to rdflib's
-    evaluator."""
-    spec = regex.regex_spec(node, consts)
-    if spec is None:
-        raise _NotFast
-    if spec is ERROR:
-        return _const(ERROR)
-    text = _compile(field(node, "text"), slots, consts)
-    search = spec.regex.search
+def _arithmetic(first, steps: list):
+    """``+`` and ``-``, or ``*`` and ``/``, left to right (§17.3): numbers
+    promoted to the wider of their types (:data:`_ARITHMETIC`), which stay
+    values from one step to the next, or a date, a time or a duration and
+    another (:func:`.extensions.add`); anything else is a type error."""
 
     def fn(env):
-        # Only a string literal has a text (§17.4.3.14): any other value —
-        # unbound, an error, a comparison's bool — is an error.
-        a = text(env)
-        if a is UNKNOWN:
-            return UNKNOWN
-        return search(a.lex) is not None if values.string_like(a) else ERROR
+        total = _number(first(env))
+        for op, of_numbers, operand in steps:
+            value = _number(operand(env))
+            if total is ERROR or value is ERROR:
+                return ERROR
+            if type(total) is tuple and type(value) is tuple:
+                total = of_numbers(total, value)
+            elif type(total) is tuple or type(value) is tuple:
+                return ERROR
+            else:
+                total = extensions.add(op, total, value)
+        return numeric.number_term(total) if type(total) is tuple else total
 
     return fn
 
 
-def _compile_cast(node, slots, consts):
-    """An XSD cast of one operand (§17.5, :func:`.values.cast`), while the
-    function rdflib's evaluator calls for its IRI is rdflib's own cast
-    (:func:`_cast_target`); any other call is left to rdflib's evaluator."""
-    target = _cast_target(node)
-    if target is None:
-        raise _NotFast
-    return _strict(partial(values.cast, target), _compile(field(node, "expr")[0], slots, consts))
+def _applied(function: Callable, *operands: TermView):
+    """An application's ``function`` of its operands' terms, as rdflib calls
+    it: an ``SPARQLError`` or a ``TypeError`` is a type error, as is an answer
+    that is no RDF term; any other exception is the application's own, and
+    ends the query."""
+    try:
+        return view_of(function(*map(term_of, operands)))
+    except (SPARQLError, TypeError):
+        return ERROR
+
+
+class _Compiler:
+    """Compiles expression nodes to ``env -> value``, where ``env`` is the
+    tuple of term views of ``variables`` (``None`` for an unbound one) and the
+    value is a term view, a bool, ``None`` (unbound) or ``ERROR``. ``consts``
+    maps the context-bound variables to their rdflib terms; every other
+    variable is unbound. ``ctx`` is the query's context, whose BASE ``IRI``
+    resolves against.
+
+    ``viewed`` are the indexes of the variables the compiled expression reads
+    views of. With ``apart``, every operand of one variable is compiled apart
+    into ``derived`` (:class:`Derived`); with ``each``, nothing is evaluated
+    ahead, so that every evaluation calls an application's function again."""
+
+    def __init__(self, variables: Sequence, consts: dict, ctx, apart=False, each=False):
+        self.slots = {v: i for i, v in enumerate(variables)}
+        self.consts, self.ctx, self.each = consts, ctx, each
+        self.derived: list[Derived] | None = [] if apart else None
+        self.viewed: set[int] = set()
+
+    def value(self, node):
+        """``node`` compiled. One that reads none of the variables is
+        evaluated once, here (but for ``each``)."""
+        if var_like(node):
+            index = self.slots.get(node)
+            if index is not None:
+                self.viewed.add(index)
+                return lambda env: env[index]
+            return _const(self._bound_view(node))
+        if term_class(node) in (Literal, URIRef):
+            return _const(view_of(node))
+        if not isinstance(node, CompValue):
+            raise _NotFast
+        names = exprs.expr_vars(node)
+        if not self.each and not any(v in self.slots for v in names):
+            return self._once(node)
+        if self.derived is not None and len(names) == 1:
+            return self._apart(node, names[0], self.derived)
+        return self._node(node)
+
+    def operands(self, nodes) -> list:
+        """A list of operands (:func:`.exprs.operand_list`), each compiled."""
+        return [self.value(node) for node in exprs.operand_list(nodes)]
+
+    def _bound_view(self, var):
+        """A context-bound variable's view, ``None`` for an unbound one."""
+        term = self.consts.get(var)
+        try:
+            return None if term is None else view_of(term)
+        except TypeError as error:  # no RDF term
+            raise _NotFast from error
+
+    def _once(self, node):
+        """``node``, which reads none of the variables, as its value; one that
+        fails (a pattern ``re`` cannot compile, an application's function)
+        fails where a row is tested, if any is."""
+        evaluate = self._node(node)
+        try:
+            return _const(evaluate(()))
+        except Exception:  # noqa: BLE001 - raised again by whoever evaluates it
+            return evaluate
+
+    def _apart(self, node, var, derived: list[Derived]):
+        """``node``, an operand of the one variable ``var``, compiled apart
+        (:class:`Derived`): its value is read from the env past the variables'
+        views where the caller puts it there, and computed otherwise. Two
+        operands of one key and one variable share one place. One whose key
+        does not hash, which no table can be keyed by, is compiled in
+        place."""
+        index, key = self.slots[var], exprs.value_key(node, var)
+        try:
+            hash(key)
+        except TypeError:
+            return self._node(node)
+        k = next((k for k, d in enumerate(derived) if d.index == index and d.key == key), None)
+        if k is None:
+            k, inner = len(derived), _Compiler((var,), {}, self.ctx)._node(node)
+            spelled, read = spelled_value(node, var), number_read(node, var)
+            derived.append(
+                Derived(index, key, lambda env: _as_term(inner(env)), spelled=spelled, read=read)
+            )
+        at, value = len(self.slots) + k, derived[k].value
+        return lambda env: env[at] if len(env) > at else value((env[index],))
+
+    def _node(self, node):
+        name = node.name
+        if name in _OPERATORS and field(node, "other") is None:
+            # An expression's production wraps a bare operand.
+            return self.value(field(node, "expr"))
+        if name in _FORMS:
+            return _FORMS[name](self, node)
+        if name not in functions.STRICT:
+            raise _NotFast
+        fields, fn = functions.STRICT[name]
+        given = [field(node, at) for at in fields]
+        return _strict(fn, [self.value(operand) for operand in given if operand is not None])
+
+    # --- the functional forms (§17.4.1) and the operators (§17.3) ---
+
+    def _relation(self, node):
+        op, left = field(node, "op"), self.value(field(node, "expr"))
+        other = field(node, "other")
+        if op in ("IN", "NOT IN"):
+            return _is_in(op == "NOT IN", left, self.operands(other))
+        return _strict(partial(values.compare, op), [left, self.value(other)])
+
+    def _calculation(self, node):
+        others, ops = field(node, "other"), field(node, "op")
+        ops = ops if isinstance(ops, list) else [ops]
+        steps = zip(ops, map(_ARITHMETIC.__getitem__, ops), self.operands(others), strict=True)
+        return _arithmetic(self.value(field(node, "expr")), list(steps))
+
+    def _connected(self, node):
+        join = _and if node.name == "ConditionalAndExpression" else _or
+        return join([self.value(field(node, "expr")), *self.operands(field(node, "other"))])
+
+    def _negation(self, node):
+        inner = self.value(field(node, "expr"))
+        return lambda env: values.logical_not(values.truth(inner(env)))
+
+    def _is_bound(self, node):
+        """``BOUND``, the one function of an unbound operand."""
+        arg = self.value(field(node, "arg"))
+        return lambda env: arg(env) is not None
+
+    def _if(self, node):
+        test, then, otherwise = [self.value(field(node, f"arg{i}")) for i in (1, 2, 3)]
+
+        def fn(env):
+            r = values.truth(test(env))
+            return ERROR if r is ERROR else (then if r else otherwise)(env)
+
+        return fn
+
+    def _coalesce(self, node):
+        """The first operand that is bound and no error."""
+        parts = self.operands(field(node, "arg"))
+
+        def fn(env):
+            for part in parts:
+                value = part(env)
+                if value is not None and value is not ERROR:
+                    return value
+            return ERROR
+
+        return fn
+
+    def _concat(self, node):
+        return _strict(functions.concat, self.operands(field(node, "arg")))
+
+    def _iri(self, node):
+        iri = functions.iri_of(getattr(self.ctx, "prologue", None))
+        return _strict(iri, [self.value(field(node, "arg"))])
+
+    def _now(self, node):
+        return _const(functions.now())
+
+    def _call(self, node):
+        """A function called by its IRI: a cast (§17.5, :func:`.values.cast`),
+        where the function registered for that IRI is rdflib's own, or an
+        application's, called with its operands' terms. An IRI no function is
+        registered for, and a cast of anything but one operand, are
+        errors."""
+        target = _cast_target(node)
+        operands = self.operands(field(node, "expr"))
+        if target is not None:
+            if len(operands) != 1:
+                return _const(ERROR)
+            return _strict(partial(values.cast, target), operands)
+        if _REGISTERED is None:
+            raise _NotFast
+        function, raw = _REGISTERED.get(field(node, "iri"), (None, False))
+        if function is None:
+            return _const(ERROR)
+        if raw:
+            raise _NotFast
+        return _strict(partial(_applied, function), operands)
+
+
+#: The operators that rdflib's parser leaves around a bare operand too.
+_OPERATORS = frozenset(
+    {
+        "RelationalExpression",
+        "AdditiveExpression",
+        "MultiplicativeExpression",
+        "ConditionalAndExpression",
+        "ConditionalOrExpression",
+    }
+)
+
+#: The expressions that are no strict function of their operands' terms, by
+#: the name of rdflib's node.
+_FORMS: dict[str, Callable] = {
+    "RelationalExpression": _Compiler._relation,
+    "AdditiveExpression": _Compiler._calculation,
+    "MultiplicativeExpression": _Compiler._calculation,
+    "ConditionalAndExpression": _Compiler._connected,
+    "ConditionalOrExpression": _Compiler._connected,
+    "UnaryNot": _Compiler._negation,
+    "Builtin_BOUND": _Compiler._is_bound,
+    "Builtin_IF": _Compiler._if,
+    "Builtin_COALESCE": _Compiler._coalesce,
+    "Builtin_CONCAT": _Compiler._concat,
+    "Builtin_IRI": _Compiler._iri,
+    "Builtin_URI": _Compiler._iri,
+    "Builtin_NOW": _Compiler._now,
+    "Function": _Compiler._call,
+}
 
 
 def _cast_target(node) -> str | None:
-    """The type a ``Function`` node casts its one operand to, where the
-    function rdflib's evaluator calls for its IRI is rdflib's own cast to
-    one of :data:`.values.CAST_TYPES`; ``None`` for a function an
-    application registered under that IRI, any other function, and a call
-    of another arity."""
-    if getattr(node, "name", None) != "Function":
+    """The type a ``Function`` node casts its operand to, one of
+    :data:`.values.CAST_TYPES`, where the function rdflib's evaluator calls
+    for its IRI is rdflib's own cast; ``None`` for a function an application
+    registered under that IRI, and any other."""
+    if _CAST is None or _REGISTERED is None or getattr(node, "name", None) != "Function":
         return None
-    iri, args = field(node, "iri"), field(node, "expr")
-    # rdflib keeps its registry and its cast private; without them, every
-    # call is rdflib's.
-    registered = getattr(sparql_operators, "_CUSTOM_FUNCTIONS", {}).get(iri)
-    own = getattr(sparql_operators, "default_cast", None)
-    if (
-        str(iri) not in values.CAST_TYPES
-        or own is None
-        or registered is None
-        or registered[0] is not own
-        or field(node, "distinct")
-        or not isinstance(args, list)
-        or len(args) != 1
-    ):
-        return None
-    return str(iri)
+    iri = field(node, "iri")
+    own = str(iri) in values.CAST_TYPES and _REGISTERED.get(iri, (None,))[0] is _CAST
+    return str(iri) if own else None
+
+
+def calls_application(expr) -> bool:
+    """Whether ``expr`` calls a function an application registered, whose
+    answers to the same operands may differ from one call to the next."""
+    return any(_cast_target(call) is None for call in exprs.calls(expr))
+
+
+def _cast_operand(node) -> tuple[str | None, Any]:
+    """``(target, operand)`` of a cast of one operand (:func:`_cast_target`),
+    ``(None, None)`` for any other expression."""
+    target = _cast_target(node)
+    operands = [] if target is None else exprs.operand_list(field(node, "expr"))
+    return (target, operands[0]) if len(operands) == 1 else (None, None)
 
 
 def _variable_cast(node, var) -> tuple[str, bool] | None:
@@ -503,17 +456,15 @@ def _variable_cast(node, var) -> tuple[str, bool] | None:
     casts its string, ``STR(var)`` or ``xsd:string(var)`` (``of_string``);
     ``None`` for any other expression. Each cast is rdflib's own
     (:func:`_cast_target`), as the compiled expression reads it."""
-    target = _cast_target(node)
+    target, operand = _cast_operand(node)
     if target is None or target == XSD_STRING:
         return None
-    (of,) = field(node, "expr")
-    of_string = True
-    if getattr(of, "name", None) == "Builtin_STR":
-        of = field(of, "arg")
-    elif _cast_target(of) == XSD_STRING:
-        (of,) = field(of, "expr")
+    if getattr(operand, "name", None) == "Builtin_STR":
+        inner, string = XSD_STRING, field(operand, "arg")
     else:
-        of_string = False
+        inner, string = _cast_operand(operand)
+    of_string = inner == XSD_STRING
+    of = string if of_string else operand
     return (target, of_string) if var_like(of) and of == var else None
 
 
@@ -548,11 +499,12 @@ def number_read(node, var) -> columns.NumberRead | None:
 
 
 def compile_fast(
-    expr, variables: tuple, consts: dict, derived: list | None = None
-) -> Callable | None:
-    """Compile ``expr`` into a predicate ``env -> True | False | UNKNOWN``
-    over the term views of ``variables`` (in order), or ``None`` when the
-    expression is outside the whitelist. ``consts`` maps the visible
+    expr, variables: tuple, consts: dict, derived: list | None = None, ctx=None
+) -> Callable[[tuple], bool] | None:
+    """Compile ``expr``, a FILTER's conjunct, into a predicate
+    ``env -> bool`` over the term views of ``variables`` (in order): whether
+    its effective boolean value is true, which an error is not. ``None`` when
+    the expression is rdflib's to evaluate. ``consts`` maps the visible
     ctx-bound variables to their rdflib terms; every other variable is
     unbound.
 
@@ -563,37 +515,47 @@ def compile_fast(
     — once per term, as ``filters`` does per code — and computes it where
     the env stops at the views. A variable only such operands read needs no
     view in an env that carries their values."""
-    slots: dict = {v: i for i, v in enumerate(variables)}
-    if derived is not None and sum(v in slots for v in exprs.expr_vars(expr)) > 1:
-        slots = _Slots(slots)
-        slots.derived, slots.width, slots.viewed = [], len(variables), set()
+    apart = derived is not None and sum(v in variables for v in exprs.expr_vars(expr)) > 1
+    compiler = _Compiler(variables, consts, ctx, apart)
     try:
-        node = _compile(expr, slots, consts)
+        node = compiler.value(expr)
     except _NotFast:
         return None
-    if type(slots) is _Slots and derived is not None:
-        derived.extend(d._replace(viewed=d.index in slots.viewed) for d in slots.derived)
-
-    def predicate(env):
-        r = values.truth(node(env))
-        return False if r is ERROR else r
-
-    return predicate
+    if derived is not None and compiler.derived is not None:
+        derived.extend(d._replace(viewed=d.index in compiler.viewed) for d in compiler.derived)
+    return lambda env: values.truth(node(env)) is True
 
 
-def compile_value(expr, variables: tuple, consts: dict) -> Callable | None:
+def compile_value(
+    expr, variables: tuple, consts: dict, ctx=None, each: bool = False
+) -> Callable | None:
     """Compile ``expr`` into ``env -> value`` over the term views of
     ``variables`` (in order), as :func:`compile_fast` does: the value is the
     term view the expression evaluates to (a comparison's the
-    ``xsd:boolean`` it is), ``ERROR`` for an error or an unbound result, or
-    ``UNKNOWN`` where rdflib's evaluator decides. ``None`` when the
-    expression is outside the whitelist."""
-    slots = {v: i for i, v in enumerate(variables)}
+    ``xsd:boolean`` it is), or ``ERROR`` for an error or an unbound result.
+    ``None`` when the expression is rdflib's to evaluate. ``each`` is for a
+    caller that reads a new value on every evaluation
+    (:func:`calls_application`): a call whose operands are constants is then
+    made on each, not once."""
+    compiler = _Compiler(variables, consts, ctx, each=each)
     try:
-        node = _compile(expr, slots, consts)
+        node = compiler.value(expr)
     except _NotFast:
         return None
     return lambda env: _as_term(node(env))
+
+
+def constant(node, consts: dict, ctx=None) -> TermView | None:
+    """The term view an operand evaluates to that reads no variable but the
+    context-bound ones (``consts``); ``None`` for an error, and for one that
+    reads another variable or that is rdflib's to evaluate."""
+    if any(v not in consts for v in exprs.expr_vars(node)):
+        return None
+    try:
+        value = _as_term(_Compiler((), consts, ctx).value(node)(()))
+    except Exception:  # noqa: BLE001 - it fails where a row is tested, too
+        return None
+    return None if value is ERROR else value
 
 
 class Operand(NamedTuple):

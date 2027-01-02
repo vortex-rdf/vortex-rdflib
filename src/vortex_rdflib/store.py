@@ -3,16 +3,15 @@ from pathlib import Path
 
 from rdflib.graph import DATASET_DEFAULT_GRAPH_ID, Dataset
 from rdflib.store import NO_STORE, VALID_STORE, Store
-from rdflib.term import BNode, Literal, Node, URIRef
+from rdflib.term import BNode, Node, URIRef
 from vortex_rdf import VortexRdfStore
 
 from . import boundary, query_scope, settings, union
-from .filters.numeric import RESULT_TYPES
 from .open_file import DEFAULT_GRAPH, Codes, OpenFile, UnionFacts
 from .pushdown import register_sparql_pushdown
 from .query_scope import QueryTerms
 from .settings import SETTINGS
-from .terms import TermView, _term_builder, canonical_spelling
+from .terms import _term_builder, canonical_spelling
 
 
 class _NoGraph(NotImplementedError):
@@ -43,17 +42,6 @@ def _string_chunks(native: boundary.NativeHandle, pattern: tuple, columns: tuple
     return native.match_column_chunks(
         *pattern, columns=columns, batch_rows=SETTINGS.triples_chunk_rows
     )
-
-
-def _number_key(term: Node) -> tuple[str, str] | None:
-    """A literal's lexical form and datatype where it is typed as a computed
-    number can be (``filters.numeric.RESULT_TYPES``): the key of its negative
-    code (``QueryTerms.foreign_numbers``); ``None`` for any other term."""
-    if isinstance(term, Literal):
-        datatype = term.datatype
-        if datatype is not None and str(datatype) in RESULT_TYPES:
-            return str(term), str(datatype)
-    return None
 
 
 class VortexRdflibStore(Store):
@@ -605,42 +593,6 @@ class VortexRdflibStore(Store):
             build = self._from_n3_safe
             for code, raw in zip(missing, codes.spellings(missing), strict=True):
                 cache[code] = build(raw)
-
-    def _foreign_code(self, term: Node) -> int:
-        """The negative code standing for a term outside the dictionary, for
-        the rest of the query. A literal a computed number can be has the
-        code :meth:`_number_code` gives that number: one code per literal,
-        whether the query met it as a term or computed it."""
-        terms = self._terms()
-        key = _number_key(term)
-        if key is None:
-            code = terms.foreign_codes.get(term)
-            if code is None:
-                code = terms.foreign_codes[term] = terms.next_foreign_code()
-                terms.foreign[code] = term
-            return code
-        code = terms.foreign_numbers.get(key)
-        if code is None:
-            code = terms.foreign_numbers[key] = terms.next_foreign_code()
-        terms.foreign.setdefault(code, term)
-        return code
-
-    def _number_code(self, view: TermView) -> int:
-        """The negative code standing, for the rest of the query, for the
-        literal rdflib makes of a computed number the dictionary lacks:
-        ``view`` is that literal's term view
-        (``filters.numeric.written_number``), and the code the one
-        :meth:`_foreign_code` gives the literal. The view stays with the code
-        (``ForeignTerms.views``): a FILTER reads the number from it, and the
-        literal is made only once a solution holds it (vortex-rdflib#111)."""
-        terms = self._terms()
-        assert view.dt is not None, "a computed number's literal is typed"
-        key = (view.lex, view.dt)
-        code = terms.foreign_numbers.get(key)
-        if code is None:
-            code = terms.foreign_numbers[key] = terms.next_foreign_code()
-        terms.foreign.views.setdefault(code, view)
-        return code
 
     def _decode_term(self, code: int) -> Node:
         terms = self._terms()

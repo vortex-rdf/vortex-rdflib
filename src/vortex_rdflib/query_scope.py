@@ -21,35 +21,44 @@ alone.
 
 from collections.abc import Callable, MutableMapping
 from contextvars import ContextVar, Token
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from rdflib.term import Literal, Node
+from rdflib.term import Node
+
+from .terms import TermView, term_of
 
 if TYPE_CHECKING:
     from .cancel import CancelToken
-    from .terms import TermView
     from .trace import QueryTrace
 
 
 class ForeignTerms(dict):
-    """The term of each negative code of a query (``QueryTerms.foreign``),
-    which stands for a term the dictionary lacks. A computed number given
-    its code by its value (``store._number_code``) keeps, in ``views``, the
-    term view of the literal rdflib makes of it
-    (``filters.numeric.written_number``), which a FILTER reads; that literal
-    is made the first time something reads the code's term, and only then
-    (vortex-rdflib#111)."""
+    """The terms of a query that the dictionary lacks, a constant of its own
+    or a value it computed, by the negative code that stands for each
+    (``QueryTerms.foreign``). A term has one code whether the query met it
+    written or computed it: ``codes`` gives a term view's, and ``views`` is
+    its inverse. The rdflib term itself is made the first time something
+    reads it, and only then (vortex-rdflib#111)."""
 
-    __slots__ = ("views",)
+    __slots__ = ("codes", "views")
 
     def __init__(self) -> None:
         super().__init__()
+        self.codes: dict[TermView, int] = {}
         self.views: dict[int, TermView] = {}
 
-    def __missing__(self, code: int) -> Literal:
-        view = self.views[code]
-        term = self[code] = Literal(view.lex, datatype=view.dt)
+    def __missing__(self, code: int) -> Node:
+        term = self[code] = term_of(self.views[code])
         return term
+
+    def code(self, view: TermView) -> int:
+        """The code of the term of ``view``, a new one for a new term."""
+        code = self.codes.get(view)
+        if code is None:
+            code = self.codes[view] = -1 - len(self.codes)
+            self.views[code] = view
+        return code
 
 
 class QueryTerms:
@@ -59,12 +68,8 @@ class QueryTerms:
     the spellings of the query's pattern terms to their codes (``None`` for
     one no quad holds, ``pushdown.matching._coded``); ``foreign`` maps the
     negative codes of the terms the dictionary lacks, query constants and
-    computed numbers, to their terms (:class:`ForeignTerms`), and
-    ``foreign_codes`` and ``foreign_numbers`` map them back: a literal a
-    computed number can be, typed ``xsd:integer``, ``xsd:decimal``,
-    ``xsd:float`` or ``xsd:double``, by its lexical form and datatype, so
-    that it has one code whether the query met it as a term or computed it,
-    and every other term by itself; ``blank_graphs`` says, per
+    computed values, to their terms, and back (:class:`ForeignTerms`);
+    ``blank_graphs`` says, per
     blank-node spelling, whether the file holds a graph by that name;
     ``values`` holds, per expression of one variable the fast route computes
     (by ``filters.exprs.value_key``), its value at each code it was
@@ -76,8 +81,6 @@ class QueryTerms:
         "decode",
         "encode",
         "foreign",
-        "foreign_codes",
-        "foreign_numbers",
         "blank_graphs",
         "values",
     )
@@ -86,20 +89,8 @@ class QueryTerms:
         self.decode: dict[int, Node] = {}
         self.encode: dict[str, int | None] = {}
         self.foreign = ForeignTerms()
-        self.foreign_codes: dict[Node, int] = {}
-        self.foreign_numbers: dict[tuple[str, str], int] = {}
         self.blank_graphs: dict[str, bool] = {}
         self.values: dict[tuple, dict] = {}
-
-    def foreign_count(self) -> int:
-        """How many negative codes the query has given: each stands for one
-        key of ``foreign_codes`` or of ``foreign_numbers``. ``foreign`` holds
-        no literal of a computed number until something reads it."""
-        return len(self.foreign_codes) + len(self.foreign_numbers)
-
-    def next_foreign_code(self) -> int:
-        """The negative code a term the dictionary lacks gets next."""
-        return -1 - self.foreign_count()
 
 
 class QueryScope:
@@ -113,8 +104,9 @@ class QueryScope:
     and active graph for a sub-SELECT alike to take
     (``pushdown.subselect._Solved.share``); the tables of those that are
     leaves of a block, each made once per active graph
-    (``pushdown.blocks._solve_subselect``); and the plans of its computed
-    numbers, each made once (``pushdown.computed.plan``)."""
+    (``pushdown.blocks._solve_subselect``); the plans of its computed
+    values, each made once (``pushdown.computed.plan``); and the time it runs
+    at (:func:`now`), ``None`` until something asks for it."""
 
     __slots__ = (
         "_by_store",
@@ -125,6 +117,7 @@ class QueryScope:
         "twins",
         "tables",
         "plans",
+        "now",
         "__weakref__",
     )
 
@@ -137,6 +130,7 @@ class QueryScope:
         self.twins: dict[tuple, tuple] = {}
         self.tables: dict[tuple, object] = {}
         self.plans: dict[int, tuple] = {}
+        self.now: datetime | None = None
 
     def terms(self, store) -> QueryTerms:
         entry = self._by_store.get(id(store))
@@ -153,6 +147,7 @@ class QueryScope:
         self.twins.clear()
         self.tables.clear()
         self.plans.clear()
+        self.now = None
         self.cancel = None
         self.trace = None
 
@@ -175,3 +170,14 @@ def terms_for(store) -> QueryTerms:
     call outside any query."""
     scope = _CURRENT.get()
     return QueryTerms() if scope is None else scope.terms(store)
+
+
+def now() -> datetime:
+    """The time of the current query, in UTC: one for all of it, whenever it
+    is asked for (§17.4.5.1); of the call itself outside any query."""
+    scope = _CURRENT.get()
+    if scope is None:
+        return datetime.now(UTC)
+    if scope.now is None:
+        scope.now = datetime.now(UTC)
+    return scope.now

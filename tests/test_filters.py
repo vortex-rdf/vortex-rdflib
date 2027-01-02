@@ -13,7 +13,6 @@ from decimal import Decimal
 from fractions import Fraction
 
 import pytest
-import rdflib
 from rdflib import Graph
 from rdflib.term import Literal, URIRef, Variable
 from tests.corpus import CAST_SPELLINGS, FLOAT_NUMERALS, SPELLINGS
@@ -35,11 +34,12 @@ from vortex_rdflib.terms import (
     BLANK,
     IRI,
     LITERAL,
-    UNREAD,
     KindRanges,
     TermView,
     canonical_spelling,
     parse_spelling,
+    spelling_of,
+    term_of,
     view_of,
 )
 
@@ -183,7 +183,7 @@ def test_fast_route_follows_the_spec(sparql_expr):
     checked = 0
     for spelling in SPELLINGS:
         fast = fast_answer(predicate, spelling)
-        assert fast is not errors.UNKNOWN, (sparql_expr, spelling)
+        assert type(fast) is bool, (sparql_expr, spelling)
         if departs(sparql_expr, spelling):
             continue
         checked += 1
@@ -206,7 +206,7 @@ def test_two_variable_fast_route_follows_the_spec(sparql_expr):
     for left in SPELLINGS:
         for right in SPELLINGS:
             fast = predicate((views[left], views[right]))
-            assert fast is not errors.UNKNOWN, (sparql_expr, left, right)
+            assert type(fast) is bool, (sparql_expr, left, right)
             if departs(sparql_expr, left, right):
                 continue
             checked += 1
@@ -485,7 +485,7 @@ def test_numbers_of_one_kind_are_compared_without_the_predicate(tmp_path, monkey
 
 #: Conjuncts of one variable: each decision a code can take — an IRI
 #: equality and inequality, a term kind, a predicate vortex-rdf decides —
-#: and two it takes none of, a fast route alone and rdflib's evaluator alone.
+#: and two it takes none of, which each term's view answers.
 ONE_VARIABLE = [
     "?v = <http://ex.org/s0>",
     "?v != <http://ex.org/s0>",
@@ -507,7 +507,7 @@ def test_a_condition_on_one_variable_keeps_the_rows_its_predicate_keeps(tmp_path
     conjunct = filters._compile_conjunct(filter_expr(sparql_expr), (V,), {}, CTX)
     token = query_scope.enter(query_scope.QueryScope())
     try:
-        codes += [store._foreign_code(term) for term in made]
+        codes += [store._terms().foreign.code(view_of(term)) for term in made]
         rows = list(enumerate(codes * 2))
         predicate = filters.tuple_predicate(store, conjunct, [1])
         expected = [row for row in rows if predicate(row)]
@@ -638,18 +638,34 @@ def test_fast_route_answers_the_common_shapes(sparql_expr, spelling, expected):
 @pytest.mark.parametrize(
     "sparql_expr",
     [
-        "coalesce(?v, 0) = 1",
-        "regex(?v, str(?v))",
-        'ucase(?v) = "A"',
-        # a cast rdflib registers no function for, another function, and a
-        # cast of two arguments, which rdflib's cast refuses per row
-        "xsd:int(?v) = 1",
-        "<http://ex.org/f>(?v) = 1",
-        "xsd:float(?v, 1) = 1",
+        "RAND() < ?v",
+        "STR(UUID()) != ?v",
+        "STRUUID() != ?v",
+        "isBlank(BNODE(?v))",
+        "EXISTS { ?v ?p ?o }",
+        "?v = 1 || NOT EXISTS { ?v ?p ?o }",
     ],
 )
-def test_outside_the_whitelist_is_not_compiled(sparql_expr):
+def test_what_has_no_value_of_its_operands_is_rdflibs(sparql_expr):
+    """A call that answers anew each time, and a pattern matched per row."""
     assert filters.compiler.compile_fast(filter_expr(sparql_expr), (V,), {}) is None
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "xsd:int(?v)",  # no cast of SPARQL's, and rdflib registers none
+        "<http://ex.org/f>(?v)",
+        "xsd:float(?v, 1)",  # a cast takes one operand
+        "xsd:float()",
+    ],
+)
+def test_a_call_of_no_function_is_an_error(call):
+    """Negated, still an error, so no row passes."""
+    for sparql_expr in (f"{call} = 1", f"!({call} = 1)"):
+        predicate = filters.compiler.compile_fast(filter_expr(sparql_expr), (V,), {})
+        assert predicate is not None
+        assert not any(fast_answer(predicate, spelling) for spelling in SPELLINGS), sparql_expr
 
 
 @pytest.mark.parametrize(
@@ -903,29 +919,25 @@ def _computed_numbers() -> list[tuple]:
     ]
 
 
-@pytest.mark.parametrize("normalize", [True, False], ids=["normalized", "as spelled"])
-def test_a_number_s_written_view_is_the_view_of_the_literal_rdflib_makes(normalize, monkeypatch):
-    """A computed number's literal is made only where a solution holds it
-    (vortex-rdflib#111); until then its term view stands for it: the view
-    of ``Literal(lex, datatype=dt)``, which rdflib writes otherwise for a
-    float or a double ("9.25e+03" as "9250.0", "INF" as "inf") unless
-    ``rdflib.NORMALIZE_LITERALS`` is off, with the number that literal reads
-    as already known, the very one a parse of it gives."""
-    monkeypatch.setattr(rdflib, "NORMALIZE_LITERALS", normalize)
+def _written(operand) -> tuple:
+    """A number with its rank, comparable where it is NaN or a zero: a
+    decimal by its digits, however its exponent writes them."""
+    rank, value = operand
+    return rank, format(value, "f") if isinstance(value, Decimal) else repr(value)
+
+
+def test_a_computed_number_is_the_term_its_spelling_reads_as():
+    """The view of a computed number (vortex-rdflib#111) knows its number
+    without a parse, and a parse of its spelling gives that very number: the
+    term a solution holds, and its code, are that spelling's."""
     for operand in _computed_numbers():
         number = numeric.number_term(operand)
-        literal = Literal(number.lex, datatype=number.dt)
-        made = view_of(literal)
-        written = numeric.written_number(number)
-        assert (written.kind, written.lex, written.dt, written.lang) == (
-            made.kind,
-            made.lex,
-            made.dt,
-            made.lang,
-        ), operand
-        assert written.operand is not UNREAD, operand
-        assert repr(written.operand) == repr(numeric.numeric_operand(made)), operand
-        assert numeric.written_spelling(written) == canonical_spelling(literal), operand
+        parsed = parse_spelling(spelling_of(number))
+        assert number == parsed and hash(number) == hash(parsed), operand
+        assert view_of(term_of(number)) == number, operand
+        assert _written(numeric.numeric_operand(number)) == _written(
+            numeric.numeric_operand(parsed)
+        )
 
 
 #: Casts whose value rdflib's evaluator agrees on. The specification leaves
@@ -1101,6 +1113,11 @@ PRODUCTS = [
     "xsd:float(0) / 0",
     "1e0 / 0",
     "1 / -0.0e0",
+    # A decimal has one zero, whatever sign it is written with or computed from.
+    "1e0 / -0.0",
+    "1e0 / (0.0 * -1)",
+    "xsd:float(1) / (0 / -2)",
+    "xsd:double(0.0 * -1)",
     '2 * xsd:float("NaN")',
     'xsd:float("INF") * 0',
     "-0.0e0 * 1",
@@ -1186,15 +1203,12 @@ LEAVES = [
 
 @pytest.mark.parametrize("sparql_expr", LEAVES)
 def test_every_leaf_answers_the_operand_protocol_alike(sparql_expr):
-    """An unbound operand or an error makes a leaf an error — negated, still
-    an error, so no row passes — and an operand the fast route cannot
-    evaluate leaves the leaf to rdflib's evaluator."""
+    """An unbound operand or an error makes a leaf an error: negated, still
+    an error, so no row passes."""
     predicate = filters.compiler.compile_fast(filter_expr(f"!({sparql_expr})"), (V,), {})
     assert predicate is not None
-    unknown = errors.UNKNOWN
     assert predicate((None,)) is False
     assert predicate((errors.ERROR,)) is False
-    assert predicate((unknown,)) is unknown
 
 
 @pytest.mark.parametrize(
@@ -1208,15 +1222,15 @@ def test_every_leaf_answers_the_operand_protocol_alike(sparql_expr):
         "langMatches(?v, ?w)",
     ],
 )
-def test_an_error_operand_decides_before_an_unknown_one(sparql_expr):
-    """A function of an error is an error (§17.3), whatever its other
-    operand is: an error beside an operand the fast route cannot evaluate
-    is decided here, in either order."""
-    predicate = filters.compiler.compile_fast(filter_expr(sparql_expr), (V, W), {})
-    assert predicate is not None
-    error, unknown = errors.ERROR, errors.UNKNOWN
-    for env in ((error, unknown), (unknown, error), (None, unknown), (unknown, None)):
-        assert predicate(env) is False, env
+def test_an_error_in_either_operand_is_an_error(sparql_expr):
+    """A function of an error is an error (§17.3), whatever its other operand
+    is: negated too, no row passes."""
+    five, error = parse_spelling(typed("5", "integer")), errors.ERROR
+    for written in (sparql_expr, f"!({sparql_expr})"):
+        predicate = filters.compiler.compile_fast(filter_expr(written), (V, W), {})
+        assert predicate is not None
+        for env in ((error, five), (five, error), (None, five), (five, None), (None, error)):
+            assert predicate(env) is False, (written, env)
 
 
 @pytest.mark.parametrize(
@@ -1256,10 +1270,9 @@ def test_ctx_bound_constants_are_substituted():
     assert fast_answer(unbound, typed("5", "integer")) is False  # unbound ?w is an error
 
 
-def test_fast_reject_predicate_keeps_a_row_the_filter_keeps_over_an_unbound_variable(tmp_path):
-    """The mid-join pre-filter may drop only rows the FILTER drops. With `?w`
-    unbound, `!bound(?w) || ?v < ?w` holds, so the row is kept — the
-    missing code is not looked up as a term."""
+def test_a_row_predicate_reads_an_unbound_variable_as_unbound(tmp_path):
+    """With `?w` unbound, `!bound(?w) || ?v < ?w` holds, so the row is kept:
+    the missing code is not looked up as a term."""
     from vortex_rdf import serialize_rdf
 
     from vortex_rdflib import VortexRdflibStore
@@ -1274,7 +1287,7 @@ def test_fast_reject_predicate_keeps_a_row_the_filter_keeps_over_an_unbound_vari
     assert dictionary is not None  # the code path is active
     expr = filter_expr("!bound(?w) || ?v < ?w")
     conjunct = filters.Conjunct(expr, (V, W), filters.compiler.compile_fast(expr, (V, W), {}))
-    keep = filters.tuple_fast_reject_predicate(store, conjunct, [0, 1])
+    keep = filters.tuple_predicate(store, conjunct, [0, 1])
     assert keep((dictionary.encode(five), None)) is True
 
 
@@ -1295,7 +1308,6 @@ def test_canonical_spelling_round_trips_every_dictionary_term(tmp_path):
     from vortex_rdf import serialize_rdf
 
     from vortex_rdflib import VortexRdflibStore
-    from vortex_rdflib.terms import canonical_spelling
 
     nt = tmp_path / "spellings.nt"
     nt.write_text(
@@ -1360,35 +1372,41 @@ def test_kind_ranges_partition_the_dictionary(tmp_path):
         assert ranges.kind_of(code) == expected, (code, spelling)
 
 
-#: An XML Schema type SPARQL 1.1 names no operator for: what its values equal
-#: and how they order is left to the implementation (§17.4.1.7), and rdflib's
-#: evaluator decides it, as it always has. What SPARQL 1.1 does fix holds:
-#: no ordering against another type, no effective boolean value.
-YEAR = typed("2020", "gYear")
+#: Values of XML Schema types SPARQL 1.1 names no operator for. What they
+#: equal is left to the implementation (§17.4.1.7), and here it is what
+#: rdflib's own operator says; they have no order and no effective boolean
+#: value.
+YEAR, DAYS = typed("2020", "gYear"), typed("P9D", "dayTimeDuration")
 
 
 @pytest.mark.parametrize(
-    ("sparql_expr", "expected"),
+    ("sparql_expr", "spelling", "expected"),
     [
-        ("?v != 5", errors.UNKNOWN),
-        ('?v = "2020"', errors.UNKNOWN),
-        ('?v = "2021"^^xsd:gYear', errors.UNKNOWN),
-        ('?v < "2021"^^xsd:gYear', errors.UNKNOWN),
-        ("?v IN (1, 2)", errors.UNKNOWN),
-        ('?v = "2020"^^xsd:gYear', True),  # the same term
-        ('?v = "x"@en', False),  # a language-tagged string equals no other literal
-        ("?v = <http://ex.org/x>", False),
-        ('?v = "x"^^<http://ex.org/dt>', False),  # an error: an unknown datatype
-        ("?v < 5", False),  # no ordering across types: an error
-        ('?v < "12:00:00"^^xsd:time', False),
-        ("?v", False),  # no effective boolean value: an error
-        ("datatype(?v) = xsd:gYear", True),
+        ("?v != 5", YEAR, True),
+        ('?v = "2020"', YEAR, False),
+        ('?v = "2020"^^xsd:gYear', YEAR, True),
+        ('?v = "2021"^^xsd:gYear', YEAR, False),
+        ('?v != "2021"^^xsd:gYear', YEAR, False),  # rdflib cannot tell: an error
+        ('?v < "2021"^^xsd:gYear', YEAR, False),
+        ("?v IN (1, 2)", YEAR, False),
+        ("?v NOT IN (1, 2)", YEAR, True),
+        ('?v = "x"@en', YEAR, False),
+        ("?v = <http://ex.org/x>", YEAR, False),
+        ('?v = "x"^^<http://ex.org/dt>', YEAR, False),  # an error: an unknown datatype
+        ('?v != "x"^^<http://ex.org/dt>', YEAR, False),
+        ("?v < 5", YEAR, False),
+        ('?v < "12:00:00"^^xsd:time', YEAR, False),
+        ("?v", YEAR, False),
+        ("datatype(?v) = xsd:gYear", YEAR, True),
+        ('?v = "PT216H"^^xsd:dayTimeDuration', DAYS, True),  # one value
+        ('?v != "P8D"^^xsd:dayTimeDuration', DAYS, True),
+        ('?v > "P8D"^^xsd:dayTimeDuration', DAYS, False),
     ],
 )
-def test_a_type_sparql_leaves_open_is_compared_by_rdflib(sparql_expr, expected):
+def test_a_type_sparql_leaves_open_is_equal_as_rdflib_has_it(sparql_expr, spelling, expected):
     predicate = filters.compiler.compile_fast(filter_expr(sparql_expr), (V,), {})
     assert predicate is not None
-    assert fast_answer(predicate, YEAR) is expected
+    assert fast_answer(predicate, spelling) is expected
 
 
 def test_a_filter_over_rdflib_rows_keeps_nothing_per_row(vortex_files):
@@ -1411,6 +1429,6 @@ def test_a_filter_over_rdflib_rows_keeps_nothing_per_row(vortex_files):
         kept = [n for n in range(100) if keep(FrozenBindings(ctx, {v: Literal(n)}))]
         terms = store._terms()
         assert kept == list(range(11, 100))
-        assert terms.foreign == {} and terms.foreign_codes == {}
+        assert terms.foreign == {} and terms.foreign.codes == {}
     finally:
         query_scope.leave(token)

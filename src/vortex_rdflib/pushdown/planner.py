@@ -137,9 +137,10 @@ def _join_incremental_bgp(
     (:func:`_finish_with_rdflib`) — where its ``evalBGP`` evaluates them as
     the block would: the relation goes straight to the emitter
     (``finishable``, which the caller grants only in the active graph) and
-    no FILTER conjunct was pushed into the patterns, which it would not
-    apply. Otherwise the block goes back to rdflib
-    (``NotImplementedError``).
+    binds every variable a FILTER conjunct restricts, which ``evalBGP``
+    would not. Otherwise the block goes back to rdflib
+    (``NotImplementedError``). A conjunct over several variables that no
+    step applied is the FILTER's own to test (``blocks._solve_filter``).
 
     Under an aggregate that reads only the variables ``counted`` names, a
     last step that would probe a pattern binding none of them first tries
@@ -149,7 +150,7 @@ def _join_incremental_bgp(
     plan = _Plan(store, stats, tuples=pushed.tuples, views=pushed.views, counted=counted)
     rel, left = _solve(plan, patterns)
     if left:
-        if not finishable or pushed.per_var or pushed.tuples:
+        if not finishable or any(var not in rel.schema for var in pushed.per_var):
             raise NotImplementedError
         rel.rest = tuple(triples[patterns.index(pat)] for pat in left)
     rest = [pat.index for pat in left]
@@ -547,29 +548,23 @@ def _after_step(plan: _Plan, rel: Relation, left: list[Pattern]) -> Relation:
     (:func:`_prune_early`) by the tuple conjuncts still pending."""
     if SETTINGS.decode_each_step:
         rel = relation._decode_each_step(plan.store, rel)
-    rel, plan.tuples = _prune_early(plan.store, rel, plan.tuples, left, plan.views)
-    return rel
+    return _prune_early(plan, rel, left)
 
 
-def _prune_early(store, rel: Relation, pending, remaining, views) -> tuple[Relation, tuple]:
+def _prune_early(plan: _Plan, rel: Relation, remaining: list[Pattern]) -> Relation:
     """Prune a BGP's running relation with the pending tuple conjuncts its
     schema covers, when that pays. Evaluating a conjunct costs more per row
     than a join step spends on the row, so pruning pays only by letting a
     remaining pattern be probed instead of matched whole — the planner's own
     test, `survivors * SETTINGS.probe_fanout < estimate`. The rows stream, evaluation
-    stops once too many survive for that, and the conjunct is left to the
-    FILTER above the BGP, which streams it over a columnar body, so a LIMIT
-    stops it early.
-
-    ``views`` is the parsed-term cache it shares with that FILTER. Returns
-    ``(rel, pending)``: the relation, pruned or as it was, and the conjuncts
-    not yet evaluated.
+    stops once too many survive for that, and the conjuncts are left to the
+    FILTER above the BGP, which streams them over a columnar body, so a LIMIT
+    stops them early. Those the rows were pruned by are settled
+    (``_Plan.applied``).
     """
-    ready, waiting = [], []
-    for conjunct in pending:
-        (ready if all(v in rel.schema for v in conjunct.vars) else waiting).append(conjunct)
+    ready = tuple(c for c in plan.tuples if all(v in rel.schema for v in c.vars))
     if not ready:
-        return rel, pending
+        return rel
     probeable = max(
         (
             pat.estimate
@@ -579,11 +574,11 @@ def _prune_early(store, rel: Relation, pending, remaining, views) -> tuple[Relat
         default=0,
     )
     if SETTINGS.probe_fanout >= probeable:  # not even one survivor would be probed
-        return rel, pending
+        return rel
     started = trace.stopwatch()
     predicates = tuple(
-        filters.tuple_fast_reject_predicate(
-            store, conjunct, [rel.schema.index(variable) for variable in conjunct.vars], views
+        filters.tuple_predicate(
+            plan.store, conjunct, [rel.schema.index(var) for var in conjunct.vars], plan.views
         )
         for conjunct in ready
     )
@@ -608,9 +603,11 @@ def _prune_early(store, rel: Relation, pending, remaining, views) -> tuple[Relat
         pruned=not deferred,
         elapsed_ns=started(),
     )
+    plan.tuples = tuple(c for c in plan.tuples if c not in ready)
     if deferred:
-        return rel, tuple(waiting)
-    return Relation.from_rows(rel.schema, kept), tuple(waiting)
+        return rel
+    plan.applied.update(ready)
+    return Relation.from_rows(rel.schema, kept)
 
 
 def _next_pattern(plan: _Plan, rel: Relation, linked: list[Pattern]) -> Pattern:

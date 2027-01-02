@@ -1,8 +1,7 @@
 """SPARQL 1.1's value semantics over term views (:class:`~vortex_rdflib.terms.TermView`):
 the value spaces of literals, the relational operators (§17.3), the effective
 boolean value (§17.2.2), ``sameTerm`` and the casts (§17.5). Each answers
-``True``, ``False``, ``ERROR`` (a type error) or, for an operand the fast
-route cannot evaluate, ``UNKNOWN``.
+``True``, ``False`` (a cast, a term view) or ``ERROR``, a type error.
 
 Where rdflib's evaluator differs, these follow the specification
 (``docs/pushdown.md``, "SPARQL semantics"). A literal is read as written: its
@@ -14,16 +13,10 @@ import math
 from collections.abc import Callable
 from typing import Any
 
-from rdflib.plugins.sparql.parserutils import CompValue
-from rdflib.plugins.sparql.sparql import SPARQLError
-from rdflib.term import Literal, URIRef
-
-from ..nodes import term_class, var_like
 from ..terms import IRI, LITERAL, UNREAD, XSD, XSD_STRING, TermView
-from . import dates, numeric
+from . import dates, extensions, numeric
 from .dates import XSD_DATE, XSD_DATETIME
-from .errors import ERROR, UNKNOWN
-from .exprs import expr_vars
+from .errors import ERROR
 from .numeric import (
     BINARY_RANKS,
     DECIMAL_RANK,
@@ -42,11 +35,6 @@ XSD_BOOLEAN = XSD + "boolean"
 
 
 RDF_LANGSTRING = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"
-
-
-#: How rdflib's parser spells ``IN ()``; its evaluator reads it back as the
-#: empty list.
-RDF_NIL = URIRef("http://www.w3.org/1999/02/22-rdf-syntax-ns#nil")
 
 
 _NUMERIC, _STRING, _LANG, _BOOLEAN, _DATETIME, _DATE = range(6)
@@ -79,8 +67,9 @@ _SPACES = {
 def _left_open(view: TermView) -> bool:
     """A literal of an XML Schema type SPARQL 1.1 names no operator for (time,
     the durations, gYear and the other XSD types outside :data:`_SPACES`):
-    the specification leaves what its values equal, and how they order, to
-    the implementation (§17.4.1.7), and rdflib's evaluator decides it."""
+    the specification leaves what its values equal to the implementation
+    (§17.4.1.7, :func:`.extensions.equal`). They have no order here, and no
+    cast but to xsd:string, as in rdflib."""
     dt = view.dt
     return dt is not None and dt.startswith(XSD) and dt not in _SPACES
 
@@ -110,44 +99,16 @@ def _literal_value(view: TermView):
     return None if value is None else (space, value)
 
 
-def string_like(view) -> bool:
+def string_like(view: TermView) -> bool:
     """A string literal SPARQL's string functions accept: simple, xsd:string
     or language-tagged."""
-    return (
-        isinstance(view, TermView)
-        and view.kind == LITERAL
-        and (view.dt is None or view.dt == XSD_STRING)
-    )
+    return view.kind == LITERAL and (view.dt is None or view.dt == XSD_STRING)
 
 
-def simple_literal(view) -> bool:
+def simple_literal(view: TermView) -> bool:
     """A simple literal (or its ``xsd:string`` twin): a :func:`string_like`
     without a language tag."""
     return string_like(view) and not view.lang
-
-
-def fold(node, consts: dict):
-    """An operand without block variables — a constant, a context-bound
-    variable (``consts`` maps those to rdflib terms), or an expression over
-    them — evaluated once by rdflib's own evaluator: the rdflib term it
-    evaluates to, ``ERROR`` for an error value, or ``None`` for an operand
-    that reads any other variable, one rdflib cannot evaluate, or a value no
-    term holds. The fast route's compiler reads what its whitelist leaves
-    through it, and the native recognizer every constant."""
-    if term_class(node) in (Literal, URIRef):
-        return node
-    if var_like(node):
-        term = consts.get(node)
-        return term if term_class(term) in (Literal, URIRef) else None
-    if not isinstance(node, CompValue) or any(v not in consts for v in expr_vars(node)):
-        return None
-    try:
-        result = node.eval(dict(consts))
-    except Exception:  # noqa: BLE001 - an operand this route cannot rely on
-        return None
-    if isinstance(result, SPARQLError):
-        return ERROR
-    return result if term_class(result) in (Literal, URIRef) else None
 
 
 def same_term(a: TermView, b: TermView) -> bool:
@@ -170,10 +131,11 @@ def value_eq(a: TermView, b: TermView):
     different known value spaces are unequal. A literal SPARQL has no value
     for (an unknown datatype, an ill-typed literal) equals only itself, is
     unequal to a language-tagged literal when it has no language tag of its
-    own, and is otherwise a type error (RDFterm-equal, §17.4.1.7) — or
-    ``UNKNOWN``, for rdflib's evaluator, when it is of a type SPARQL leaves
-    open (:func:`_left_open`) and the other literal one SPARQL compares or
-    leaves open too. IRIs and blank nodes equal only themselves."""
+    own, and is otherwise a type error (RDFterm-equal, §17.4.1.7) — unless it
+    is of a type SPARQL leaves open (:func:`_left_open`) and the other literal
+    one SPARQL compares or leaves open too: then rdflib's operator decides
+    (:func:`.extensions.equal`). IRIs and blank nodes equal only
+    themselves."""
     if a.kind != LITERAL or b.kind != LITERAL:
         return a.kind == b.kind and a.lex == b.lex
     va, vb = literal_value(a), literal_value(b)
@@ -185,7 +147,7 @@ def value_eq(a: TermView, b: TermView):
         if (_left_open(a) or _left_open(b)) and all(
             value is not None or _left_open(view) for view, value in ((a, va), (b, vb))
         ):
-            return UNKNOWN
+            return extensions.equal(a, b)
         return ERROR
     (space, x), (other, y) = va, vb
     if space != other:
@@ -201,13 +163,12 @@ def value_eq(a: TermView, b: TermView):
 
 def _ordered(a: TermView, b: TermView):
     """``(A < B, A = B)`` for two terms of one ordered value space (numbers,
-    strings, booleans, dateTimes, dates), ``UNKNOWN`` for two of one type
-    SPARQL leaves open (:func:`_left_open`), or ``ERROR``."""
+    strings, booleans, dateTimes, dates), ``ERROR`` for any others."""
     if a.kind != LITERAL or b.kind != LITERAL:
         return ERROR
     va, vb = literal_value(a), literal_value(b)
     if va is None or vb is None or va[0] != vb[0] or va[0] == _LANG:
-        return UNKNOWN if a.dt == b.dt and _left_open(a) else ERROR
+        return ERROR
     space, x, y = va[0], va[1], vb[1]
     if space == _NUMERIC:
         x, y = numeric.common(x, y)
@@ -231,18 +192,18 @@ def compare(op: str, a: TermView, b: TermView):
         order = _ordered(a, b)
     else:
         order = _ordered(b, a)
-    if order is ERROR or order is UNKNOWN:
-        return order
+    if order is ERROR:
+        return ERROR
     less, equal = order
     return less or equal if op in ("<=", ">=") else less
 
 
 def truth(value):
     """The effective boolean value of an evaluated value (§17.2.2): a bool, a
-    term view, ``None`` (unbound), ``ERROR`` or ``UNKNOWN``. A boolean is its
-    value and a string its non-emptiness; a number is false for zero and NaN;
-    an ill-typed boolean or number is false; anything else is an error."""
-    if value is True or value is False or value is ERROR or value is UNKNOWN:
+    term view, ``None`` (unbound) or ``ERROR``. A boolean is its value and a
+    string its non-emptiness; a number is false for zero and NaN; an
+    ill-typed boolean or number is false; anything else is an error."""
+    if value is True or value is False or value is ERROR:
         return value
     if value is None or value.kind != LITERAL:
         return ERROR
@@ -311,9 +272,7 @@ FALSE = TermView(LITERAL, "false", dt=XSD_BOOLEAN)
 
 def cast(target: str, a: TermView):
     """``target(a)``, the cast to one of :data:`CAST_TYPES` (§17.5): a term
-    view, ``ERROR``, or ``UNKNOWN`` for a literal of an XML Schema type SPARQL
-    1.1 leaves open (:func:`_left_open`), whose casts rdflib's evaluator
-    decides.
+    view or ``ERROR``.
 
     To xsd:string, an IRI is its string and a literal its lexical form as the
     data writes it, as ``STR`` reads it (XPath would write a typed value's
@@ -323,14 +282,15 @@ def cast(target: str, a: TermView):
     once XML Schema's whitespace collapse has run (:func:`_cast_lexical`), a
     number or a boolean is converted (:func:`_cast_number`), and a date or a
     dateTime is a dateTime. Anything else is an error: an IRI, a
-    language-tagged literal, an ill-typed one, an unknown datatype."""
+    language-tagged literal, an ill-typed one, a datatype the table does not
+    list."""
     if a.kind != LITERAL:
         return TermView(LITERAL, a.lex) if a.kind == IRI and target == XSD_STRING else ERROR
     if target == XSD_STRING:
         return TermView(LITERAL, a.lex)
     read = literal_value(a)
     if read is None:
-        return UNKNOWN if _left_open(a) else ERROR
+        return ERROR
     space, value = read
     if space == _STRING:
         return _cast_lexical(target, value.strip(_XML_SPACE))

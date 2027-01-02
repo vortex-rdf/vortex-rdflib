@@ -1,5 +1,5 @@
 """The head above a block — ``Project``, ``Distinct``, ``OrderBy`` and
-``Slice``, and the computed numbers a sort reads or makes — applied to its
+``Slice``, and the computed values a sort reads or makes — applied to its
 code-space relation (:func:`_eval_head`), and ``ASK`` over a block
 (:func:`_eval_ask`): one pattern counted, or one row pulled.
 """
@@ -16,7 +16,7 @@ from rdflib.term import Variable
 from .. import boundary, filters, trace
 from ..filters import numeric
 from ..nodes import field, term_class
-from ..terms import BLANK, IRI, TermView, view_of
+from ..terms import BLANK, IRI, term_of
 from . import algebra, blocks, computed, matching, relation, solutions
 from .algebra import Block
 from .matching import Pattern
@@ -42,7 +42,7 @@ class _Head:
     stop: int | None
     distinct: bool
     #: (key, descending) per ORDER BY condition: a variable, or a computed
-    #: number (:class:`computed.Computed`).
+    #: value (:class:`computed.Computed`).
     order: list
     #: The computed ``Extend`` nodes between the sort and the block,
     #: innermost first.
@@ -50,20 +50,20 @@ class _Head:
 
     @property
     def computes(self) -> bool:
-        """Whether the head evaluates a computed number."""
+        """Whether the head evaluates a computed value."""
         return bool(self.columns) or any(computed_key(key) for key, _ in self.order)
 
 
 def computed_key(key) -> bool:
-    """Whether an ORDER BY key is a computed number, not a variable."""
+    """Whether an ORDER BY key is a computed value, not a variable."""
     return isinstance(key, computed.Computed)
 
 
-def _plan_head(part) -> _Head:
+def _plan_head(ctx, part) -> _Head:
     """Recognize a ``Slice? -> Distinct? -> Project -> OrderBy? -> block``
     head (or a bare ``OrderBy -> block``), eagerly. An ORDER BY key is a
-    variable or a computed number (:func:`computed.plan`), and below an
-    ORDER BY, ``Extend`` nodes of computed numbers may stand above the block
+    variable or a computed value (:func:`computed.plan`), and below an
+    ORDER BY, ``Extend`` nodes of computed values may stand above the block
     (:class:`_Column`), each binding a variable the block and the ``Extend``
     nodes below it do not (rdflib's ``merge`` would rebind it, which SPARQL
     forbids).
@@ -94,14 +94,14 @@ def _plan_head(part) -> _Head:
         for condition in field(node, "expr"):
             key = field(condition, "expr")
             if term_class(key) is not Variable:
-                key = computed.plan(key)
+                key = computed.plan(ctx, key)
                 if key is None:
                     raise NotImplementedError
             order.append((key, field(condition, "order") == "DESC"))
         node = field(node, "p")
         while node.name == "Extend":
-            number = computed.plan(field(node, "expr"))
-            if number is None:
+            number = computed.plan(ctx, field(node, "expr"), binds=True)
+            if number is None or number.each:
                 raise NotImplementedError
             kept = frozenset(field(node, "_vars") or ())
             columns.append(_Column(field(node, "var"), number, kept))
@@ -124,7 +124,7 @@ def _plan_head(part) -> _Head:
 
 def _eval_head(ctx, store, part):
     started = trace.stopwatch()
-    head = _plan_head(part)
+    head = _plan_head(ctx, part)
     init = ctx.initBindings or {}
     if any(ctx[column.var] is not None or column.var in init for column in head.columns):
         raise NotImplementedError  # rdflib's merge would rebind the context's variable
@@ -257,7 +257,7 @@ def _trace_block_solved(store, rel: Relation, elapsed_ns: int) -> None:
         rows=relation._relation_rows(rel),
         columns=len(rel.schema),
         nullable_columns=len(rel.nullable),
-        foreign_terms=store._terms().foreign_count(),
+        foreign_terms=len(store._terms().foreign.codes),
         elapsed_ns=elapsed_ns,
     )
 
@@ -391,26 +391,15 @@ def _rank_results(results: dict) -> dict:
     on it); then numbers by value, equal values of any types sharing a rank,
     as rdflib's comparator ranks numeric literals, with no literal made.
     Where a result is no number, or NaN, which compares with nothing, every
-    result is ranked by rdflib's comparator (``_val``), a number as the
-    literal it is."""
-    ranks: dict = {}
-    numbers = []
-    for key, found in results.items():
-        if found is None:
-            ranks[key] = -1
-            continue
-        operand = numeric.numeric_operand(found if isinstance(found, TermView) else view_of(found))
-        if operand is None or operand[1] != operand[1]:
-            break
-        numbers.append((operand[1], key))
+    result is ranked by rdflib's comparator (``_val``)."""
+    ranks: dict = {key: -1 for key, view in results.items() if view is None}
+    found = {key: view for key, view in results.items() if view is not None}
+    numbers = {key: numeric.numeric_operand(view) for key, view in found.items()}
+    if all(number is not None and number[1] == number[1] for number in numbers.values()):
+        keyed = [(number[1], key) for key, number in numbers.items()]
     else:
-        _rank_keyed(ranks, numbers, 0)
-        return ranks
-    keyed = [
-        (_val(computed.literal(found) if isinstance(found, TermView) else found), key)
-        for key, found in results.items()
-        if found is not None
-    ]
+        terms: dict = {key: term_of(view) for key, view in found.items()}
+        keyed = [(_val(term), key) for key, term in terms.items()]
     _rank_keyed(ranks, keyed, 0)
     return ranks
 

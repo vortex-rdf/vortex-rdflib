@@ -1,19 +1,19 @@
-"""Computed numbers in the head (``head._eval_head``): a ``BIND`` or a
-``SELECT`` expression whose value is a number, and an ``ORDER BY`` on such
-an expression, over a block — the shape of BSBM BI Q3, Q4 and Q8, a ratio
+"""Computed values in the head (``head._eval_head``): a ``BIND`` or a
+``SELECT`` expression, and an ``ORDER BY`` on an expression, over a block —
+the shape of BSBM BI Q3, Q4 and Q8, a ratio
 of two sub-SELECTs' aggregates ranked under a ``LIMIT``. Each shape answers
 as Oxigraph does, in order; rdflib's ``evalExtend`` and ``evalOrderBy`` run
-for none of them, and only the rows the ``LIMIT`` keeps have their numbers
+for none of them, and only the rows the ``LIMIT`` keeps have their values
 made into terms."""
 
 import pyoxigraph
 import pytest
 from rdflib import Dataset, Literal
 from rdflib.plugins.sparql import evaluate
+from tests.support import terms_made, typed
 from vortex_rdf import serialize_rdf
 
 from vortex_rdflib import VortexRdflibStore, register_sparql_pushdown
-from vortex_rdflib.pushdown import computed
 from vortex_rdflib.settings import ALL_OPS, SETTINGS
 
 EX = "http://ex/"
@@ -148,28 +148,29 @@ def test_only_the_rows_kept_make_their_numbers_terms(store_path, monkeypatch):
     """The ``LIMIT`` keeps p3 (5/2) and the tie p1, p6 (3/2): the ratio is
     ranked on the value layer, and made into a literal for those two values
     alone, once each."""
-    made: list = []
-    plain = computed.literal
-    monkeypatch.setattr(computed, "literal", lambda view: made.append(view.lex) or plain(view))
+    made = terms_made(monkeypatch)
     rows = _rows(_dataset(store_path), TAKEN["ratio-top-three"])
     assert [row[0] for row in rows] == [f"<{EX}p3>", f"<{EX}p1>", f"<{EX}p6>"]
-    assert sorted(made) == ["1.5", "2.5"]
+    assert sorted(term.n3() for term in made) == [typed(n, "float") for n in ("1.5", "2.5")]
 
 
 def test_a_column_only_the_sort_reads_makes_no_literal(store_path, monkeypatch):
     """``?t`` is ranked as its number, and no solution carries it."""
-    made: list = []
-    plain = computed.literal
-    monkeypatch.setattr(computed, "literal", lambda view: made.append(view.lex) or plain(view))
+    made = terms_made(monkeypatch)
     _rows(_dataset(store_path), TAKEN["sorted-by-an-unprojected-bind"])
     assert made == []
 
 
-def test_an_expression_that_is_no_number_stays_rdflibs(store_path, rdflib_steps):
-    """``STR`` is no number: rdflib orders by it, and the hook answers the
-    block below."""
-    sparql = "SELECT ?s WHERE { ?s :v ?v } ORDER BY STR(?v) ?s"
+def test_an_expression_that_is_no_number_is_a_key_too(store_path, rdflib_steps):
+    sparql = "SELECT ?s (UCASE(STR(?v)) AS ?x) WHERE { ?s :v ?v } ORDER BY STR(?v) ?s"
     assert _rows(_dataset(store_path), sparql) == _oxigraph_rows(sparql)
+    assert rdflib_steps == []
+
+
+def test_a_key_that_draws_anew_is_rdflibs(store_path, rdflib_steps):
+    """A number for each solution, not one for each value."""
+    sparql = "SELECT ?s WHERE { ?s :v ?v } ORDER BY RAND()"
+    assert len(_rows(_dataset(store_path), sparql)) > 1
     assert rdflib_steps == ["OrderBy"]
 
 

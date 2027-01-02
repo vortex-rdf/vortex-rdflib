@@ -1,13 +1,14 @@
-"""The checks of ``bench/generic`` are sound: the graphs and the random
-patterns are the same at every run, and the forms of a question mean the same
-by an engine that passes the W3C SPARQL test suite (Oxigraph)."""
+"""The checks of ``bench/generic`` are sound: the graphs, the random patterns
+and the random expressions are the same at every run, and the forms of a
+question or an expression mean the same by an engine that passes the W3C
+SPARQL test suite (Oxigraph)."""
 
 import functools
 from collections import Counter
 
 import pyoxigraph as ox
 import pytest
-from bench.generic import patterns
+from bench.generic import expressions, patterns
 from bench.generic.graphs import GRAPHS, statements
 from bench.generic.questions import questions
 from bench.generic.run import Timing, agree, limited, ratio
@@ -70,6 +71,26 @@ def test_random_patterns_are_the_same_at_every_run(tmp_path):
     assert found == list(patterns.answered(1, 200, tmp_path, paths=True))
     assert {record["data"] for record in found} == {"patterns.nt", "patterns.nq"}
     assert sum(bool(record["rows"]) for record in found) > len(found) / 2
+
+
+@functools.cache
+def _terms() -> ox.Store:
+    store = ox.Store()
+    store.load("".join(expressions.statements()).encode(), format=ox.RdfFormat.N_TRIPLES)
+    return store
+
+
+@pytest.mark.parametrize("seed", range(1, 101))
+def test_the_forms_of_an_expression_have_one_answer(seed):
+    assert expressions.forms(seed) == expressions.forms(seed)
+    for forms in expressions.forms(seed):
+        answers = {}
+        for form, text in forms.items():
+            solutions = _terms().query(text)
+            assert isinstance(solutions, ox.QuerySolutions)
+            names = [variable.value for variable in solutions.variables]
+            answers[form] = Counter(tuple(str(row[name]) for name in names) for row in solutions)
+        assert answers == dict.fromkeys(answers, next(iter(answers.values())))
 
 
 def test_a_form_over_the_limit_counts_as_the_limit():

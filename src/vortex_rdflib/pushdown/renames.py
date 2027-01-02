@@ -20,13 +20,12 @@ solution as it is otherwise. A source outside ``_vars``, such as
 ``BIND(?x AS ?y)`` over a pattern that does not bind ``?x``, which
 ``forget`` may drop, ends the chain.
 
-A computed number (:mod:`.computed`) is a step of the chain too: its
+A computed value (:mod:`.computed`) is a step of the chain too: its
 expression is evaluated on the value layer over the solution as the step
 before it leaves it, each variable read where rdflib's ``forget`` keeps
 it and from ``initBindings`` otherwise, and its value is bound, or the
-solution left as it is where it errs. A value the fast route leaves
-``UNKNOWN`` is rdflib's evaluator's, for that solution. Any other
-expression ends the chain: rdflib evaluates that ``Extend`` and offers the
+solution left as it is where it errs. An expression that is rdflib's to
+evaluate ends the chain: rdflib evaluates that ``Extend`` and offers the
 hook the node below it again.
 """
 
@@ -40,9 +39,9 @@ from rdflib.plugins.sparql.sparql import FrozenBindings, SPARQLError
 from rdflib.term import Variable
 
 from .. import trace
-from ..filters.errors import UNKNOWN
+from ..filters.errors import ERROR
 from ..nodes import field, term_class
-from ..terms import view_of
+from ..terms import term_of, view_of
 from . import computed
 from .solutions import _Solution, _solution
 
@@ -54,7 +53,7 @@ _MEMO_LIMIT = 4096
 
 @dataclass(frozen=True, slots=True)
 class _Step:
-    """A computed number (``number``) as a step of a chain, binding
+    """A computed value (``number``) as a step of a chain, binding
     ``target``. ``visible`` says, per variable of its expression, whether
     rdflib's ``forget`` keeps a solution's binding of it: the variable is in
     the ``Extend``'s ``_vars`` (``kept``), in the query's ``initBindings``,
@@ -67,7 +66,7 @@ class _Step:
 
 
 def _eval_renames(ctx, store, part):
-    """An ``Extend`` that starts a chain of renames and computed numbers
+    """An ``Extend`` that starts a chain of renames and computed values
     (:func:`_chain`): the solutions of the node below the chain, which
     rdflib's ``evalPart`` offers the hook again, each extended once
     (:func:`_renamed`). Any other ``Extend`` is rdflib's."""
@@ -80,7 +79,7 @@ def _eval_renames(ctx, store, part):
 def _chain(ctx, part: CompValue) -> tuple[tuple, CompValue]:
     """The steps of the ``Extend`` nodes from ``part`` down, innermost
     first, the order rdflib applies them, and the node below the last: a
-    rename as a ``(target, source)`` pair, a computed number as a
+    rename as a ``(target, source)`` pair, a computed value as a
     :class:`_Step`. The chain ends at an ``Extend`` that is neither: its
     expression is a variable outside its ``_vars``, or another expression
     :func:`computed.plan` refuses."""
@@ -94,7 +93,7 @@ def _chain(ctx, part: CompValue) -> tuple[tuple, CompValue]:
                 break
             steps.append((field(node, "var"), expr))
         else:
-            number = computed.plan(expr)
+            number = computed.plan(ctx, expr, binds=True)
             if number is None:
                 break
             visible = tuple(v in kept or v in init or ctx[v] is None for v in number.variables)
@@ -110,14 +109,14 @@ def _renamed(ctx, solutions: Iterator, steps: tuple) -> Iterator[_Solution]:
     source's binding in the solution (where an earlier step made it, too),
     else its value in the context's ``initBindings``, where
     ``FrozenBindings`` looks a variable up next; a source bound in neither,
-    or bound to an error, leaves the solution as it is. A computed number's
-    target takes its value (:func:`_computed`). The copy keeps the
+    or bound to an error, leaves the solution as it is. A computed value's
+    target takes the value (:func:`_computed`). The copy keeps the
     solution's context, as ``merge`` does. The trace reports the chain once
     the solutions end (``renames_complete``); ``solutions`` is closed when
     these end, fail or are closed."""
     elapsed = trace.stopwatch()
     rows = 0
-    memos: list[dict] = [{} for _ in steps]
+    memos = [None if isinstance(step, _Step) and step.number.each else {} for step in steps]
     try:
         for solution in solutions:
             bindings = dict(solution._d)
@@ -152,32 +151,37 @@ def _renamed(ctx, solutions: Iterator, steps: tuple) -> Iterator[_Solution]:
             close()
 
 
-def _computed(ctx, step: _Step, solution_ctx, bindings: dict, memo: dict):
-    """The term ``step``'s computed number binds over ``bindings``, a
-    solution as the steps before it leave it, or ``None`` where the number
-    errs: each variable is read from the solution where rdflib's ``forget``
-    keeps it, else from ``initBindings``. The number is evaluated once per
-    distinct tuple of those terms (``memo``, cleared when full), on the
-    value layer; where the fast route leaves it to rdflib, or a term is an
-    error rdflib's evaluator raises, it is rdflib's ``_eval`` over the
-    solution as ``evalExtend`` makes it."""
+def _computed(ctx, step: _Step, solution_ctx, bindings: dict, memo: dict | None):
+    """The term ``step``'s computed value binds over ``bindings``, a
+    solution as the steps before it leave it, or ``None`` where it errs: each
+    variable is read from the solution where rdflib's ``forget`` keeps it,
+    else from ``initBindings``. The value is computed once per distinct tuple
+    of those terms (``memo``, cleared when full), or for each solution
+    without a ``memo``."""
     init = solution_ctx.initBindings or {}
     terms = tuple(
         bindings[var] if visible and var in bindings else init.get(var)
         for var, visible in zip(step.number.variables, step.visible, strict=True)
     )
-    if terms in memo:
-        return memo[terms]
-    value = UNKNOWN
-    if not any(isinstance(term, SPARQLError) for term in terms):
+    if memo is None:
+        return _value(ctx, step, solution_ctx, bindings, terms)
+    if terms not in memo:
+        if len(memo) >= _MEMO_LIMIT:
+            memo.clear()
+        memo[terms] = _value(ctx, step, solution_ctx, bindings, terms)
+    return memo[terms]
+
+
+def _value(ctx, step: _Step, solution_ctx, bindings: dict, terms: tuple):
+    """The value of ``step`` where its variables are bound to ``terms``, on
+    the value layer; where one is no RDF term (an error, or what an
+    application's function answered), by rdflib's ``_eval`` over the solution
+    as ``evalExtend`` makes it."""
+    try:
         views = tuple(None if term is None else view_of(term) for term in terms)
-        value = computed.term(step.number.value(views))
-    if value is UNKNOWN:
+    except TypeError:
         frozen = FrozenBindings(solution_ctx, bindings).forget(ctx, _except=step.kept)
         value = _eval(step.number.expr, frozen)
-        if isinstance(value, SPARQLError):
-            value = None
-    if len(memo) >= _MEMO_LIMIT:
-        memo.clear()
-    memo[terms] = value
-    return value
+        return None if isinstance(value, SPARQLError) else value
+    found = step.number.value(views)
+    return None if found is ERROR else term_of(found)

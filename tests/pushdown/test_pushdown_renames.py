@@ -82,10 +82,8 @@ RENAMED = {
 
 XSD = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n"
 
-#: Shapes whose computed numbers the hook evaluates too, in the same step as
-#: the renames around them: an expression of the fast route's whose value
-#: is a number (arithmetic, a cast to a number). An error leaves the
-#: variable unbound.
+#: Shapes whose computed values the hook evaluates too, in the same step as
+#: the renames around them. An error leaves the variable unbound.
 COMPUTED = {
     "computed-alias": f"""SELECT ?product (COUNT(?r) + 1 AS ?m) (COUNT(?r) AS ?n)
         WHERE {{ {REVIEWS} }} GROUP BY ?product""",
@@ -101,6 +99,10 @@ COMPUTED = {
         WHERE { ?r :rating ?rating BIND(?rating * 2 AS ?twice) }""",
     "bind-of-a-bind": """SELECT ?r ?twice ?more
         WHERE { ?r :rating ?rating BIND(?rating * 2 AS ?twice) BIND(?twice + 1 AS ?more) }""",
+    "string-function": """SELECT ?product ?name
+        WHERE { ?product :label ?label BIND(UCASE(?label) AS ?name) }""",
+    "string-value": f"""SELECT ?product (STR(COUNT(?r)) AS ?n)
+        WHERE {{ {REVIEWS} }} GROUP BY ?product""",
 }
 
 #: Computed shapes where rdflib's arithmetic is not SPARQL's
@@ -109,21 +111,23 @@ COMPUTED = {
 NOT_RDFLIB = {"float-ratio", "float-over-zero", "bind-over-a-pattern", "bind-of-a-bind"}
 
 #: Shapes where rdflib evaluates the ``Extend`` nodes named, outermost
-#: first: a variable the ``Extend``'s pattern does not bind, an expression
-#: outside the fast route, and one whose value is not a number; the hook
+#: first: a variable the ``Extend``'s pattern does not bind, a pattern
+#: matched per solution, and a call that draws anew for each; the hook
 #: applies the renames around them.
 KEPT = {
     "bind-of-an-unbound-variable": (
         """SELECT ?product ?name WHERE { ?product :label ?label BIND(?nothing AS ?name) }""",
         ["name"],
     ),
-    "string-function": (
-        """SELECT ?product ?name WHERE { ?product :label ?label BIND(UCASE(?label) AS ?name) }""",
-        ["name"],
+    "exists": (
+        """SELECT ?product ?first
+        WHERE { ?product :label ?label BIND(EXISTS { ?product :label "one" } AS ?first) }""",
+        ["first"],
     ),
-    "string-value": (
-        f"""SELECT ?product (STR(COUNT(?r)) AS ?n) WHERE {{ {REVIEWS} }} GROUP BY ?product""",
-        ["n"],
+    "drawn": (
+        f"""SELECT ?product (COUNT(?r) AS ?n) (RAND() < 2 AS ?drawn)
+        WHERE {{ {REVIEWS} }} GROUP BY ?product""",
+        ["drawn"],
     ),
 }
 
@@ -201,8 +205,7 @@ def test_rdflib_evaluates_only_what_is_no_rename(quads_file, rdflib_extends, nam
 
 
 def test_a_number_that_draws_anew_is_drawn_per_solution(quads_file, rdflib_extends):
-    """``RAND()`` draws a new number for each solution, which the fast
-    route, folding the call once, would not: rdflib evaluates the
+    """``RAND()`` draws a new number for each solution: rdflib evaluates the
     ``Extend``."""
     sparql = "SELECT ?r ?x WHERE { ?r :rating ?rating BIND(RAND() + 1 AS ?x) }"
     rows = _rows(_dataset(quads_file), sparql)
@@ -212,7 +215,7 @@ def test_a_number_that_draws_anew_is_drawn_per_solution(quads_file, rdflib_exten
 
 def test_computed_numbers_follow_the_fast_route_switch(quads_file, rdflib_extends, monkeypatch):
     """With the fast route switched off (``VORTEX_RDF_FILTER_FAST=0``),
-    rdflib evaluates a computed number."""
+    rdflib evaluates a computed value."""
     monkeypatch.setattr(SETTINGS, "fast_filters", False)
     _rows(_dataset(quads_file), COMPUTED["bind-over-a-pattern"])
     assert rdflib_extends == ["twice"]
@@ -220,7 +223,7 @@ def test_computed_numbers_follow_the_fast_route_switch(quads_file, rdflib_extend
 
 def test_a_number_rdflib_extends_per_row_is_compiled_once(quads_file, monkeypatch):
     """rdflib evaluates a ``FILTER EXISTS`` pattern once per row, offering
-    its ``Extend`` to the hook each time: the computed number is compiled
+    its ``Extend`` to the hook each time: the computed value is compiled
     once for the query, not once per row."""
     offered, compiled = [], []
     handle, compile_value = hook._HANDLERS["Extend"], compiler.compile_value
@@ -243,15 +246,16 @@ def test_a_number_rdflib_extends_per_row_is_compiled_once(quads_file, monkeypatc
 
 def test_each_chain_is_one_step(quads_file, monkeypatch, capsys):
     """The trace reports each chain once, with its renames, its computed
-    numbers and the solutions it extended: the group key and the count of
-    each of the three products, with the ``+ 1`` among them; around
-    rdflib's ``STR``, the group key below it."""
+    values and the solutions it extended: the group key and the count of
+    each of the three products, with the ``+ 1`` or the ``STR`` among them;
+    below rdflib's ``RAND()``, the two under it."""
     monkeypatch.setenv("VORTEX_RDF_TRACE_QUERY", "1")
     dataset = _dataset(quads_file)
     for sparql, expected in (
         (RENAMED["group-key-and-count"], [(2, 0, 3)]),
         (COMPUTED["computed-alias"], [(2, 1, 3)]),
-        (KEPT["string-value"][0], [(1, 0, 3)]),
+        (COMPUTED["string-value"], [(1, 1, 3)]),
+        (KEPT["drawn"][0], [(2, 0, 3)]),
     ):
         capsys.readouterr()
         _rows(dataset, sparql)

@@ -10,11 +10,11 @@ import math
 import re
 import struct
 from array import array
+from collections.abc import Callable
 from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Context, Decimal, InvalidOperation, localcontext
 from fractions import Fraction
 from itertools import accumulate, chain
 
-import rdflib
 from vortex_rdf import sum_selections
 
 from ..terms import LITERAL, UNREAD, XSD, TermView
@@ -232,7 +232,8 @@ def promote(value, rank: int, to: int):
     if to == DECIMAL_RANK:
         return Decimal(value)
     try:
-        double = float(value)
+        # A decimal has one zero, where Python's Decimal has two.
+        double = float(value) + 0.0 if rank <= DECIMAL_RANK else value
     except OverflowError:  # an integer past the double range
         double = math.copysign(math.inf, value)
     return nearest_single(double, lambda: value) if to == FLOAT_RANK else double
@@ -296,6 +297,50 @@ def divide(a: tuple, b: tuple):
         return rank, math.copysign(math.inf, x) * math.copysign(1.0, y)
     quotient = x / y
     return rank, _single(quotient) if rank == FLOAT_RANK else quotient
+
+
+def negate(operand: tuple) -> tuple:
+    """``-A`` (op:numeric-unary-minus), in the operand's type."""
+    rank, value = operand
+    return rank, _EXACT.minus(value) if rank == DECIMAL_RANK else -value
+
+
+def absolute(operand: tuple) -> tuple:
+    """``ABS`` (fn:abs), in the operand's type."""
+    rank, value = operand
+    return rank, _EXACT.abs(value) if rank == DECIMAL_RANK else abs(value)
+
+
+def _nearest(value) -> int:
+    """The integer nearest ``value``, the greater of two equally near."""
+    below = math.floor(value)
+    over = _EXACT.subtract(value, below) if isinstance(value, Decimal) else value - below
+    return below + (over >= 0.5)
+
+
+def _to_integer(choose: Callable) -> Callable[[tuple], tuple]:
+    """The function of a number that gives the integer ``choose`` makes of
+    its value, in the operand's type (F&O §6.4): an infinity and NaN are
+    themselves, and a float's or a double's zero keeps its sign, so that
+    ``CEIL(-0.5e0)`` is ``-0``."""
+
+    def apply(operand: tuple) -> tuple:
+        rank, value = operand
+        if rank == INTEGER_RANK:
+            return operand
+        if rank == DECIMAL_RANK:
+            return rank, Decimal(choose(value))
+        if not math.isfinite(value):
+            return operand
+        return rank, math.copysign(float(choose(value)), value)
+
+    return apply
+
+
+#: ``CEIL``, ``FLOOR`` and ``ROUND`` of a number (§17.4.4).
+ceiling = _to_integer(math.ceil)
+floor = _to_integer(math.floor)
+nearest = _to_integer(_nearest)
 
 
 def numeric_sum(operands: list) -> tuple:
@@ -477,30 +522,29 @@ def numeric_average(total: tuple, count: int) -> tuple:
 
 
 def _float_spelling(value: float, single: bool) -> str:
-    """A float or double as Python spells it ("6.0", "1e+100"), with the
-    fewest digits that read back as the same value; XML Schema's spellings of
-    the special values."""
+    """A float's or a double's lexical form: XML Schema's names of the
+    special values, and for any other the fewest digits that read back as it,
+    written as Python writes a double ("9250.0", "1e+20")."""
     if math.isnan(value):
         return "NaN"
     if math.isinf(value):
         return "INF" if value > 0 else "-INF"
-    if not single:
-        return repr(value)
-    for digits in range(1, 10):
-        text = f"{value:.{digits}g}"
-        if _single(float(text)) == value:
-            break
-    return text if "." in text or "e" in text else text + ".0"
+    if single:
+        # Any six digits are some float's own, and nine tell two floats apart.
+        for digits in range(6, 10):
+            text = f"{value:.{digits}g}"
+            double = float(text)
+            if nearest_single(double, lambda text=text: Decimal(text)) == value:
+                return repr(double)
+    return repr(value)
 
 
 #: The datatype of an arithmetic result of each rank.
 _RANK_TYPE = (XSD_INTEGER, XSD_DECIMAL, XSD_FLOAT, XSD_DOUBLE)
-#: The datatypes of an arithmetic result's literal.
-RESULT_TYPES = frozenset(_RANK_TYPE)
 
 
 def _number_spelling(operand: tuple) -> str:
-    """The lexical form rdflib writes for a number of a rank."""
+    """The lexical form of a number of a rank, one that reads back as it."""
     rank, value = operand
     if rank == INTEGER_RANK:
         return str(value)
@@ -511,9 +555,9 @@ def _number_spelling(operand: tuple) -> str:
 
 class _NumberView(TermView):
     """A computed number, a sum or a cast, as the literal it is. Its value,
-    ``operand``, is known; its lexical form, the one rdflib writes for that
-    value (:func:`_number_spelling`), is written the first time it is read,
-    since a comparison or a sum reads the value alone."""
+    ``operand``, is known; its lexical form (:func:`_number_spelling`) is
+    written the first time it is read, since a comparison or a sum reads the
+    value alone."""
 
     __slots__ = ()
 
@@ -532,45 +576,7 @@ class _NumberView(TermView):
 
 def number_term(operand: tuple) -> TermView:
     """An arithmetic result as the literal it is: its type the operands'
-    wider one, its lexical form the one rdflib writes for that value, where
-    the specification leaves the form open."""
+    wider one, its lexical form, which the specification leaves open, the one
+    Python writes the value with. A query that only compares the number never
+    writes it (vortex-rdflib#111)."""
     return _NumberView(operand)
-
-
-def written_number(number: TermView) -> TermView:
-    """The term view of the literal rdflib makes of a computed number
-    (:func:`number_term`), ``Literal(lex, datatype=dt)``, built without the
-    literal, which a query that only compares the number never needs
-    (vortex-rdflib#111). rdflib normalizes the lexical form of a float or a
-    double it makes to Python's spelling of the double the form reads as:
-    "9.25e+03" to "9250.0", and "INF" to "inf", which no XML Schema float
-    spells, so the literal is no number. The view keeps the number its
-    lexical form reads as (``TermView.operand``), the one a parse of it
-    gives: a float's from the double its spelling reads as, rounded to the
-    nearest float (:func:`nearest_single`), an integer's as it is."""
-    lex, dt, operand = number.lex, number.dt, number.operand
-    assert isinstance(operand, tuple) and dt is not None, "a computed number is typed and known"
-    rank = operand[0]
-    if rank >= FLOAT_RANK and rdflib.NORMALIZE_LITERALS:
-        double = float(lex)
-        lex = repr(double)
-        if math.isinf(double) or math.isnan(double):
-            operand = None
-        elif rank == FLOAT_RANK:
-            operand = rank, nearest_single(double, lambda: Decimal(lex))
-        else:
-            operand = rank, double
-    elif rank != INTEGER_RANK:
-        # A decimal, and a float or a double rdflib leaves as it is spelled.
-        value = parsed_number(dt, lex)
-        operand = None if value is None else (rank, value)
-    view = TermView(LITERAL, lex, dt)
-    view.operand = operand
-    return view
-
-
-def written_spelling(written: TermView) -> str:
-    """The spelling the dictionary would hold a written number's literal
-    by (:func:`written_number`), as ``terms.canonical_spelling`` spells the
-    literal: a number's lexical form holds nothing the store escapes."""
-    return f'"{written.lex}"^^<{written.dt}>'

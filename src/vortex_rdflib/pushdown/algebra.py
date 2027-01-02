@@ -10,7 +10,7 @@ from typing import Any, ClassVar
 from rdflib.term import BNode, URIRef, Variable
 
 from ..nodes import field, term_class, var_like
-from ..terms import canonical_spelling, unparseable_iri
+from ..terms import canonical_spelling, parseable_iri
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,13 +41,14 @@ def _graph_scope(ctx, node: "Graph") -> _GraphScope:
     a bound term names one graph, an unbound variable ranges over the named
     graphs. A term that cannot name a graph is left to rdflib rather than
     guessed at: one other than an IRI or a blank node, and an IRI vortex-rdf's
-    parser rejects (:func:`~vortex_rdflib.terms.unparseable_iri`), which the
+    parser rejects (:func:`~vortex_rdflib.terms.parseable_iri`), which the
     store answers with nothing."""
     term = node.term
     value = ctx[term]
     if value is None:
         return _GraphScope(None, term)
-    if term_class(value) not in (URIRef, BNode) or unparseable_iri(value):
+    kind = term_class(value)
+    if kind is not BNode and not (kind is URIRef and parseable_iri(str(value))):
         raise NotImplementedError
     return _GraphScope(canonical_spelling(value), None)
 

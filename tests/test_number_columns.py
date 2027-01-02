@@ -85,7 +85,7 @@ def _of_term(operand: str):
 
     def number(spelling: str):
         value = compiled((parse_spelling(spelling),))
-        if value is errors.ERROR or value is errors.UNKNOWN:
+        if value is errors.ERROR:
             return None
         found = numeric.numeric_operand(value)
         return None if found is None else (found[0], _bits(found[1]))

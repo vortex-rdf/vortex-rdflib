@@ -403,9 +403,9 @@ def _fold_kept(ctx, store, folds, columns, value_rows, slices: list, folded: dic
     adds up each key row's kept numbers (:func:`_sum_kept`); a DISTINCT one
     sums each class of equal values the group keeps once."""
     for fold, j in zip(folds, columns, strict=True):
-        table, results = folding._arguments(ctx, store, fold, {row[j] for row in value_rows})
+        table, results = folding._arguments(store, fold, {row[j] for row in value_rows})
         name, answer = fold.agg.name, folded[fold.res]
-        # MIN, MAX and SAMPLE answer a code, whose term is decoded below.
+        # MIN, MAX and SAMPLE pick a code, whose value is read below.
         picked: list = []
         for kept, groups, at in slices:
             column = kept.column(j)
@@ -426,7 +426,7 @@ def _fold_kept(ctx, store, folds, columns, value_rows, slices: list, folded: dic
                         picked.append((i, code, None))
                     else:
                         picked.append((i, folding._extremum(seq, table, fold), seq))
-        for i, term in folding._answer_picked(ctx, store, fold, picked, results).items():
+        for i, term in folding._answer_picked(ctx, fold, picked, results).items():
             answer[i] = term
 
 

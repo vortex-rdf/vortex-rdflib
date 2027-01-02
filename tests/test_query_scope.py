@@ -456,14 +456,14 @@ def test_interleaved_queries_keep_their_own_foreign_codes(tmp_path, tracked, mon
     ]
     before = _footprint(store)
     given = []
-    original = store._foreign_code
+    original = query_scope.ForeignTerms.code
 
-    def spy(term):
-        code = original(term)
-        given.append((code, term))
+    def spy(foreign, view):
+        code = original(foreign, view)
+        given.append((code, view))
         return code
 
-    monkeypatch.setattr(store, "_foreign_code", spy)
+    monkeypatch.setattr(query_scope.ForeignTerms, "code", spy)
     results = [iter(graph.query(query)) for query in _INTERLEAVED]
     rows: list[list] = [[] for _ in results]
     pending = list(range(len(results)))

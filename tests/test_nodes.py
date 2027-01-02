@@ -80,15 +80,13 @@ def test_an_exact_term_is_spelled_without_a_class_lookup(monkeypatch):
     assert terms.canonical_spelling(Literal("x", lang="EN")) == '"x"@en'
     assert terms.view_of(P) == terms.TermView(terms.IRI, "http://ex.org/p")
     assert terms.view_of(Literal("x")) == terms.TermView(terms.LITERAL, "x")
-    assert terms.unparseable_iri(URIRef("relative")) is True
-    assert terms.unparseable_iri(P) is False
-    assert terms.unparseable_iri(Literal("relative")) is False
+    assert terms.parseable_iri(str(P)) is True
+    assert terms.parseable_iri("relative") is False
 
 
 def test_a_term_of_a_subclass_is_spelled_as_its_class():
     assert terms.canonical_spelling(_Iri("http://ex.org/a")) == "<http://ex.org/a>"
     assert terms.view_of(_Iri("http://ex.org/a")) == terms.TermView(terms.IRI, "http://ex.org/a")
-    assert terms.unparseable_iri(_Iri("relative")) is True
     with pytest.raises(TypeError):
         terms.canonical_spelling(Variable("v"))
 

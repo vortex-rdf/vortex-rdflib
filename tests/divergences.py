@@ -112,6 +112,13 @@ RDFLIB_DIVERGES: dict[str, Divergence] = {
         "order (§17.3)",
         drop=((_ERIN,),),
     ),
+    "SELECT (SUM(?v) AS ?n) WHERE { ?x <http://ex.org/score> ?v }": Divergence(
+        'a sum that is NaN is "NaN"; rdflib\'s literal is "nan", no xsd:double, which only '
+        "its N-Triples form spells right",
+        drop=((_NAN,),),
+        add=((_NAN,),),
+        of="aggregate",
+    ),
     "ASK { ?x <http://ex.org/age> ?a FILTER(?a > 100) }": Divergence(_ILL_TYPED, answer=False),
     "SELECT DISTINCT ?a WHERE { ?x <http://ex.org/age> ?a FILTER(?a > 0) }": Divergence(
         _ILL_TYPED, drop=((_ABC,),)

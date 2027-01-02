@@ -1,14 +1,16 @@
 """XML Schema's dateTimes and dates: their lexical forms, the instants they
-name and the partial order of those."""
+name and the partial order of those, and their components (§17.4.5)."""
 
 import re
 from decimal import Decimal
+from typing import NamedTuple
 
 from ..terms import LITERAL, XSD, TermView
 from .errors import ERROR
 
 XSD_DATETIME = XSD + "dateTime"
 XSD_DATE = XSD + "date"
+XSD_DAY_TIME_DURATION = XSD + "dayTimeDuration"
 
 
 _DATETIME_LEX = re.compile(
@@ -115,3 +117,76 @@ def midnight(date: TermView):
         return ERROR
     year, month, day, tz = m.groups()
     return TermView(LITERAL, f"{year}-{month}-{day}T00:00:00{tz or ''}", dt=XSD_DATETIME)
+
+
+class Components(NamedTuple):
+    """What a dateTime or a date is made of, in its own timezone: ``offset``
+    is that timezone in seconds, ``None`` without one."""
+
+    year: int
+    month: int
+    day: int
+    hour: int = 0
+    minute: int = 0
+    second: Decimal = Decimal(0)
+    offset: int | None = None
+
+
+def components(view: TermView) -> Components | None:
+    """The components of a well-typed dateTime or date (F&O §10.5), ``None``
+    for any other term. The end of a day, ``24:00:00``, is the next one's
+    midnight, as its value is."""
+    if view.dt == XSD_DATE and date_value(view) is not None:
+        m = _DATE_LEX.fullmatch(view.lex)
+        assert m is not None, "a date's value is read from its lexical form"
+        year, month, day, tz = m.groups()
+        return Components(int(year), int(month), int(day), offset=_timezone_seconds(tz))
+    if view.dt != XSD_DATETIME or datetime_value(view) is None:
+        return None
+    m = _DATETIME_LEX.fullmatch(view.lex)
+    assert m is not None, "a dateTime's value is read from its lexical form"
+    year, month, day, hour, minute = (int(g) for g in m.group(1, 2, 3, 4, 5))
+    if hour == 24:
+        hour, day = 0, day + 1
+        if day > _month_days(year, month):
+            month, day = month + 1, 1
+            if month > 12:
+                year, month = year + 1, 1
+    offset = _timezone_seconds(m.group(7))
+    return Components(year, month, day, hour, minute, Decimal(m.group(6)), offset)
+
+
+def _clock(offset: int) -> tuple[str, int, int]:
+    """A timezone's sign, hours and minutes."""
+    hours, minutes = divmod(abs(offset) // 60, 60)
+    return "-" if offset < 0 else "", hours, minutes
+
+
+def timezone_duration(offset: int) -> TermView:
+    """``TIMEZONE`` of a dateTime with the timezone ``offset``: the
+    xsd:dayTimeDuration, as XML Schema's canonical form writes it."""
+    sign, hours, minutes = _clock(offset)
+    time = f"{hours}H" * (hours > 0) + f"{minutes}M" * (minutes > 0)
+    return TermView(LITERAL, f"{sign}PT{time or '0S'}", dt=XSD_DAY_TIME_DURATION)
+
+
+def timezone_name(offset: int | None) -> str:
+    """``TZ`` of a dateTime with the timezone ``offset``."""
+    if not offset:
+        return "" if offset is None else "Z"
+    sign, hours, minutes = _clock(offset)
+    return f"{sign or '+'}{hours:02}:{minutes:02}"
+
+
+#: The minutes, the seconds, their fraction and the timezone that end a
+#: dateTime or a time as Python writes one.
+_PYTHON_END = re.compile(r"(:[0-9]{2}:[0-9]{2})(\.[0-9]*[1-9])?0*([+-][0-9]{2}:[0-9]{2})?\Z")
+
+
+def canonical(lex: str) -> str:
+    """A dateTime or a time as Python writes it in XML Schema's canonical
+    form, the one data most often has: ``Z`` for UTC, and no trailing zeros
+    in the seconds. Any other lexical form is itself."""
+    return _PYTHON_END.sub(
+        lambda m: f"{m[1]}{m[2] or ''}{'Z' if m[3] == '+00:00' else m[3] or ''}", lex
+    )

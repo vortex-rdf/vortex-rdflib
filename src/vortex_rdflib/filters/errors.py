@@ -1,17 +1,12 @@
 """What an expression that has no value evaluates to."""
 
 
-class _Sentinel:
-    __slots__ = ("name",)
-
-    def __init__(self, name: str):
-        self.name = name
+class _Error:
+    __slots__ = ()
 
     def __repr__(self) -> str:
-        return self.name
+        return "ERROR"
 
 
-ERROR = _Sentinel("ERROR")
-
-
-UNKNOWN = _Sentinel("UNKNOWN")
+#: A type error, or any other error of an expression (§17.2).
+ERROR = _Error()
