@@ -1,0 +1,1003 @@
+# Questions over the graphs of graphs.py, each asked in several forms. By SPARQL 1.1 every form of
+# a question has the same answer on its graph, rows in any order: one that answers otherwise is
+# wrong, and one that takes much longer shows a rule that depends on how a query is written.
+#
+# A table per graph: the prefixes its queries share, then per question a query per form.
+
+[wiki]
+prefixes = """
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX wd: <http://w.example/entity/>
+PREFIX wdt: <http://w.example/prop/direct/>
+PREFIX p: <http://w.example/prop/>
+PREFIX ps: <http://w.example/prop/statement/>
+PREFIX pq: <http://w.example/prop/qualifier/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+"""
+
+[wiki.questions."labels of people of one occupation"]
+plain = """
+SELECT ?i ?l { ?i wdt:P31 wd:Q10 . ?i wdt:P106 wd:Q25 . ?i rdfs:label ?l . FILTER(LANG(?l) =
+  'en') }"""
+"other order" = """
+SELECT ?i ?l { ?i rdfs:label ?l . ?i wdt:P106 wd:Q25 . ?i wdt:P31 wd:Q10 . FILTER(LANG(?l) =
+  'en') }"""
+"filter first" = """
+SELECT ?i ?l { FILTER(LANG(?l) = 'en') ?i wdt:P31 wd:Q10 . ?i wdt:P106 wd:Q25 . ?i
+  rdfs:label ?l }"""
+langmatches = """
+SELECT ?i ?l { ?i wdt:P31 wd:Q10 . ?i wdt:P106 wd:Q25 . ?i rdfs:label ?l .
+  FILTER(LANGMATCHES(LANG(?l), 'en')) }"""
+"constant first" = """
+SELECT ?i ?l { ?i wdt:P31 wd:Q10 . ?i wdt:P106 wd:Q25 . ?i rdfs:label ?l . FILTER('en' =
+  LANG(?l)) }"""
+"filter equals" = """
+SELECT ?i ?l { ?i wdt:P31 ?t . ?i wdt:P106 ?o . ?i rdfs:label ?l . FILTER(?t = wd:Q10)
+  FILTER(?o = wd:Q25) FILTER(LANG(?l) = 'en') }"""
+values = """
+SELECT ?i ?l { VALUES ?t { wd:Q10 } VALUES ?o { wd:Q25 } ?i wdt:P31 ?t . ?i wdt:P106 ?o . ?i
+  rdfs:label ?l . FILTER(LANG(?l) = 'en') }"""
+"values last" = """
+SELECT ?i ?l { ?i wdt:P31 ?t . ?i wdt:P106 ?o . ?i rdfs:label ?l . FILTER(LANG(?l) = 'en') }
+  VALUES (?t ?o) { (wd:Q10 wd:Q25) }"""
+bind = """
+SELECT ?i ?l { BIND(wd:Q10 AS ?t) BIND(wd:Q25 AS ?o) ?i wdt:P31 ?t . ?i wdt:P106 ?o . ?i
+  rdfs:label ?l . FILTER(LANG(?l) = 'en') }"""
+braces = """
+SELECT ?i ?l { { ?i wdt:P31 wd:Q10 } { ?i wdt:P106 wd:Q25 } { ?i rdfs:label ?l
+  FILTER(LANG(?l) = 'en') } }"""
+sub-select = """
+SELECT ?i ?l { { SELECT ?i { ?i wdt:P31 wd:Q10 . ?i wdt:P106 wd:Q25 } } ?i rdfs:label ?l .
+  FILTER(LANG(?l) = 'en') }"""
+
+[wiki.questions."date range"]
+plain = """
+SELECT ?i ?b { ?i wdt:P569 ?b . FILTER(?b >= "1850-01-01T00:00:00Z"^^xsd:dateTime && ?b <
+  "1900-01-01T00:00:00Z"^^xsd:dateTime) }"""
+"two filters" = """
+SELECT ?i ?b { ?i wdt:P569 ?b . FILTER(?b >= "1850-01-01T00:00:00Z"^^xsd:dateTime) FILTER(?b
+  < "1900-01-01T00:00:00Z"^^xsd:dateTime) }"""
+"constant first" = """
+SELECT ?i ?b { ?i wdt:P569 ?b . FILTER("1850-01-01T00:00:00Z"^^xsd:dateTime <= ?b &&
+  "1900-01-01T00:00:00Z"^^xsd:dateTime > ?b) }"""
+negated = """
+SELECT ?i ?b { ?i wdt:P569 ?b . FILTER(!(?b < "1850-01-01T00:00:00Z"^^xsd:dateTime) && !(?b
+  >= "1900-01-01T00:00:00Z"^^xsd:dateTime)) }"""
+"negated or" = """
+SELECT ?i ?b { ?i wdt:P569 ?b . FILTER(!(?b < "1850-01-01T00:00:00Z"^^xsd:dateTime || ?b >=
+  "1900-01-01T00:00:00Z"^^xsd:dateTime)) }"""
+year = """
+SELECT ?i ?b { ?i wdt:P569 ?b . FILTER(YEAR(?b) >= 1850 && YEAR(?b) < 1900) }"""
+"bind year" = """
+SELECT ?i ?b { ?i wdt:P569 ?b . BIND(YEAR(?b) AS ?y) FILTER(?y >= 1850 && ?y < 1900) }"""
+braces = """
+SELECT ?i ?b { { ?i wdt:P569 ?b } FILTER(?b >= "1850-01-01T00:00:00Z"^^xsd:dateTime && ?b <
+  "1900-01-01T00:00:00Z"^^xsd:dateTime) }"""
+"bounds by bind" = """
+SELECT ?i ?b { BIND("1850-01-01T00:00:00Z"^^xsd:dateTime AS ?lo)
+  BIND("1900-01-01T00:00:00Z"^^xsd:dateTime AS ?hi) ?i wdt:P569 ?b . FILTER(?b >= ?lo && ?b
+  < ?hi) }"""
+"bounds by values" = """
+SELECT ?i ?b { VALUES (?lo ?hi) { ("1850-01-01T00:00:00Z"^^xsd:dateTime
+  "1900-01-01T00:00:00Z"^^xsd:dateTime) } ?i wdt:P569 ?b . FILTER(?b >= ?lo && ?b < ?hi) }"""
+
+[wiki.questions."count per object"]
+plain = """
+SELECT ?o (COUNT(*) AS ?n) { ?i wdt:P31 wd:Q10 ; wdt:P106 ?o } GROUP BY ?o ORDER BY DESC(?n)
+  ?o LIMIT 10"""
+"count of a variable" = """
+SELECT ?o (COUNT(?i) AS ?n) { ?i wdt:P31 wd:Q10 ; wdt:P106 ?o } GROUP BY ?o ORDER BY
+  DESC(?n) ?o LIMIT 10"""
+distinct = """
+SELECT ?o (COUNT(DISTINCT ?i) AS ?n) { ?i wdt:P31 wd:Q10 ; wdt:P106 ?o } GROUP BY ?o ORDER
+  BY DESC(?n) ?o LIMIT 10"""
+"sum of ones" = """
+SELECT ?o (SUM(1) AS ?n) { ?i wdt:P31 wd:Q10 ; wdt:P106 ?o } GROUP BY ?o ORDER BY DESC(?n)
+  ?o LIMIT 10"""
+sub-select = """
+SELECT ?o ?n { { SELECT ?o (COUNT(*) AS ?n) { ?i wdt:P31 wd:Q10 ; wdt:P106 ?o } GROUP BY ?o
+  } } ORDER BY DESC(?n) ?o LIMIT 10"""
+"order by count" = """
+SELECT ?o (COUNT(*) AS ?n) { ?i wdt:P31 wd:Q10 ; wdt:P106 ?o } GROUP BY ?o ORDER BY
+  DESC(COUNT(*)) ?o LIMIT 10"""
+"type in a filter" = """
+SELECT ?o (COUNT(*) AS ?n) { ?i wdt:P31 ?t ; wdt:P106 ?o FILTER(?t = wd:Q10) } GROUP BY ?o
+  ORDER BY DESC(?n) ?o LIMIT 10"""
+
+[wiki.questions."group by year"]
+bind = """
+SELECT ?y (COUNT(*) AS ?n) { ?i wdt:P569 ?b . BIND(YEAR(?b) AS ?y) } GROUP BY ?y"""
+"group by expression" = """
+SELECT ?y (COUNT(*) AS ?n) { ?i wdt:P569 ?b } GROUP BY (YEAR(?b) AS ?y)"""
+sub-select = """
+SELECT ?y (COUNT(*) AS ?n) { { SELECT (YEAR(?b) AS ?y) { ?i wdt:P569 ?b } } } GROUP BY ?y"""
+
+[wiki.questions."instances of subclasses"]
+path = """
+SELECT ?i { ?i wdt:P31/wdt:P279* wd:Q12 }"""
+split = """
+SELECT ?i { ?i wdt:P31 ?c . ?c wdt:P279* wd:Q12 }"""
+"split, other order" = """
+SELECT ?i { ?c wdt:P279* wd:Q12 . ?i wdt:P31 ?c }"""
+sub-select = """
+SELECT ?i { { SELECT ?c { ?c wdt:P279* wd:Q12 } } ?i wdt:P31 ?c }"""
+"inverse path" = """
+SELECT ?i { wd:Q12 (^wdt:P279)*/^wdt:P31 ?i }"""
+
+[wiki.questions."instances of subclasses, joined"]
+path = """
+SELECT ?i ?v { ?i wdt:P31/wdt:P279* wd:Q12 . ?i wdt:P3000 ?v }"""
+"path last" = """
+SELECT ?i ?v { ?i wdt:P3000 ?v . ?i wdt:P31/wdt:P279* wd:Q12 }"""
+sub-select = """
+SELECT ?i ?v { { SELECT ?c { ?c wdt:P279* wd:Q12 } } ?i wdt:P31 ?c . ?i wdt:P3000 ?v }"""
+
+[wiki.questions."newest statement"]
+max = """
+SELECT ?i ?v { { SELECT ?i (MAX(?t) AS ?m) { ?i p:P1082 ?s . ?s pq:P585 ?t } GROUP BY ?i }
+  ?i p:P1082 ?s1 . ?s1 pq:P585 ?m ; ps:P1082 ?v }"""
+"max and filter" = """
+SELECT ?i ?v { { SELECT ?i (MAX(?t) AS ?m) { ?i p:P1082 ?s . ?s pq:P585 ?t } GROUP BY ?i }
+  ?i p:P1082 ?s1 . ?s1 pq:P585 ?t1 ; ps:P1082 ?v FILTER(?t1 = ?m) }"""
+"not exists" = """
+SELECT ?i ?v { ?i p:P1082 ?s1 . ?s1 pq:P585 ?t1 ; ps:P1082 ?v FILTER NOT EXISTS { ?i p:P1082
+  ?s2 . ?s2 pq:P585 ?t2 FILTER(?t2 > ?t1) } }"""
+optional = """
+SELECT ?i ?v { ?i p:P1082 ?s1 . ?s1 pq:P585 ?t1 ; ps:P1082 ?v OPTIONAL { ?i p:P1082 ?s2 .
+  ?s2 pq:P585 ?t2 FILTER(?t2 > ?t1) } FILTER(!BOUND(?t2)) }"""
+
+[wiki.questions."label fallback"]
+bind = """
+SELECT ?i ?name { ?i wdt:P106 wd:Q25 OPTIONAL { ?i rdfs:label ?de FILTER(LANG(?de) = 'de') }
+  OPTIONAL { ?i rdfs:label ?en FILTER(LANG(?en) = 'en') } BIND(COALESCE(?de, ?en) AS ?name)
+  }"""
+select = """
+SELECT ?i (COALESCE(?de, ?en) AS ?name) { ?i wdt:P106 wd:Q25 OPTIONAL { ?i rdfs:label ?de
+  FILTER(LANG(?de) = 'de') } OPTIONAL { ?i rdfs:label ?en FILTER(LANG(?en) = 'en') } }"""
+if = """
+SELECT ?i (IF(BOUND(?de), ?de, ?en) AS ?name) { ?i wdt:P106 wd:Q25 OPTIONAL { ?i rdfs:label
+  ?de FILTER(LANG(?de) = 'de') } OPTIONAL { ?i rdfs:label ?en FILTER(LANG(?en) = 'en') } }"""
+
+[wiki.questions."facts of one item"]
+plain = """
+SELECT ?p ?o { wd:Q400 ?p ?o }"""
+"filter equals" = """
+SELECT ?p ?o { ?s ?p ?o FILTER(?s = wd:Q400) }"""
+sameTerm = """
+SELECT ?p ?o { ?s ?p ?o FILTER(sameTerm(?s, wd:Q400)) }"""
+values = """
+SELECT ?p ?o { VALUES ?s { wd:Q400 } ?s ?p ?o }"""
+bind = """
+SELECT ?p ?o { BIND(wd:Q400 AS ?s) ?s ?p ?o }"""
+"bind IRI(...)" = """
+SELECT ?p ?o { BIND(IRI('http://w.example/entity/Q400') AS ?s) ?s ?p ?o }"""
+
+[wiki.questions."how are two classes linked"]
+plain = """
+SELECT ?p (COUNT(*) AS ?n) { ?a wdt:P31 wd:Q10 . ?a ?p ?b . ?b wdt:P31 wd:Q11 } GROUP BY ?p"""
+"other order" = """
+SELECT ?p (COUNT(*) AS ?n) { ?a ?p ?b . ?b wdt:P31 wd:Q11 . ?a wdt:P31 wd:Q10 } GROUP BY ?p"""
+exists = """
+SELECT ?p (COUNT(*) AS ?n) { ?a ?p ?b . FILTER EXISTS { ?a wdt:P31 wd:Q10 } FILTER EXISTS {
+  ?b wdt:P31 wd:Q11 } } GROUP BY ?p"""
+
+[wiki.questions."one of two predicates"]
+union = """
+SELECT ?i ?c { { ?i wdt:P27 ?c } UNION { ?i wdt:P17 ?c } }"""
+path = """
+SELECT ?i ?c { ?i wdt:P27|wdt:P17 ?c }"""
+values = """
+SELECT ?i ?c { VALUES ?p { wdt:P27 wdt:P17 } ?i ?p ?c }"""
+in = """
+SELECT ?i ?c { ?i ?p ?c FILTER(?p IN (wdt:P27, wdt:P17)) }"""
+or = """
+SELECT ?i ?c { ?i ?p ?c FILTER(?p = wdt:P27 || ?p = wdt:P17) }"""
+
+[wiki.questions."one of two predicates, joined"]
+union = """
+SELECT ?i ?l { { ?i wdt:P27 ?c } UNION { ?i wdt:P17 ?c } ?i rdfs:label ?l . ?c wdt:P31
+  wd:Q11 }"""
+path = """
+SELECT ?i ?l { ?i wdt:P27|wdt:P17 ?c . ?i rdfs:label ?l . ?c wdt:P31 wd:Q11 }"""
+values = """
+SELECT ?i ?l { VALUES ?p { wdt:P27 wdt:P17 } ?i ?p ?c . ?i rdfs:label ?l . ?c wdt:P31 wd:Q11
+  }"""
+in = """
+SELECT ?i ?l { ?i ?p ?c FILTER(?p IN (wdt:P27, wdt:P17)) ?i rdfs:label ?l . ?c wdt:P31
+  wd:Q11 }"""
+distributed = """
+SELECT ?i ?l { { ?i wdt:P27 ?c . ?i rdfs:label ?l . ?c wdt:P31 wd:Q11 } UNION { ?i wdt:P17
+  ?c . ?i rdfs:label ?l . ?c wdt:P31 wd:Q11 } }"""
+
+[wiki.questions."one of two predicates, counted"]
+union = """
+SELECT ?c (COUNT(*) AS ?n) { { ?i wdt:P27 ?c } UNION { ?i wdt:P17 ?c } } GROUP BY ?c"""
+path = """
+SELECT ?c (COUNT(*) AS ?n) { ?i wdt:P27|wdt:P17 ?c } GROUP BY ?c"""
+values = """
+SELECT ?c (COUNT(*) AS ?n) { VALUES ?p { wdt:P27 wdt:P17 } ?i ?p ?c } GROUP BY ?c"""
+in = """
+SELECT ?c (COUNT(*) AS ?n) { ?i ?p ?c FILTER(?p IN (wdt:P27, wdt:P17)) } GROUP BY ?c"""
+
+[wiki.questions."average height per country"]
+avg = """
+SELECT ?c (AVG(?h) AS ?a) { ?i wdt:P2048 ?h ; wdt:P27 ?c } GROUP BY ?c"""
+ratio = """
+SELECT ?c (SUM(?h) / COUNT(?h) AS ?a) { ?i wdt:P2048 ?h ; wdt:P27 ?c } GROUP BY ?c"""
+sub-select = """
+SELECT ?c (?s / ?n AS ?a) { { SELECT ?c (SUM(?h) AS ?s) (COUNT(?h) AS ?n) { ?i wdt:P2048 ?h
+  ; wdt:P27 ?c } GROUP BY ?c } }"""
+
+[wiki.questions."word in a label"]
+"lcase of str" = """
+SELECT ?i ?l { ?i rdfs:label ?l FILTER(CONTAINS(LCASE(STR(?l)), 'amber')) }"""
+lcase = """
+SELECT ?i ?l { ?i rdfs:label ?l FILTER(CONTAINS(LCASE(?l), 'amber')) }"""
+plain = """
+SELECT ?i ?l { ?i rdfs:label ?l FILTER(CONTAINS(?l, 'amber')) }"""
+str = """
+SELECT ?i ?l { ?i rdfs:label ?l FILTER(CONTAINS(STR(?l), 'amber')) }"""
+regex = """
+SELECT ?i ?l { ?i rdfs:label ?l FILTER(REGEX(?l, 'amber')) }"""
+"regex, any case" = """
+SELECT ?i ?l { ?i rdfs:label ?l FILTER(REGEX(STR(?l), 'AMBER', 'i')) }"""
+
+[wiki.questions."literals of one datatype"]
+plain = """
+SELECT ?i ?v { ?i ?p ?v FILTER(DATATYPE(?v) = geo:wktLiteral) }"""
+"constant first" = """
+SELECT ?i ?v { ?i ?p ?v FILTER(geo:wktLiteral = DATATYPE(?v)) }"""
+sameTerm = """
+SELECT ?i ?v { ?i ?p ?v FILTER(sameTerm(DATATYPE(?v), geo:wktLiteral)) }"""
+in = """
+SELECT ?i ?v { ?i ?p ?v FILTER(DATATYPE(?v) IN (geo:wktLiteral)) }"""
+str = """
+SELECT ?i ?v { ?i ?p ?v FILTER(STR(DATATYPE(?v)) =
+  'http://www.opengis.net/ont/geosparql#wktLiteral') }"""
+
+[wiki.questions."concatenated occupations"]
+plain = """
+SELECT ?i (GROUP_CONCAT(?o; separator=',') AS ?all) { { SELECT ?i ?o { ?i wdt:P27 wd:Q300 ;
+  wdt:P106 ?o } ORDER BY ?i ?o } } GROUP BY ?i"""
+
+[wiki.questions."people alive in a year"]
+plain = """
+SELECT (COUNT(*) AS ?n) { ?i wdt:P569 ?b ; wdt:P570 ?d FILTER(?b <=
+  "1900-06-01T00:00:00Z"^^xsd:dateTime && ?d >= "1900-06-01T00:00:00Z"^^xsd:dateTime) }"""
+"two filters" = """
+SELECT (COUNT(*) AS ?n) { ?i wdt:P569 ?b FILTER(?b <= "1900-06-01T00:00:00Z"^^xsd:dateTime)
+  ?i wdt:P570 ?d FILTER(?d >= "1900-06-01T00:00:00Z"^^xsd:dateTime) }"""
+sub-select = """
+SELECT (COUNT(*) AS ?n) { { SELECT ?i { ?i wdt:P569 ?b FILTER(?b <=
+  "1900-06-01T00:00:00Z"^^xsd:dateTime) } } ?i wdt:P570 ?d FILTER(?d >=
+  "1900-06-01T00:00:00Z"^^xsd:dateTime) }"""
+
+[wiki.questions."class and labels of one item"]
+constant = """
+SELECT ?c ?l { wd:Q400 wdt:P31 ?c ; rdfs:label ?l }"""
+"values first" = """
+SELECT ?c ?l { VALUES ?i { wd:Q400 } ?i wdt:P31 ?c ; rdfs:label ?l }"""
+"values last" = """
+SELECT ?c ?l { ?i wdt:P31 ?c ; rdfs:label ?l VALUES ?i { wd:Q400 } }"""
+"values after the group" = """
+SELECT ?c ?l { ?i wdt:P31 ?c ; rdfs:label ?l } VALUES ?i { wd:Q400 }"""
+braces = """
+SELECT ?c ?l { { VALUES ?i { wd:Q400 } } { ?i wdt:P31 ?c ; rdfs:label ?l } }"""
+"filter equals" = """
+SELECT ?c ?l { ?i wdt:P31 ?c ; rdfs:label ?l FILTER(?i = wd:Q400) }"""
+bind = """
+SELECT ?c ?l { BIND(wd:Q400 AS ?i) ?i wdt:P31 ?c ; rdfs:label ?l }"""
+sub-select = """
+SELECT ?c ?l { { SELECT ?i { VALUES ?i { wd:Q400 } } } ?i wdt:P31 ?c ; rdfs:label ?l }"""
+
+[wiki.questions."places of one country, labelled where they have labels"]
+"optional last" = """
+SELECT ?i ?c ?l { ?i wdt:P31 ?c ; wdt:P17 wd:Q300 OPTIONAL { ?i rdfs:label ?l } }"""
+"optional in between" = """
+SELECT ?i ?c ?l { ?i wdt:P31 ?c OPTIONAL { ?i rdfs:label ?l } ?i wdt:P17 wd:Q300 }"""
+"country in a filter" = """
+SELECT ?i ?c ?l { ?i wdt:P17 ?k OPTIONAL { ?i rdfs:label ?l } ?i wdt:P31 ?c
+  FILTER(?k = wd:Q300) }"""
+
+[wiki.questions."places and the labels of their country"]
+optional = """
+SELECT ?i ?l { ?i wdt:P31 wd:Q11 OPTIONAL { ?i wdt:P17 ?k . ?k rdfs:label ?l } }"""
+braces = """
+SELECT ?i ?l { ?i wdt:P31 wd:Q11 OPTIONAL { { ?i wdt:P17 ?k } { ?k rdfs:label ?l } } }"""
+sub-select = """
+SELECT ?i ?l { ?i wdt:P31 wd:Q11
+  OPTIONAL { SELECT ?i ?l { ?i wdt:P17 ?k . ?k rdfs:label ?l } } }"""
+
+[wiki.questions."places with no country of a known class"]
+"not exists" = """
+SELECT ?i { ?i wdt:P31 wd:Q11 FILTER NOT EXISTS { ?i wdt:P17 ?k . ?k wdt:P31 ?c } }"""
+minus = """
+SELECT ?i { ?i wdt:P31 wd:Q11 MINUS { ?i wdt:P17 ?k . ?k wdt:P31 ?c } }"""
+"minus a path" = """
+SELECT ?i { ?i wdt:P31 wd:Q11 MINUS { ?i wdt:P17/wdt:P31 ?c } }"""
+
+[wiki.questions."labels of places that have a country"]
+plain = """
+SELECT ?i ?l { ?i wdt:P31 wd:Q11 . ?i wdt:P17 ?k . ?i rdfs:label ?l }"""
+braces = """
+SELECT ?i ?l { { ?i rdfs:label ?l } { ?i wdt:P17 ?k } { ?i wdt:P31 wd:Q11 } }"""
+"braces and filters" = """
+SELECT ?i ?l { { ?i rdfs:label ?l FILTER(isLiteral(?l)) } { ?i wdt:P17 ?k FILTER(isIRI(?k)) }
+  { ?i wdt:P31 ?c FILTER(?c = wd:Q11) } }"""
+sub-selects = """
+SELECT ?i ?l { { SELECT ?i ?l { ?i rdfs:label ?l } } { SELECT ?i { ?i wdt:P17 ?k } }
+  ?i wdt:P31 wd:Q11 }"""
+
+[uni]
+prefixes = """
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX u: <http://uni.example/onto#>
+"""
+
+[uni.questions."courses students take of their advisor"]
+plain = """
+SELECT ?s ?p ?c { ?s u:advisor ?p . ?p u:teacherOf ?c . ?s u:takesCourse ?c }"""
+"other order" = """
+SELECT ?s ?p ?c { ?s u:takesCourse ?c . ?p u:teacherOf ?c . ?s u:advisor ?p }"""
+"third order" = """
+SELECT ?s ?p ?c { ?p u:teacherOf ?c . ?s u:takesCourse ?c . ?s u:advisor ?p }"""
+"equal variables" = """
+SELECT ?s ?p ?c { ?s u:advisor ?p . ?p u:teacherOf ?c . ?s u:takesCourse ?c2 FILTER(?c =
+  ?c2) }"""
+sameTerm = """
+SELECT ?s ?p ?c { ?s u:advisor ?p . ?p u:teacherOf ?c . ?s u:takesCourse ?c2
+  FILTER(sameTerm(?c2, ?c)) }"""
+exists = """
+SELECT ?s ?p ?c { ?s u:advisor ?p . ?p u:teacherOf ?c FILTER EXISTS { ?s u:takesCourse ?c }
+  }"""
+"inverse path" = """
+SELECT ?s ?p ?c { ?p ^u:advisor ?s . ?c ^u:teacherOf ?p . ?c ^u:takesCourse ?s }"""
+braces = """
+SELECT ?s ?p ?c { { ?s u:advisor ?p } { ?p u:teacherOf ?c } { ?s u:takesCourse ?c } }"""
+sub-select = """
+SELECT ?s ?p ?c { { SELECT ?s ?p ?c { ?s u:advisor ?p . ?p u:teacherOf ?c } } ?s
+  u:takesCourse ?c }"""
+
+[uni.questions."professors per department"]
+path = """
+SELECT ?d (COUNT(*) AS ?n) { ?x a ?t . ?t rdfs:subClassOf* u:Professor . ?x u:worksFor ?d }
+  GROUP BY ?d"""
+"path of both steps" = """
+SELECT ?d (COUNT(*) AS ?n) { ?x a/rdfs:subClassOf* u:Professor . ?x u:worksFor ?d } GROUP BY
+  ?d"""
+values = """
+SELECT ?d (COUNT(*) AS ?n) { VALUES ?t { u:FullProfessor u:AssociateProfessor
+  u:AssistantProfessor u:Professor } ?x a ?t ; u:worksFor ?d } GROUP BY ?d"""
+in = """
+SELECT ?d (COUNT(*) AS ?n) { ?x a ?t ; u:worksFor ?d FILTER(?t IN (u:FullProfessor,
+  u:AssociateProfessor, u:AssistantProfessor, u:Professor)) } GROUP BY ?d"""
+or = """
+SELECT ?d (COUNT(*) AS ?n) { ?x a ?t ; u:worksFor ?d FILTER(?t = u:FullProfessor || ?t =
+  u:AssociateProfessor || ?t = u:AssistantProfessor || ?t = u:Professor) } GROUP BY ?d"""
+union = """
+SELECT ?d (COUNT(*) AS ?n) { { ?x a u:FullProfessor } UNION { ?x a u:AssociateProfessor }
+  UNION { ?x a u:AssistantProfessor } ?x u:worksFor ?d } GROUP BY ?d"""
+"not in" = """
+SELECT ?d (COUNT(*) AS ?n) { ?x a ?t ; u:worksFor ?d FILTER(?t != u:Lecturer) } GROUP BY ?d"""
+
+[uni.questions."departments by average grade"]
+having = """
+SELECT ?d (AVG(?g) AS ?a) { ?s u:memberOf ?d ; u:gpa ?g } GROUP BY ?d HAVING (AVG(?g) > 2.5)"""
+"sub-select and filter" = """
+SELECT ?d ?a { { SELECT ?d (AVG(?g) AS ?a) { ?s u:memberOf ?d ; u:gpa ?g } GROUP BY ?d }
+  FILTER(?a > 2.5) }"""
+"constant first" = """
+SELECT ?d (AVG(?g) AS ?a) { ?s u:memberOf ?d ; u:gpa ?g } GROUP BY ?d HAVING (2.5 < AVG(?g))"""
+
+[uni.questions."students without advisor"]
+"not exists" = """
+SELECT ?s { ?s u:memberOf ?d FILTER NOT EXISTS { ?s u:advisor ?p } }"""
+minus = """
+SELECT ?s { ?s u:memberOf ?d MINUS { ?s u:advisor ?p } }"""
+optional = """
+SELECT ?s { ?s u:memberOf ?d OPTIONAL { ?s u:advisor ?p } FILTER(!BOUND(?p)) }"""
+"not exists first" = """
+SELECT ?s { FILTER NOT EXISTS { ?s u:advisor ?p } ?s u:memberOf ?d }"""
+"negated exists" = """
+SELECT ?s { ?s u:memberOf ?d FILTER(!EXISTS { ?s u:advisor ?p }) }"""
+"minus a sub-select" = """
+SELECT ?s { ?s u:memberOf ?d MINUS { SELECT ?s { ?s u:advisor ?p } } }"""
+"having count 0" = """
+SELECT ?s { ?s u:memberOf ?d OPTIONAL { ?s u:advisor ?p } } GROUP BY ?s HAVING (COUNT(?p) =
+  0)"""
+
+[uni.questions."integer threshold"]
+plain = """
+SELECT ?x { ?x u:salary ?v FILTER(?v > 120000) }"""
+"constant first" = """
+SELECT ?x { ?x u:salary ?v FILTER(120000 < ?v) }"""
+product = """
+SELECT ?x { ?x u:salary ?v FILTER(?v * 2 > 240000) }"""
+minus = """
+SELECT ?x { ?x u:salary ?v FILTER(?v - 120000 > 0) }"""
+cast = """
+SELECT ?x { ?x u:salary ?v FILTER(xsd:integer(?v) > 120000) }"""
+"cast of str" = """
+SELECT ?x { ?x u:salary ?v FILTER(xsd:integer(STR(?v)) > 120000) }"""
+"double constant" = """
+SELECT ?x { ?x u:salary ?v FILTER(?v > 120000.0e0) }"""
+"decimal constant" = """
+SELECT ?x { ?x u:salary ?v FILTER(?v > 120000.0) }"""
+bind = """
+SELECT ?x { ?x u:salary ?v BIND(?v * 2 AS ?w) FILTER(?w > 240000) }"""
+
+[uni.questions."best paid per department"]
+"not exists" = """
+SELECT ?x ?v { ?x u:worksFor ?d ; u:salary ?v FILTER NOT EXISTS { ?y u:worksFor ?d ;
+  u:salary ?w FILTER(?w > ?v) } }"""
+max = """
+SELECT ?x ?v { { SELECT ?d (MAX(?w) AS ?v) { ?y u:worksFor ?d ; u:salary ?w } GROUP BY ?d }
+  ?x u:worksFor ?d ; u:salary ?v }"""
+"max last" = """
+SELECT ?x ?v { ?x u:worksFor ?d ; u:salary ?v { SELECT ?d (MAX(?w) AS ?v) { ?y u:worksFor ?d
+  ; u:salary ?w } GROUP BY ?d } }"""
+"max and filter" = """
+SELECT ?x ?v { { SELECT ?d (MAX(?w) AS ?m) { ?y u:worksFor ?d ; u:salary ?w } GROUP BY ?d }
+  ?x u:worksFor ?d ; u:salary ?v FILTER(?v = ?m) }"""
+optional = """
+SELECT ?x ?v { ?x u:worksFor ?d ; u:salary ?v OPTIONAL { ?y u:worksFor ?d ; u:salary ?w
+  FILTER(?w > ?v) } FILTER(!BOUND(?y)) }"""
+
+[uni.questions."students per course, zero too"]
+optional = """
+SELECT ?c (COUNT(?s) AS ?n) { ?c a u:Course OPTIONAL { ?s u:takesCourse ?c } } GROUP BY ?c"""
+"optional, distinct" = """
+SELECT ?c (COUNT(DISTINCT ?s) AS ?n) { ?c a u:Course OPTIONAL { ?s u:takesCourse ?c } }
+  GROUP BY ?c"""
+sub-select = """
+SELECT ?c (COALESCE(?m, 0) AS ?n) { ?c a u:Course OPTIONAL { SELECT ?c (COUNT(*) AS ?m) { ?s
+  u:takesCourse ?c } GROUP BY ?c } }"""
+
+[uni.questions."gYear threshold"]
+cast = """
+SELECT ?b { ?b u:year ?y FILTER(xsd:integer(STR(?y)) >= 2010) }"""
+str = """
+SELECT ?b { ?b u:year ?y FILTER(STR(?y) >= '2010') }"""
+values = """
+SELECT ?b { ?b u:year ?y VALUES ?y { '2010'^^xsd:gYear '2011'^^xsd:gYear '2012'^^xsd:gYear
+  '2013'^^xsd:gYear '2014'^^xsd:gYear '2015'^^xsd:gYear '2016'^^xsd:gYear '2017'^^xsd:gYear
+  '2018'^^xsd:gYear '2019'^^xsd:gYear '2020'^^xsd:gYear '2021'^^xsd:gYear '2022'^^xsd:gYear
+  '2023'^^xsd:gYear '2024'^^xsd:gYear '2025'^^xsd:gYear } }"""
+in = """
+SELECT ?b { ?b u:year ?y FILTER(?y IN ('2010'^^xsd:gYear, '2011'^^xsd:gYear,
+  '2012'^^xsd:gYear, '2013'^^xsd:gYear, '2014'^^xsd:gYear, '2015'^^xsd:gYear,
+  '2016'^^xsd:gYear, '2017'^^xsd:gYear, '2018'^^xsd:gYear, '2019'^^xsd:gYear,
+  '2020'^^xsd:gYear, '2021'^^xsd:gYear, '2022'^^xsd:gYear, '2023'^^xsd:gYear,
+  '2024'^^xsd:gYear, '2025'^^xsd:gYear)) }"""
+
+[uni.questions.co-authors]
+"not equal" = """
+SELECT (COUNT(*) AS ?n) { ?b u:author ?x , ?y FILTER(?x != ?y) }"""
+"negated equal" = """
+SELECT (COUNT(*) AS ?n) { ?b u:author ?x , ?y FILTER(!(?x = ?y)) }"""
+sameTerm = """
+SELECT (COUNT(*) AS ?n) { ?b u:author ?x , ?y FILTER(!sameTerm(?x, ?y)) }"""
+"each pair once" = """
+SELECT (COUNT(*) * 2 AS ?n) { ?b u:author ?x , ?y FILTER(STR(?x) < STR(?y)) }"""
+
+[uni.questions."ranks of each department"]
+distinct = """
+SELECT DISTINCT ?d ?t { ?x u:worksFor ?d ; a ?t }"""
+"group by" = """
+SELECT ?d ?t { ?x u:worksFor ?d ; a ?t } GROUP BY ?d ?t"""
+sub-select = """
+SELECT ?d ?t { { SELECT DISTINCT ?d ?t { ?x u:worksFor ?d ; a ?t } } }"""
+
+[uni.questions."credits per student"]
+sum = """
+SELECT ?s (SUM(?k) AS ?n) { ?s u:takesCourse ?c . ?c u:credits ?k } GROUP BY ?s"""
+sub-select = """
+SELECT ?s (SUM(?k) AS ?n) { { SELECT ?c ?k { ?c u:credits ?k } } ?s u:takesCourse ?c } GROUP
+  BY ?s"""
+path = """
+SELECT ?s (SUM(?k) AS ?n) { ?s u:takesCourse ?c . ?c u:credits ?k } GROUP BY ?s HAVING
+  (COUNT(*) > 0)"""
+
+[uni.questions."yearly salaries per department"]
+product = """
+SELECT ?d (SUM(?v * 12) AS ?n) { ?x u:worksFor ?d ; u:salary ?v } GROUP BY ?d"""
+"factor outside" = """
+SELECT ?d (SUM(?v) * 12 AS ?n) { ?x u:worksFor ?d ; u:salary ?v } GROUP BY ?d"""
+bind = """
+SELECT ?d (SUM(?w) AS ?n) { ?x u:worksFor ?d ; u:salary ?v BIND(?v * 12 AS ?w) } GROUP BY ?d"""
+
+[docs]
+prefixes = """
+PREFIX d: <http://docs.example/terms/>
+"""
+
+[docs.questions."productive authors"]
+having = """
+SELECT ?a (COUNT(*) AS ?n) { ?d d:creator ?a } GROUP BY ?a HAVING (COUNT(*) >= 15)"""
+sub-select = """
+SELECT ?a ?n { { SELECT ?a (COUNT(*) AS ?n) { ?d d:creator ?a } GROUP BY ?a } FILTER(?n >=
+  15) }"""
+
+[docs.questions."never cited"]
+"not exists" = """
+SELECT ?d { ?d d:issued ?y FILTER NOT EXISTS { ?x d:cites ?d } }"""
+minus = """
+SELECT ?d { ?d d:issued ?y MINUS { ?x d:cites ?d } }"""
+optional = """
+SELECT ?d { ?d d:issued ?y OPTIONAL { ?x d:cites ?d } FILTER(!BOUND(?x)) }"""
+
+[docs.questions."cites an older document"]
+filter = """
+SELECT ?a ?b { ?a d:cites ?b ; d:issued ?ya . ?b d:issued ?yb FILTER(?yb < ?ya) }"""
+"constant first" = """
+SELECT ?a ?b { ?a d:cites ?b ; d:issued ?ya . ?b d:issued ?yb FILTER(?ya > ?yb) }"""
+difference = """
+SELECT ?a ?b { ?a d:cites ?b ; d:issued ?ya . ?b d:issued ?yb FILTER(?ya - ?yb > 0) }"""
+bind = """
+SELECT ?a ?b { ?a d:cites ?b ; d:issued ?ya . ?b d:issued ?yb BIND(?ya - ?yb AS ?k)
+  FILTER(?k > 0) }"""
+exists = """
+SELECT ?a ?b { ?a d:cites ?b ; d:issued ?ya FILTER EXISTS { ?b d:issued ?yb FILTER(?yb <
+  ?ya) } }"""
+
+[docs.questions."citation triangle"]
+plain = """
+SELECT ?a ?b ?c { ?a d:cites ?b . ?b d:cites ?c . ?a d:cites ?c }"""
+path = """
+SELECT ?a ?b ?c { ?a d:cites ?b . ?a d:cites ?c . ?b d:cites ?c }"""
+exists = """
+SELECT ?a ?b ?c { ?a d:cites ?b . ?b d:cites ?c FILTER EXISTS { ?a d:cites ?c } }"""
+
+[docs.questions."first publications"]
+"not exists" = """
+SELECT ?y (COUNT(DISTINCT ?a) AS ?n) { ?d d:creator ?a ; d:issued ?y FILTER NOT EXISTS { ?e
+  d:creator ?a ; d:issued ?z FILTER(?z < ?y) } } GROUP BY ?y"""
+optional = """
+SELECT ?y (COUNT(DISTINCT ?a) AS ?n) { ?d d:creator ?a ; d:issued ?y OPTIONAL { ?e d:creator
+  ?a ; d:issued ?z FILTER(?z < ?y) } FILTER(!BOUND(?e)) } GROUP BY ?y"""
+min = """
+SELECT ?y (COUNT(?a) AS ?n) { { SELECT ?a (MIN(?z) AS ?y) { ?d d:creator ?a ; d:issued ?z }
+  GROUP BY ?a } } GROUP BY ?y"""
+
+[docs.questions."identifier prefix"]
+strstarts = """
+SELECT ?d { ?d d:issued ?y FILTER(STRSTARTS(STR(?d), 'http://docs.example/doc/12')) }"""
+regex = """
+SELECT ?d { ?d d:issued ?y FILTER(REGEX(STR(?d), '^http://docs.example/doc/12')) }"""
+substr = """
+SELECT ?d { ?d d:issued ?y FILTER(SUBSTR(STR(?d), 1, 26) = 'http://docs.example/doc/12') }"""
+
+[docs.questions."sorted page"]
+plain = """
+SELECT ?d ?t { ?d d:title ?t ; d:issued 2001 } ORDER BY ?t ?d LIMIT 20 OFFSET 5"""
+str = """
+SELECT ?d ?t { ?d d:title ?t ; d:issued 2001 } ORDER BY STR(?t) ?d LIMIT 20 OFFSET 5"""
+lcase = """
+SELECT ?d ?t { ?d d:title ?t ; d:issued 2001 } ORDER BY ?t STR(?d) LIMIT 20 OFFSET 5"""
+filter = """
+SELECT ?d ?t { ?d d:title ?t ; d:issued ?y FILTER(?y = 2001) } ORDER BY ?t ?d LIMIT 20
+  OFFSET 5"""
+sub-select = """
+SELECT ?d ?t { { SELECT ?d ?t { ?d d:title ?t ; d:issued 2001 } ORDER BY ?t ?d LIMIT 20
+  OFFSET 5 } }"""
+
+[docs.questions."in-degree distribution"]
+plain = """
+SELECT ?k (COUNT(*) AS ?n) { { SELECT ?b (COUNT(*) AS ?k) { ?a d:cites ?b } GROUP BY ?b } }
+  GROUP BY ?k"""
+var = """
+SELECT ?k (COUNT(?b) AS ?n) { SELECT ?b (COUNT(?a) AS ?k) { ?a d:cites ?b } GROUP BY ?b }
+  GROUP BY ?k"""
+
+[docs.questions."abstracts of theses"]
+optional = """
+SELECT ?d ?x { ?d a d:Thesis OPTIONAL { ?d d:abstract ?x } }"""
+union = """
+SELECT ?d ?x { { ?d a d:Thesis ; d:abstract ?x } UNION { ?d a d:Thesis FILTER NOT EXISTS {
+  ?d d:abstract ?z } } }"""
+
+[docs.questions.totals]
+plain = """
+SELECT (MIN(?y) AS ?a) (MAX(?y) AS ?b) (SUM(?p) AS ?c) (COUNT(DISTINCT ?y) AS ?e) { ?d
+  d:issued ?y ; d:pages ?p }"""
+
+[sensors]
+prefixes = """
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX s: <http://iot.example/>
+"""
+
+[sensors.questions."last readings of one sensor"]
+plain = """
+SELECT ?t ?v { ?o s:madeBy <http://iot.example/sensor/3> ; s:time ?t ; s:value ?v } ORDER BY
+  DESC(?t) LIMIT 10"""
+filter = """
+SELECT ?t ?v { ?o s:madeBy ?s ; s:time ?t ; s:value ?v FILTER(?s =
+  <http://iot.example/sensor/3>) } ORDER BY DESC(?t) LIMIT 10"""
+serial = """
+SELECT ?t ?v { ?s s:serial 'SN-00003' . ?o s:madeBy ?s ; s:time ?t ; s:value ?v } ORDER BY
+  DESC(?t) LIMIT 10"""
+sub-select = """
+SELECT ?t ?v { { SELECT ?o ?t { ?o s:madeBy <http://iot.example/sensor/3> ; s:time ?t }
+  ORDER BY DESC(?t) LIMIT 10 } ?o s:value ?v } ORDER BY DESC(?t)"""
+
+[sensors.questions."window and threshold"]
+plain = """
+SELECT ?o ?v { ?o s:time ?t ; s:value ?v FILTER(?t >= "2026-03-01T00:00:00Z"^^xsd:dateTime
+  && ?t < "2026-03-08T00:00:00Z"^^xsd:dateTime && ?v > 125) }"""
+split = """
+SELECT ?o ?v { ?o s:time ?t FILTER(?t >= "2026-03-01T00:00:00Z"^^xsd:dateTime) FILTER(?t <
+  "2026-03-08T00:00:00Z"^^xsd:dateTime) ?o s:value ?v FILTER(?v > 125) }"""
+"double constant" = """
+SELECT ?o ?v { ?o s:time ?t ; s:value ?v FILTER(?t >= "2026-03-01T00:00:00Z"^^xsd:dateTime
+  && ?t < "2026-03-08T00:00:00Z"^^xsd:dateTime && ?v > 125.0e0) }"""
+cast = """
+SELECT ?o ?v { ?o s:time ?t ; s:value ?v FILTER(xsd:dateTime(?t) >=
+  "2026-03-01T00:00:00Z"^^xsd:dateTime && xsd:dateTime(?t) <
+  "2026-03-08T00:00:00Z"^^xsd:dateTime && xsd:double(?v) > 125) }"""
+parts = """
+SELECT ?o ?v { ?o s:time ?t ; s:value ?v FILTER(MONTH(?t) = 3 && DAY(?t) < 8 && ?v > 125) }"""
+braces = """
+SELECT ?o ?v { { ?o s:time ?t FILTER(?t >= "2026-03-01T00:00:00Z"^^xsd:dateTime && ?t <
+  "2026-03-08T00:00:00Z"^^xsd:dateTime) } { ?o s:value ?v FILTER(?v > 125) } }"""
+str = """
+SELECT ?o ?v { ?o s:time ?t ; s:value ?v FILTER(STRSTARTS(STR(?t), '2026-03-0') && DAY(?t) <
+  8 && ?v > 125) }"""
+
+[sensors.questions."average per hour of day"]
+"group by" = """
+SELECT ?h (AVG(?v) AS ?a) { ?o s:time ?t ; s:value ?v } GROUP BY (HOURS(?t) AS ?h)"""
+bind = """
+SELECT ?h (AVG(?v) AS ?a) { ?o s:time ?t ; s:value ?v BIND(HOURS(?t) AS ?h) } GROUP BY ?h"""
+sub-select = """
+SELECT ?h (AVG(?v) AS ?a) { { SELECT (HOURS(?t) AS ?h) ?v { ?o s:time ?t ; s:value ?v } } }
+  GROUP BY ?h"""
+
+[sensors.questions."statistics per sensor"]
+plain = """
+SELECT ?s (MIN(?v) AS ?a) (MAX(?v) AS ?b) (AVG(?v) AS ?c) (COUNT(*) AS ?n) { ?o s:madeBy ?s
+  ; s:value ?v } GROUP BY ?s"""
+"type as well" = """
+SELECT ?s (MIN(?v) AS ?a) (MAX(?v) AS ?b) (AVG(?v) AS ?c) (COUNT(*) AS ?n) { ?o a
+  s:Observation ; s:madeBy ?s ; s:value ?v } GROUP BY ?s"""
+"sum over count" = """
+SELECT ?s (MIN(?v) AS ?a) (MAX(?v) AS ?b) (SUM(?v) / COUNT(?v) AS ?c) (COUNT(?o) AS ?n) { ?o
+  s:madeBy ?s ; s:value ?v } GROUP BY ?s"""
+
+[sensors.questions."maximum and its time"]
+max = """
+SELECT ?s ?t ?m { { SELECT ?s (MAX(?v) AS ?m) { ?o s:madeBy ?s ; s:value ?v } GROUP BY ?s }
+  ?p s:madeBy ?s ; s:value ?m ; s:time ?t }"""
+"max and filter" = """
+SELECT ?s ?t ?m { { SELECT ?s (MAX(?v) AS ?m) { ?o s:madeBy ?s ; s:value ?v } GROUP BY ?s }
+  ?p s:madeBy ?s ; s:value ?w ; s:time ?t FILTER(?w = ?m) }"""
+
+[sensors.questions."outside a band"]
+or = """
+SELECT ?o { ?o s:value ?v FILTER(?v < 8 || ?v > 332) }"""
+"negated and" = """
+SELECT ?o { ?o s:value ?v FILTER(!(?v >= 8 && ?v <= 332)) }"""
+abs = """
+SELECT ?o { ?o s:value ?v FILTER(ABS(?v - 170) > 162) }"""
+union = """
+SELECT ?o { { ?o s:value ?v FILTER(?v < 8) } UNION { ?o s:value ?v FILTER(?v > 332) } }"""
+
+[sensors.questions."readings with a true flag"]
+constant = """
+SELECT ?o { ?o s:flag true }"""
+equal = """
+SELECT ?o { ?o s:flag ?f FILTER(?f = true) }"""
+"as a condition" = """
+SELECT ?o { ?o s:flag ?f FILTER(?f) }"""
+"not equal" = """
+SELECT ?o { ?o s:flag ?f FILTER(?f != false) }"""
+not = """
+SELECT ?o { ?o s:flag ?f FILTER(!(?f = false)) }"""
+str = """
+SELECT ?o { ?o s:flag ?f FILTER(STR(?f) = 'true') }"""
+
+[sensors.questions."language range"]
+langmatches = """
+SELECT ?o ?n { ?o s:note ?n FILTER(LANGMATCHES(LANG(?n), 'en')) }"""
+in = """
+SELECT ?o ?n { ?o s:note ?n FILTER(LCASE(LANG(?n)) IN ('en', 'en-gb')) }"""
+or = """
+SELECT ?o ?n { ?o s:note ?n FILTER(LANG(?n) = 'en' || LCASE(LANG(?n)) = 'en-gb') }"""
+star = """
+SELECT ?o ?n { ?o s:note ?n FILTER(LANGMATCHES(LANG(?n), '*')) }"""
+
+[sensors.questions."average per floor"]
+plain = """
+SELECT ?f (AVG(?v) AS ?a) { ?r s:floor ?f . ?s s:locatedIn ?r ; s:observes s:co2 . ?o
+  s:madeBy ?s ; s:value ?v } GROUP BY ?f"""
+"other order" = """
+SELECT ?f (AVG(?v) AS ?a) { ?o s:value ?v ; s:madeBy ?s . ?s s:observes s:co2 ; s:locatedIn
+  ?r . ?r s:floor ?f } GROUP BY ?f"""
+path = """
+SELECT ?f (AVG(?v) AS ?a) { ?o s:value ?v . ?o s:madeBy ?s . ?s s:observes s:co2 . ?s
+  s:locatedIn/s:floor ?f } GROUP BY ?f"""
+"blank node" = """
+SELECT ?f (AVG(?v) AS ?a) { ?s s:locatedIn [ s:floor ?f ] ; s:observes s:co2 . ?o s:madeBy
+  ?s ; s:value ?v } GROUP BY ?f"""
+
+[sensors.questions."largest values"]
+plain = """
+SELECT ?o ?v { ?o s:value ?v } ORDER BY DESC(?v) LIMIT 10"""
+neg = """
+SELECT ?o ?v { ?o s:value ?v } ORDER BY (-?v) LIMIT 10"""
+cast = """
+SELECT ?o ?v { ?o s:value ?v } ORDER BY DESC(xsd:double(?v)) LIMIT 10"""
+sub-select = """
+SELECT ?o ?v { { SELECT ?o ?v { ?o s:value ?v } ORDER BY DESC(?v) LIMIT 10 } }"""
+
+[prov]
+prefixes = """
+PREFIX v: <http://prov.example/>
+"""
+
+[prov.questions."one graph"]
+graph = """
+SELECT ?a ?b { GRAPH <http://prov.example/graph/3> { ?a v:knows ?b . ?a v:age ?x FILTER(?x >
+  30) } }"""
+from = """
+SELECT ?a ?b FROM <http://prov.example/graph/3> { ?a v:knows ?b . ?a v:age ?x FILTER(?x >
+  30) }"""
+"from named" = """
+SELECT ?a ?b FROM NAMED <http://prov.example/graph/3> { GRAPH ?g { ?a v:knows ?b . ?a v:age
+  ?x FILTER(?x > 30) } }"""
+"variable and filter" = """
+SELECT ?a ?b { GRAPH ?g { ?a v:knows ?b . ?a v:age ?x FILTER(?x > 30) } FILTER(?g =
+  <http://prov.example/graph/3>) }"""
+"variable and values" = """
+SELECT ?a ?b { VALUES ?g { <http://prov.example/graph/3> } GRAPH ?g { ?a v:knows ?b . ?a
+  v:age ?x FILTER(?x > 30) } }"""
+"filter outside" = """
+SELECT ?a ?b { GRAPH <http://prov.example/graph/3> { ?a v:knows ?b . ?a v:age ?x } FILTER(?x
+  > 30) }"""
+
+[prov.questions."graphs of one source"]
+"metadata first" = """
+SELECT ?g ?a ?b { ?g v:source <http://prov.example/source/2> . GRAPH ?g { ?a v:knows ?b } }"""
+"metadata last" = """
+SELECT ?g ?a ?b { GRAPH ?g { ?a v:knows ?b } ?g v:source <http://prov.example/source/2> }"""
+sub-select = """
+SELECT ?g ?a ?b { { SELECT ?g { ?g v:source <http://prov.example/source/2> } } GRAPH ?g { ?a
+  v:knows ?b } }"""
+exists = """
+SELECT ?g ?a ?b { GRAPH ?g { ?a v:knows ?b } FILTER EXISTS { ?g v:source
+  <http://prov.example/source/2> } }"""
+
+[prov.questions."triples per graph"]
+star = """
+SELECT ?g (COUNT(*) AS ?n) { GRAPH ?g { ?s ?p ?o } } GROUP BY ?g"""
+var = """
+SELECT ?g (COUNT(?s) AS ?n) { GRAPH ?g { ?s ?p ?o } } GROUP BY ?g"""
+
+[prov.questions."two steps inside a graph"]
+plain = """
+SELECT ?g ?a ?c { GRAPH ?g { ?a v:knows ?b . ?b v:knows ?c } }"""
+split = """
+SELECT ?g ?a ?c { GRAPH ?g { ?a v:knows ?b } GRAPH ?g { ?b v:knows ?c } }"""
+path = """
+SELECT ?g ?a ?c { GRAPH ?g { ?a v:knows/v:knows ?c } }"""
+
+[prov.questions."newest graph"]
+plain = """
+SELECT ?a { { SELECT ?g { ?g v:issued ?t } ORDER BY DESC(?t) LIMIT 1 } GRAPH ?g { ?a a
+  v:Person } }"""
+max = """
+SELECT ?a { { SELECT (MAX(?t) AS ?m) { ?x v:issued ?t } } ?g v:issued ?m . GRAPH ?g { ?a a
+  v:Person } }"""
+
+[thesaurus]
+prefixes = """
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX c: <http://thes.example/concept/>
+PREFIX dct: <http://purl.org/dc/terms/>
+"""
+
+[thesaurus.questions."everything below"]
+star = """
+SELECT ?c { ?c skos:broader* c:5 }"""
+plus = """
+SELECT ?c { { ?c skos:broader+ c:5 } UNION { BIND(c:5 AS ?c) } }"""
+"inverse path" = """
+SELECT ?c { c:5 (^skos:broader)* ?c }"""
+
+[thesaurus.questions."everything below, labelled"]
+star = """
+SELECT ?c ?l { ?c skos:broader* c:5 ; skos:prefLabel ?l FILTER(LANG(?l) = 'de') }"""
+"label first" = """
+SELECT ?c ?l { ?c skos:prefLabel ?l ; skos:broader* c:5 FILTER(LANG(?l) = 'de') }"""
+sub-select = """
+SELECT ?c ?l { { SELECT ?c { ?c skos:broader* c:5 } } ?c skos:prefLabel ?l FILTER(LANG(?l) =
+  'de') }"""
+
+[thesaurus.questions."no definition"]
+"not exists" = """
+SELECT ?c { ?c a skos:Concept FILTER NOT EXISTS { ?c skos:definition ?d } }"""
+minus = """
+SELECT ?c { ?c a skos:Concept MINUS { ?c skos:definition ?d } }"""
+optional = """
+SELECT ?c { ?c a skos:Concept OPTIONAL { ?c skos:definition ?d } FILTER(!BOUND(?d)) }"""
+"minus, type as well" = """
+SELECT ?c { ?c a skos:Concept MINUS { ?c a skos:Concept ; skos:definition ?d } }"""
+
+[thesaurus.questions."same label on two concepts"]
+join = """
+SELECT ?a ?b { ?a skos:altLabel ?l . ?b skos:altLabel ?l FILTER(?a != ?b) }"""
+filter = """
+SELECT ?a ?b { ?a skos:altLabel ?l . ?b skos:altLabel ?m FILTER(?l = ?m && ?a != ?b) }"""
+sameTerm = """
+SELECT ?a ?b { ?a skos:altLabel ?l . ?b skos:altLabel ?m FILTER(sameTerm(?l, ?m) &&
+  !sameTerm(?a, ?b)) }"""
+
+[thesaurus.questions."label prefix"]
+strstarts = """
+SELECT ?c ?l { ?c skos:prefLabel ?l FILTER(STRSTARTS(STR(?l), 'am')) }"""
+"strstarts of the label" = """
+SELECT ?c ?l { ?c skos:prefLabel ?l FILTER(STRSTARTS(?l, 'am')) }"""
+regex = """
+SELECT ?c ?l { ?c skos:prefLabel ?l FILTER(REGEX(STR(?l), '^am')) }"""
+"regex of the label" = """
+SELECT ?c ?l { ?c skos:prefLabel ?l FILTER(REGEX(?l, '^am')) }"""
+substr = """
+SELECT ?c ?l { ?c skos:prefLabel ?l FILTER(SUBSTR(STR(?l), 1, 2) = 'am') }"""
+range = """
+SELECT ?c ?l { ?c skos:prefLabel ?l FILTER(STR(?l) >= 'am' && STR(?l) < 'an') }"""
+
+[thesaurus.questions."labels per language"]
+"group by" = """
+SELECT ?g (COUNT(*) AS ?n) { ?c skos:prefLabel ?l } GROUP BY (LANG(?l) AS ?g)"""
+bind = """
+SELECT ?g (COUNT(*) AS ?n) { ?c skos:prefLabel ?l BIND(LANG(?l) AS ?g) } GROUP BY ?g"""
+
+[thesaurus.questions."long texts"]
+strlen = """
+SELECT ?c { ?c skos:definition ?d FILTER(STRLEN(?d) > 380) }"""
+"strlen of str" = """
+SELECT ?c { ?c skos:definition ?d FILTER(STRLEN(STR(?d)) > 380) }"""
+"constant first" = """
+SELECT ?c { ?c skos:definition ?d FILTER(380 < STRLEN(?d)) }"""
+bind = """
+SELECT ?c { ?c skos:definition ?d BIND(STRLEN(?d) AS ?k) FILTER(?k > 380) }"""
+
+[thesaurus.questions."changed since"]
+date = """
+SELECT ?c { ?c skos:changeNote ?n . ?n dct:modified ?m FILTER(?m >= '2020-01-01'^^xsd:date)
+  }"""
+"blank node" = """
+SELECT ?c { ?c skos:changeNote [ dct:modified ?m ] FILTER(?m >= '2020-01-01'^^xsd:date) }"""
+path = """
+SELECT ?c { ?c skos:changeNote/dct:modified ?m FILTER(?m >= '2020-01-01'^^xsd:date) }"""
+str = """
+SELECT ?c { ?c skos:changeNote ?n . ?n dct:modified ?m FILTER(STR(?m) >= '2020-01-01') }"""
+
+[thesaurus.questions."concepts with both languages"]
+join = """
+SELECT ?c ?x ?y { ?c skos:prefLabel ?x , ?y FILTER(LANG(?x) = 'fr' && LANG(?y) = 'es') }"""
+split = """
+SELECT ?c ?x ?y { ?c skos:prefLabel ?x FILTER(LANG(?x) = 'fr') ?c skos:prefLabel ?y
+  FILTER(LANG(?y) = 'es') }"""
+braces = """
+SELECT ?c ?x ?y { { ?c skos:prefLabel ?x FILTER(LANG(?x) = 'fr') } { ?c skos:prefLabel ?y
+  FILTER(LANG(?y) = 'es') } }"""
+
+[thesaurus.questions."kinds of values"]
+isIRI = """
+SELECT (COUNT(*) AS ?n) { ?c ?p ?o FILTER(isIRI(?o)) }"""
+not = """
+SELECT (COUNT(*) AS ?n) { ?c ?p ?o FILTER(!isLiteral(?o) && !isBlank(?o)) }"""
+or = """
+SELECT (COUNT(*) AS ?n) { ?c ?p ?o FILTER(!(isLiteral(?o) || isBlank(?o))) }"""
+isURI = """
+SELECT (COUNT(*) AS ?n) { ?c ?p ?o FILTER(isURI(?o)) }"""
+
+[roads]
+prefixes = """
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX r: <http://roads.example/>
+"""
+
+[roads.questions."nodes two links away"]
+plain = """
+SELECT DISTINCT ?a ?c { ?a r:kind 'signal' ; r:linksTo ?b . ?b r:linksTo ?c }"""
+path = """
+SELECT DISTINCT ?a ?c { ?a r:kind 'signal' ; r:linksTo/r:linksTo ?c }"""
+"group by" = """
+SELECT ?a ?c { ?a r:kind 'signal' ; r:linksTo ?b . ?b r:linksTo ?c } GROUP BY ?a ?c"""
+
+[roads.questions.triangles]
+plain = """
+SELECT ?a ?b ?c { ?a r:linksTo ?b . ?b r:linksTo ?c . ?c r:linksTo ?a }"""
+sub-select = """
+SELECT ?a ?b ?c { { SELECT ?a ?b ?c { ?a r:linksTo ?b . ?b r:linksTo ?c } } ?c r:linksTo ?a
+  }"""
+exists = """
+SELECT ?a ?b ?c { ?a r:linksTo ?b . ?b r:linksTo ?c FILTER EXISTS { ?c r:linksTo ?a } }"""
+
+[roads.questions."self loops"]
+repeated = """
+SELECT ?a { ?a r:linksTo ?a }"""
+equal = """
+SELECT ?a { ?a r:linksTo ?b FILTER(?a = ?b) }"""
+sameTerm = """
+SELECT ?a { ?a r:linksTo ?b FILTER(sameTerm(?a, ?b)) }"""
+
+[roads.questions."one-way links"]
+"not exists" = """
+SELECT ?a ?b { ?a r:linksTo ?b FILTER NOT EXISTS { ?b r:linksTo ?a } }"""
+minus = """
+SELECT ?a ?b { ?a r:linksTo ?b MINUS { ?b r:linksTo ?a } }"""
+optional = """
+SELECT ?a ?b { ?a r:linksTo ?b OPTIONAL { ?b r:linksTo ?c FILTER(?c = ?a) }
+  FILTER(!BOUND(?c)) }"""
+"inverse path" = """
+SELECT ?a ?b { ?a r:linksTo ?b FILTER NOT EXISTS { ?a ^r:linksTo ?b } }"""
+
+[roads.questions."nodes in a box"]
+plain = """
+SELECT ?n { ?n r:x ?x ; r:y ?y FILTER(?x >= 10 && ?x <= 20 && ?y >= 10 && ?y <= 20) }"""
+float = """
+SELECT ?n { ?n r:x ?x ; r:y ?y FILTER(?x >= '10'^^xsd:float && ?x <= '20'^^xsd:float && ?y
+  >= '10'^^xsd:float && ?y <= '20'^^xsd:float) }"""
+abs = """
+SELECT ?n { ?n r:x ?x ; r:y ?y FILTER(ABS(?x - 15) <= 5 && ABS(?y - 15) <= 5) }"""
+braces = """
+SELECT ?n { { ?n r:x ?x FILTER(?x >= 10 && ?x <= 20) } { ?n r:y ?y FILTER(?y >= 10 && ?y <=
+  20) } }"""
+
+[roads.questions."nodes in a circle"]
+plain = """
+SELECT ?n { ?n r:x ?x ; r:y ?y FILTER((?x - 15) * (?x - 15) + (?y - 15) * (?y - 15) < 50) }"""
+bind = """
+SELECT ?n { ?n r:x ?x ; r:y ?y BIND((?x - 15) * (?x - 15) + (?y - 15) * (?y - 15) AS ?q)
+  FILTER(?q < 50) }"""
+
+[roads.questions."steep links"]
+difference = """
+SELECT ?a ?b { ?a r:linksTo ?b ; r:elevation ?e . ?b r:elevation ?f FILTER(?e - ?f > 600) }"""
+sum = """
+SELECT ?a ?b { ?a r:linksTo ?b ; r:elevation ?e . ?b r:elevation ?f FILTER(?e > ?f + 600) }"""
+bind = """
+SELECT ?a ?b { ?a r:linksTo ?b ; r:elevation ?e . ?b r:elevation ?f BIND(?e - ?f AS ?k)
+  FILTER(?k > 600) }"""
+
+[roads.questions."degree distribution"]
+plain = """
+SELECT ?k (COUNT(*) AS ?n) { { SELECT ?a (COUNT(*) AS ?k) { ?a r:linksTo ?b } GROUP BY ?a }
+  } GROUP BY ?k ORDER BY ?k"""
+
+[roads.questions."fast nodes"]
+"at least" = """
+SELECT ?n { ?n r:speedLimit ?s FILTER(?s >= 100) }"""
+in = """
+SELECT ?n { ?n r:speedLimit ?s FILTER(?s IN (100, 120)) }"""
+or = """
+SELECT ?n { ?n r:speedLimit ?s FILTER(?s = 100 || ?s = 120) }"""
+values = """
+SELECT ?n { VALUES ?s { '100'^^xsd:int '120'^^xsd:int } ?n r:speedLimit ?s }"""
+union = """
+SELECT ?n { { ?n r:speedLimit '100'^^xsd:int } UNION { ?n r:speedLimit '120'^^xsd:int } }"""
+
+[roads.questions."nodes of one kind"]
+constant = """
+SELECT ?n { ?n r:kind 'signal' }"""
+equal = """
+SELECT ?n { ?n r:kind ?k FILTER(?k = 'signal') }"""
+str = """
+SELECT ?n { ?n r:kind ?k FILTER(STR(?k) = 'signal') }"""
+"not equal" = """
+SELECT ?n { ?n r:kind ?k FILTER(?k != 'crossing' && ?k != 'roundabout') }"""
+"not in" = """
+SELECT ?n { ?n r:kind ?k FILTER(?k NOT IN ('crossing', 'roundabout')) }"""
+regex = """
+SELECT ?n { ?n r:kind ?k FILTER(REGEX(?k, '^signal$')) }"""
+
+[roads.questions."highest neighbours"]
+plain = """
+SELECT ?a (MAX(?f) AS ?m) { ?a r:kind 'signal' ; r:linksTo ?b . ?b r:elevation ?f } GROUP BY
+  ?a ORDER BY DESC(?m) ?a LIMIT 10"""
