@@ -383,9 +383,6 @@ class KindRanges:
 #: xsd:integer, and its suffix after a literal's closing quote.
 XSD_INTEGER = URIRef("http://www.w3.org/2001/XMLSchema#integer")
 INTEGER_SUFFIX = f"^^<{XSD_INTEGER}>"
-#: A canonical xsd:integer lexical form (a minus as the only sign, no
-#: leading zero, ASCII digits): rdflib keeps it as written.
-CANONICAL_INTEGER = re.compile(r"0|-?[1-9][0-9]*")
 
 
 def _term_by_constructors(value: str) -> Node:
@@ -393,7 +390,8 @@ def _term_by_constructors(value: str) -> Node:
     constructors: an IRI, a blank node, or a literal whose lexical form is
     unescaped by the N-Triples rules (:func:`unescape`), so an escaped
     backslash before ``x41`` decodes to a backslash and ``x41``. A literal
-    is split as :func:`parse_spelling` splits it."""
+    is split as :func:`parse_spelling` splits it, and keeps its lexical form
+    (:func:`_as_written`): ``canonical_spelling`` of the term is ``value``."""
     if len(value) >= 2 and value[0] == "<" and value[-1] == ">":
         return URIRef(value[1:-1])
     if value.startswith("_:"):
@@ -413,11 +411,30 @@ def _literal_by_constructors(lexical: str, suffix: str, value: str) -> Literal:
     if suffix.startswith("@") and len(suffix) > 1:
         return Literal(lexical, lang=suffix[1:])
     if suffix.startswith("^^<") and suffix.endswith(">"):
-        return Literal(lexical, datatype=URIRef(suffix[3:-1]))
+        return _as_written(lexical, URIRef(suffix[3:-1]))
     raise ValueError(f"Could not parse returned RDF term as N-Triples: {value!r}")
 
 
 _new_str = str.__new__
+
+
+def _as_written(lexical: str, datatype: URIRef) -> Literal:
+    """rdflib's literal of the datatype ``datatype`` whose lexical form is
+    ``lexical``. Two literals are one term only when their lexical forms are
+    equal (RDF 1.1 Concepts, §3.3), and the dictionary holds the one the file
+    writes: rdflib is kept from rewriting it (``"01"^^xsd:integer`` as
+    ``"1"``, ``"…T00:00:00Z"^^xsd:dateTime`` as ``"…T00:00:00+00:00"``), and
+    the whitespace it collapses in an ``xsd:token`` all the same is put
+    back."""
+    literal = Literal(lexical, datatype=datatype, normalize=False)
+    if str.__eq__(literal, lexical):
+        return literal
+    written = _new_str(Literal, lexical)
+    for slot in Literal.__slots__:
+        setattr(written, slot, getattr(literal, slot))
+    return written
+
+
 #: rdflib's own language-tag check, which ``Literal`` applies; ``None`` in an
 #: rdflib release without it, and then the constructors build every term.
 _is_valid_langtag = getattr(rdflib.term, "_is_valid_langtag", None)
@@ -429,10 +446,8 @@ def _term_built_directly(value: str) -> Node:
     ``Literal.__new__`` sets: an IRI (``URIRef`` only adds a warning about
     characters vortex-rdf's parser never lets into an IRI), a blank node
     (``BNode`` adds nothing to a label), a plain or language-tagged literal
-    without escapes (``Literal`` normalizes nothing in it), and an
-    xsd:integer literal without escapes that ``int()`` reads (``Literal``
-    takes that int as its value and spells it as the int, a non-canonical
-    form only while ``rdflib.NORMALIZE_LITERALS`` holds).
+    without escapes, and an xsd:integer literal without escapes that
+    ``int()`` reads (``Literal`` takes that int as its value).
     Every other spelling goes to the constructors split once, so no kind
     builds slower than through `_term_by_constructors` but an ill-typed
     xsd:integer, which first fails ``int()``. Assumes rdflib's own
@@ -471,19 +486,15 @@ def _term_built_directly(value: str) -> Node:
             number = int(lexical)
         except ValueError:
             number = None
-        if number is None:
-            # Ill-typed: rdflib keeps it as written, with no value. Built
-            # outside the handler, so the warning rdflib logs chains nothing.
-            return Literal(lexical, datatype=XSD_INTEGER)
-        if not rdflib.NORMALIZE_LITERALS and CANONICAL_INTEGER.fullmatch(lexical) is None:
-            # Not normalizing (read per call), rdflib keeps it as written.
-            return Literal(lexical, datatype=XSD_INTEGER)
-        term = _new_str(Literal, number)
-        term._language = None
-        term._datatype = XSD_INTEGER
-        term._value = number
-        term._ill_typed = False
-        return term
+        if number is not None:
+            term = _new_str(Literal, lexical)
+            term._language = None
+            term._datatype = XSD_INTEGER
+            term._value = number
+            term._ill_typed = False
+            return term
+        # Ill-typed: built below, outside the handler, so the warning rdflib
+        # logs chains nothing.
     return _literal_by_constructors(lexical, suffix, value)
 
 

@@ -20,7 +20,6 @@ from ..code_columns import column_codes
 from ..filters import columns, compiler, exprs, values
 from ..settings import SETTINGS
 from ..terms import TermView, view_of
-from . import aliasing
 from .partition import Partition
 
 #: The aggregates folded over a group's values (:class:`_Fold`).
@@ -151,7 +150,8 @@ def _folded(ctx, store, fold: _Fold, groups: Partition, column: U64Column) -> li
     if name == "Aggregate_Sample":
         return _terms_at(store, groups.first_bound(column))
     if fold.distinct and name in _SUMS:  # a repeated value moves no extremum
-        groups, [column] = aliasing._distinct_terms(store, groups, [column])
+        groups, firsts = groups.distinct([column])
+        column = column.take(firsts)
     every = range(groups.size)
     answer = _fold_numbers(store, fold, groups, column)
     left = [group for group in every if group not in answer]
@@ -230,7 +230,7 @@ def _fold_terms(ctx, store, fold: _Fold, groups: list[int], seqs: list[list]) ->
         ]
         return _answer_picked(ctx, store, fold, picked, results)
     if fold.distinct:
-        seqs = [_distinct(seq, fold, {}, results) for seq in seqs]
+        seqs = [_distinct(seq, fold, results) for seq in seqs]
     average = fold.agg.name == "Aggregate_Avg"
     sums = [_sum([table[code] for code in seq], average) for seq in seqs]
     return dict(zip(groups, sums, strict=True))
@@ -320,21 +320,21 @@ def _terms(store, codes: list) -> dict:
     return {c: cache[c] if c >= 0 else foreign[c] for c in codes}
 
 
-def _distinct(seq: list, fold: _Fold, aliases: dict, results: dict) -> list:
+def _distinct(seq: list, fold: _Fold, results: dict) -> list:
     """The codes of ``seq`` whose value no earlier code repeats, in row
     order (:func:`_distinct_keys`)."""
     first: dict = {}
-    for code, key in zip(seq, _distinct_keys(seq, fold, aliases, results), strict=True):
+    for code, key in zip(seq, _distinct_keys(seq, fold, results), strict=True):
         first.setdefault(key, code)
     return list(first.values())
 
 
-def _distinct_keys(seq: list, fold: _Fold, aliases: dict, results: dict) -> list:
+def _distinct_keys(seq: list, fold: _Fold, results: dict) -> list:
     """What DISTINCT compares of each code of ``seq`` as ``fold`` reads it:
-    a variable's term, equal terms one (``aliases``) and every unbound value
-    one; an expression's result, every error one."""
+    a variable's code, which is its term's alone, every unbound value one; an
+    expression's result, every error one."""
     if fold.value is None:
-        return [aliases.get(code, code) for code in seq]
+        return seq
     keys = []
     for code in seq:
         result = results.get(code)

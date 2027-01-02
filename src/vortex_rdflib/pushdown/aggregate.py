@@ -55,9 +55,8 @@ def _answer(ctx, store, part) -> Answer:
     """The answer of an ``AggregateJoin`` over a ``Group`` of a block
     (:class:`.answers.Answer`).
 
-    Counts are taken over the code columns; only the group keys are decoded.
-    Groups whose decoded keys are equal terms are merged, as rdflib groups by
-    decoded term. ``Aggregate_Sample`` of a GROUP BY variable is the key
+    Rows are grouped and counted by their codes; only the group keys are
+    decoded. ``Aggregate_Sample`` of a GROUP BY variable is the key
     itself (that is how rdflib carries the group variable into the row). The
     other SUM, AVG, MIN, MAX and SAMPLE aggregates are folded over each
     group's codes (:class:`folding._Fold`), where their argument allows; every other

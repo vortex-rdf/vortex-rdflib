@@ -504,9 +504,9 @@ def _ints(*values: int) -> tuple:
     return tuple(f'"{value}"^^{_INT}' for value in values)
 
 
-def test_aliased_group_keys_answer_as_rdflib(tmp_path, monkeypatch, capsys):
-    """Group keys that rdflib's normalization makes one term — two spellings
-    of 7 — are one group, as the product's rows would be."""
+def test_two_spellings_of_a_group_key_are_two_groups(tmp_path, monkeypatch, capsys):
+    """``07`` and ``7`` are two terms of one value, so two groups, as the
+    product's rows would be."""
     lines = [
         f'<http://ex/k1> <http://ex/key> "07"^^{_INT} .\n',
         f'<http://ex/k2> <http://ex/key> "7"^^{_INT} .\n',
@@ -518,9 +518,9 @@ def test_aliased_group_keys_answer_as_rdflib(tmp_path, monkeypatch, capsys):
         ?x <http://ex/key> ?k . ?o <http://ex/price> ?v } GROUP BY ?k"""
     with_pushdown, without_pushdown = both_ways(graph, sparql)
     assert with_pushdown == without_pushdown
-    assert len(with_pushdown) == 1
+    assert len(with_pushdown) == 2
     (fold,) = _folds(monkeypatch, capsys, graph, sparql)
-    assert (fold["key_rows"], fold["groups"], fold["folded_rows"]) == (2, 1, 4)
+    assert (fold["key_rows"], fold["groups"], fold["folded_rows"]) == (2, 2, 4)
 
 
 def test_keys_on_both_sides_split_each_key_rows_pairs(quads_file, monkeypatch, capsys):
@@ -681,9 +681,9 @@ def test_a_decimal_sum_is_written_as_a_sum_in_order(tmp_path, monkeypatch, capsy
     assert len(_folds(monkeypatch, capsys, graph, sparql)) == 1
 
 
-def test_aliased_values_answer_as_rdflib(tmp_path, monkeypatch, capsys):
-    """Two spellings of 7 that rdflib's normalization makes one term are one
-    value to a DISTINCT aggregate, and one group as a value side's key."""
+def test_two_spellings_of_a_value_are_two_values(tmp_path, monkeypatch, capsys):
+    """``07`` and ``7`` are two terms of one value, so a DISTINCT aggregate
+    takes both, and as a value side's key they are two groups."""
     lines = [
         "<http://ex/p1> <http://ex/feature> <http://ex/f1> .\n",
         "<http://ex/p2> <http://ex/feature> <http://ex/f2> .\n",
@@ -695,9 +695,9 @@ def test_aliased_values_answer_as_rdflib(tmp_path, monkeypatch, capsys):
         ?p <http://ex/feature> ?f . ?o <http://ex/size> ?z } GROUP BY ?f"""
     keyed = """SELECT ?z (COUNT(*) AS ?n) (SUM(?z) AS ?s) WHERE {
         ?p <http://ex/feature> ?f . ?o <http://ex/size> ?z } GROUP BY ?z"""
-    for sparql, groups in ((distinct, 2), (keyed, 1)):
+    for sparql, answer in ((distinct, (2, 14)), (keyed, (2, 14))):
         with_pushdown, without_pushdown = both_ways(graph, sparql)
         assert with_pushdown == without_pushdown
-        assert len(with_pushdown) == groups
+        assert [tuple(map(int, row[1:])) for row in with_pushdown] == [answer] * 2
         (fold,) = _folds(monkeypatch, capsys, graph, sparql)
-        assert fold["groups"] == groups
+        assert fold["groups"] == 2

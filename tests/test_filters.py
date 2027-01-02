@@ -1335,8 +1335,6 @@ def test_canonical_spelling_round_trips_every_dictionary_term(tmp_path):
         if spelling == "":
             continue  # the default graph name is no RDF term
         term = store._from_n3_safe(spelling)
-        if str(term) != parse_spelling(spelling).lex:
-            continue  # rdflib normalized the lexical form ("042" -> "42"): no round trip
         assert canonical_spelling(term) == spelling, (code, spelling, term)
         assert term_dict.encode(canonical_spelling(term)) == code
 

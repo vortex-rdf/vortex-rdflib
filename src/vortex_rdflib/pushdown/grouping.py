@@ -10,9 +10,10 @@ from dataclasses import dataclass, field
 from rdflib.term import Variable
 from vortex_rdf import U64Column
 
-from ..code_columns import code_column
-from . import aliasing, folding, partition, relation
+from ..code_columns import code_column, column_codes
+from . import folding, partition, relation
 from .answers import Answer
+from .partition import Partition
 from .relation import Relation
 
 
@@ -70,11 +71,11 @@ def _aggregate_rows(
 ) -> Answer:
     """The aggregate over the rows of ``rel``, solved as it reads them.
 
-    A group is the rows whose keys are equal terms, numbered as first seen;
-    a key that is no column, as the context binds it or nothing does, splits
-    no group. Each COUNT is taken over the groups as :class:`_Counts` has it,
-    a distinct one over the distinct terms, and the other aggregates fold
-    each group's codes (:mod:`.folding`)."""
+    A group is the rows whose keys are equal codes, so equal terms, numbered
+    as first seen; a key that is no column, as the context binds it or
+    nothing does, splits no group. Each COUNT is taken over the groups as
+    :class:`_Counts` has it, a distinct one over the distinct terms, and the
+    other aggregates fold each group's codes (:mod:`.folding`)."""
     schema = rel.schema
     cases = _count_cases(ctx, schema, rel.nullable, counts)
     keys = [var for var in group_vars if var in schema]
@@ -86,17 +87,18 @@ def _aggregate_rows(
     if not rows:
         return _no_groups(counts, samples, folds, implicit_group)
     columns = dict(zip(read, held, strict=True))
-    groups, codes = aliasing._groups_of_terms(store, rows, [columns[v] for v in keys], weights)
-    answer = Answer(groups.size, keys=dict(zip(keys, codes, strict=True)), samples=samples)
+    groups, firsts = Partition.of(rows, [columns[var] for var in keys], weights)
+    codes = {var: column_codes(columns[var].take(firsts)) for var in keys}
+    answer = Answer(groups.size, keys=codes, samples=samples)
     if cases.rows:
         answer.counts.update(dict.fromkeys(cases.rows, groups.counts()))
     for res, var in cases.bound.items():
         answer.counts[res] = groups.counts(columns[var])
     for res, var in cases.terms.items():
-        distinct, [terms] = aliasing._distinct_terms(store, groups, [columns[var]])
-        answer.counts[res] = distinct.counts(terms)
+        distinct, firsts = groups.distinct([columns[var]])
+        answer.counts[res] = distinct.counts(columns[var].take(firsts))
     if cases.solutions:
-        distinct, _ = aliasing._distinct_terms(store, groups, [columns[v] for v in schema])
+        distinct, _ = groups.distinct([columns[var] for var in schema])
         answer.counts.update(dict.fromkeys(cases.solutions, distinct.counts()))
     for res, number in cases.constants.items():
         answer.counts[res] = [number] * groups.size

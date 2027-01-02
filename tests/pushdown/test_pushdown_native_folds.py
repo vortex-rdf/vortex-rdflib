@@ -136,9 +136,8 @@ def test_an_average_of_prices_decodes_no_price(tmp_path, in_memory):
     [("SUM(?v)", 0), ("AVG(?v)", 0), ("SUM(DISTINCT ?v)", 0), ("MIN(?v)", 1), ("MAX(?v)", 1)],
 )
 def test_a_fold_of_numbers_decodes_the_terms_it_answers(tmp_path, aggregate, terms):
-    """A sum or an average of a variable's numbers decodes none of them, and
-    a MIN or a MAX the one term a group answers. (DISTINCT compares terms:
-    of integers, only those rdflib writes otherwise need a term.)"""
+    """A sum or an average of a variable's numbers decodes none of them,
+    DISTINCT or not, and a MIN or a MAX the one term a group answers."""
     integers = [typed(str(i % 11), "integer") for i in range(60)]
     graph = _graph(tmp_path, _lines(integers, 3))
     counting = counting_term_dict(graph)
@@ -146,10 +145,7 @@ def test_a_fold_of_numbers_decodes_the_terms_it_answers(tmp_path, aggregate, ter
     sparql = f"SELECT ?g ({aggregate} AS ?r) WHERE {{ ?s ex:p ?v ; ex:g ?g }} GROUP BY ?g"
     rows = run(graph, PREFIXES + sparql)
     answered = {term for _, term in rows if terms}
-    if "DISTINCT" in aggregate:
-        assert counting.decoded == 3 + 11  # each integer's spelling, to compare it
-    else:
-        assert counting.decoded == 3 + len(answered)
+    assert counting.decoded == 3 + len(answered)
 
 
 def test_a_price_no_number_reads_is_the_only_one_decoded(tmp_path):

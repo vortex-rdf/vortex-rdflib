@@ -177,14 +177,3 @@ def test_a_stream_holds_about_its_distinct_rows(monkeypatch):
     _read(batches)
     assert max(grouped) <= max(64, 2 * distinct) + 100
     assert sum(grouped) <= 3 * 100 * len(batches)
-
-
-def test_groups_are_merged_as_their_partition_says():
-    """Groups of a partition made one: their rows, weights kept, in one
-    group."""
-    groups, _ = Partition.of(5, [U64Column([7, 8, 9, 7, 9])], U64Column([1, 2, 3, 4, 5]))
-    into, _ = Partition.of(3, [U64Column([1, 2, 1])])
-    merged = groups.merged(into)
-    assert merged.size == 2
-    assert merged.counts() == [13, 2]
-    assert merged.gather(U64Column([10, 11, 12, 13, 14]), [0, 1]) == [[10, 12, 13, 14], [11]]

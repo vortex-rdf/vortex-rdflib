@@ -5,7 +5,7 @@ DISTINCT and COUNT in code space, term aliases, and ORDER BY's rank sort."""
 import pytest
 from rdflib import Graph, Literal, URIRef
 from rdflib.plugins.sparql.sparql import QueryContext
-from tests.support import both_ways, counting_native, counting_term_dict, row_key, run, run_ordered
+from tests.support import counting_native, counting_term_dict, row_key, run, run_ordered
 from vortex_rdf import serialize_rdf
 
 import vortex_rdflib.pushdown as pd
@@ -160,40 +160,10 @@ def test_distinct_and_count_are_answered_in_code_space(graph, monkeypatch):
     )
     register_sparql_pushdown()
     rows = run(graph, "SELECT DISTINCT ?a WHERE { ?x <http://ex.org/age> ?a }")
-    assert len(rows) == 4  # "042" and "42" are the same integer
+    assert len(rows) == 5  # "042" and "42" are two terms
     rows = run(graph, "SELECT ?p (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p")
     assert (URIRef("http://ex.org/name"), Literal(8)) in rows
     assert distincts and aggregates
-
-
-_ALIAS_QUERIES = [
-    "SELECT DISTINCT ?a WHERE { ?x <http://ex.org/age> ?a }",
-    "SELECT (COUNT(DISTINCT ?a) AS ?n) WHERE { ?x <http://ex.org/age> ?a }",
-    "SELECT ?a (COUNT(*) AS ?n) WHERE { ?x <http://ex.org/age> ?a } GROUP BY ?a",
-    """PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
-    SELECT DISTINCT ?a WHERE {
-        { VALUES ?a { "0042"^^xsd:integer "43"^^xsd:integer } }
-        UNION { ?x <http://ex.org/age> ?a } }""",
-    "SELECT DISTINCT ?o WHERE { ?s ?p ?o }",
-]
-
-
-@pytest.mark.parametrize("order", [1, -1], ids=["forward", "reverse"])
-def test_term_aliases_are_classified_within_each_query(graph, order):
-    """Which codes alias ("042" and "42" are one integer, and so is a query's
-    "0042" the dictionary lacks) is classified per query: whatever query runs
-    first, each answers as rdflib does, and a query run again decodes exactly
-    what it did the first time — nothing carried over from earlier queries."""
-    for sparql in _ALIAS_QUERIES[::order]:
-        with_pushdown, without_pushdown = both_ways(graph, sparql)
-        assert with_pushdown == without_pushdown, sparql
-    counting = counting_term_dict(graph)
-    decoded = []
-    for _ in range(2):
-        before = counting.decoded
-        run(graph, _ALIAS_QUERIES[0])
-        decoded.append(counting.decoded - before)
-    assert decoded[0] == decoded[1] > 0
 
 
 def test_count_over_one_pattern_counts_instead_of_matching(graph):

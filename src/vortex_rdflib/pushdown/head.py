@@ -16,9 +16,8 @@ from rdflib.term import Variable
 from .. import boundary, filters, trace
 from ..filters import values
 from ..nodes import field, term_class
-from ..settings import SETTINGS
 from ..terms import BLANK, IRI, TermView, view_of
-from . import algebra, aliasing, blocks, computed, matching, relation, solutions
+from . import algebra, blocks, computed, matching, relation, solutions
 from .algebra import Block
 from .matching import Pattern
 from .relation import Relation
@@ -432,14 +431,12 @@ def _rank_keyed(ranks: dict, keyed: list, rank: int) -> int:
 
 
 def _eval_distinct(ctx, store, rel: Relation, head: _Head):
-    """DISTINCT over the projected variables, without decoding the
-    duplicates: code-distinct tuples first, then a term-level pass over the
-    survivors (rdflib compares decoded terms, and two spellings of a typed
-    literal can be one term), then LIMIT/OFFSET."""
+    """DISTINCT over the projected variables: the distinct tuples of codes,
+    each code one term's, so that no duplicate is decoded, then
+    LIMIT/OFFSET."""
     pv = head.pv or ()
     keys = tuple(v for v in pv if v in rel.schema)
-    idx = [rel.schema.index(v) for v in keys]
-    rows = _term_distinct(store, _code_distinct(rel, idx))
+    rows = _code_distinct(rel, [rel.schema.index(v) for v in keys])
     return solutions._yield_rows(ctx, store, keys, rows, pv, head.start, head.stop)
 
 
@@ -465,24 +462,6 @@ def _code_distinct(rel: Relation, idx: list) -> Iterator[tuple]:
                 yield key
 
     return rows()
-
-
-def _term_distinct(store, tuples: Iterator[tuple]) -> Iterator[tuple]:
-    """Drop the code tuples whose decoded terms equal an earlier tuple's."""
-    seen: set = set()
-    aliases: dict = {}
-    size = SETTINGS.chunk_start
-    while True:
-        chunk = list(islice(tuples, size))
-        if not chunk:
-            return
-        aliasing._alias_codes(store, {c for row in chunk for c in row}, aliases)
-        for row in chunk:
-            key = tuple(aliases.get(c, c) for c in row) if aliases else row
-            if key not in seen:
-                seen.add(key)
-                yield row
-        size = min(size * 4, SETTINGS.chunk_max)
 
 
 def _eval_ask(ctx, store, part):

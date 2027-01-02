@@ -193,8 +193,7 @@ def test_same_term_compares_terms_as_written(data_file):
     """``sameTerm`` of "01"^^xsd:integer and "1"^^xsd:integer, two terms of
     one value, is false (SPARQL 1.1; docs/pushdown.md, SPARQL semantics), in
     an EXISTS body as in a FILTER over the rows. Oxigraph holds "01" as "1"
-    (:func:`oracle.held_as`), and rdflib normalizes the literals it builds,
-    so both keep p6 too."""
+    (:func:`oracle.held_as`), so it keeps p6 too."""
     assert oracle.held_as(f'"01"^^<{_XSD}integer>') == f'"1"^^<{_XSD}integer>'
     graph = _graph(data_file)
     assert _rows(graph, SAME_TERM_SPELLINGS) == [("<http://ex/p7>",)]

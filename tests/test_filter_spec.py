@@ -16,7 +16,6 @@ from dataclasses import dataclass
 
 import pytest
 from rdflib import BNode, Dataset, Literal, URIRef
-from rdflib.util import from_n3
 from vortex_rdf import serialize_rdf
 
 from vortex_rdflib import VortexRdflibStore
@@ -576,15 +575,6 @@ def _spelling(term) -> str | None:
     return term.n3()
 
 
-def _as_returned(spelling: str | None) -> str | None:
-    """An expected term's spelling as the store returns that term: built by
-    rdflib, which normalizes a literal's lexical form (``"01"^^xsd:integer``
-    comes back as ``"1"``)."""
-    if spelling is None or spelling == "_:b":
-        return spelling
-    return _spelling(from_n3(spelling))
-
-
 class _Stores:
     """One dictionary-layout store per distinct dataset, built on demand."""
 
@@ -646,7 +636,7 @@ def test_w3c_filter_case(stores, case):
     )
     want = Counter()
     for row, n in expected["rows"]:
-        want[tuple(sorted((var, _as_returned(spelling)) for var, spelling in row))] += n
+        want[tuple(sorted((var, spelling) for var, spelling in row))] += n
     assert got == want
 
 

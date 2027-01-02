@@ -299,11 +299,10 @@ def _batchable(rows: list, on: tuple, binds: tuple) -> bool:
 
     The store holds an IRI as it is spelled, so the term a pattern's row
     decodes to is equal to a row's term where rdflib's lazy join, which
-    substitutes the row's term into the pattern, finds it. A literal it may
-    find under no spelling equal to the decoded term: a lexical form is
-    normalized as rdflib builds a term (``"042"^^xsd:integer`` reads 42),
-    and kept as written in a query's VALUES. A blank node is left to the
-    substitution as well. And where a row binds a BIND's variable, rdflib's
+    substitutes the row's term into the pattern, finds it. A literal of a
+    query's VALUES it may find where the two are no equal terms to rdflib:
+    the store holds ``"a"^^xsd:string`` as ``"a"``. A blank node is left to
+    the substitution as well. And where a row binds a BIND's variable, rdflib's
     lazy join keeps the row's term whatever the BIND gives, where a join
     compares the two."""
     for row in rows:
@@ -395,9 +394,9 @@ def _left_keys(ctx, leaf, rows: list) -> list[dict] | None:
     """The distinct keys of the left ``rows`` that narrow a leaf's BGP, as
     VALUES rows: their terms of its patterns' variables that every row
     binds to an IRI and the context leaves unbound. ``None`` where there is
-    no such variable. A literal or a blank node does not narrow: the store
-    may hold it under another spelling of the same term, and an unbound key
-    is compatible with every row."""
+    no such variable. A literal or a blank node does not narrow, as
+    :func:`_batchable` has it, and an unbound key is compatible with every
+    row."""
     triples = field(_core(leaf), "triples")
     on = [
         term

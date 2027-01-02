@@ -690,12 +690,10 @@ def solution_filter(store, node, ctx) -> Callable[[Any], bool]:
 
     Each solution is tested from its own terms, each read as a data term is
     (:func:`~vortex_rdflib.terms.view_of`): nothing is kept per solution, so the
-    query's memory does not grow with the rows it filters. A typed literal
-    rdflib normalized as it was decoded (``"042"^^xsd:integer`` reads
-    ``"42"``) is read as rdflib wrote it. A conjunct holding an EXISTS is
-    rdflib's, over the whole solution, as rdflib's ``evalFilter`` binds it.
-    An expression the pushdown hands back whole (a random or fresh-node
-    call) raises ``NotImplementedError``."""
+    query's memory does not grow with the rows it filters. A conjunct holding
+    an EXISTS is rdflib's, over the whole solution, as rdflib's ``evalFilter``
+    binds it. An expression the pushdown hands back whole (a random or
+    fresh-node call) raises ``NotImplementedError``."""
     test, bindings = bindings_filter(store, node, ctx), solution_bindings(node, ctx)
     return lambda solution: test(bindings(solution))
 

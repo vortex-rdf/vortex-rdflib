@@ -363,15 +363,15 @@ def test_wide_integers_are_undecided(contract_store):
     assert _codes(undecided) == [code]
 
 
-def test_str_of_a_normalized_typed_literal_is_never_decided_from_its_stored_form(contract_store):
-    """rdflib reads STR("042"^^xsd:integer) as "42": a verdict taken from the
-    stored "042" would differ, so it must be undecided or rdflib's."""
+def test_str_of_a_typed_literal_is_its_form_as_written_or_undecided(contract_store):
+    """STR("042"^^xsd:integer) is "042" (§17.4.2.5): a verdict is that
+    string's, or there is none."""
     dictionary = _dictionary(VortexRdfStore(contract_store))
     code = _encode(dictionary, f'"042"^^<{XSD}integer>')
-    passed, _ = dictionary.filter_codes("strstarts", '"0"', U64Column([code]), as_str=True)
-    assert code not in set(_codes(passed))
-    passed, undecided = dictionary.filter_codes("strstarts", '"4"', U64Column([code]), as_str=True)
+    passed, undecided = dictionary.filter_codes("strstarts", '"0"', U64Column([code]), as_str=True)
     assert code in set(_codes(passed)) | set(_codes(undecided))
+    passed, _ = dictionary.filter_codes("strstarts", '"4"', U64Column([code]), as_str=True)
+    assert code not in set(_codes(passed))
 
 
 def test_counts_honour_limit(contract_store):

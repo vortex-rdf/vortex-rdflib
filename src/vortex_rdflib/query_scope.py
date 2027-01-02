@@ -1,11 +1,10 @@
 """What a query learns about terms, kept for that query alone.
 
 Evaluating a query over a :class:`~vortex_rdflib.store.VortexRdflibStore`
-decodes term codes to rdflib terms, classifies typed literals for term
-aliasing, gives the query's constants outside the dictionary negative codes,
-and asks whether a blank node names a graph of the file. Each answer is
-reused for the rest of the query and dropped with it, so a long-running
-process does not grow with the number of queries it answers.
+decodes term codes to rdflib terms, gives the query's constants outside the
+dictionary negative codes, and asks whether a blank node names a graph of the
+file. Each answer is reused for the rest of the query and dropped with it, so
+a long-running process does not grow with the number of queries it answers.
 
 The scope is a :class:`~contextvars.ContextVar`. The pushdown hook opens one
 at the top of every query — the query node rdflib offers it first, see
@@ -58,10 +57,7 @@ class QueryTerms:
 
     ``decode`` maps codes to the rdflib terms they decode to, and ``encode``
     the spellings of the query's pattern terms to their codes (``None`` for
-    one no quad holds, ``pushdown.matching._coded``); ``alias_*`` are
-    the literal codes classified for term aliasing (``pushdown.aliasing._alias_codes``):
-    every code looked at, the code representing each typed term built, and
-    the codes whose term another code represents; ``foreign`` maps the
+    one no quad holds, ``pushdown.matching._coded``); ``foreign`` maps the
     negative codes of the terms the dictionary lacks, query constants and
     computed numbers, to their terms (:class:`ForeignTerms`), and
     ``foreign_codes`` and ``foreign_numbers`` map them back: a literal a
@@ -79,9 +75,6 @@ class QueryTerms:
     __slots__ = (
         "decode",
         "encode",
-        "alias_classified",
-        "alias_firsts",
-        "alias_reps",
         "foreign",
         "foreign_codes",
         "foreign_numbers",
@@ -92,9 +85,6 @@ class QueryTerms:
     def __init__(self) -> None:
         self.decode: dict[int, Node] = {}
         self.encode: dict[str, int | None] = {}
-        self.alias_classified: set[int] = set()
-        self.alias_firsts: dict[Node, int] = {}
-        self.alias_reps: dict[int, int] = {}
         self.foreign = ForeignTerms()
         self.foreign_codes: dict[Node, int] = {}
         self.foreign_numbers: dict[tuple[str, str], int] = {}

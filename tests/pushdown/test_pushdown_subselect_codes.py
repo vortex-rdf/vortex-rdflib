@@ -577,10 +577,10 @@ def test_an_operator_left_to_rdflib_stays_rdflib_s_in_a_sub_select(
     assert evaluated == [ablated] * nodes
 
 
-#: Group keys and folded terms whose codes a decode and an encode may move:
-#: literals rdflib normalizes ("01" reads as "1", the boolean "1" as
-#: "true"), a blank node, and the terms of a VALUES table the store lacks.
-MOVED_DATA = f"""
+#: Group keys and folded terms of every kind: several spellings of one value
+#: ("01" and "1", the booleans "1" and "true"), a blank node, and the terms
+#: of a VALUES table the store lacks.
+SPELLED_DATA = f"""
 <http://ex/o1> <http://ex/grade> "01"^^{_INT} .
 <http://ex/o2> <http://ex/grade> "1"^^{_INT} .
 <http://ex/o3> <http://ex/grade> "+2"^^{_INT} .
@@ -603,8 +603,8 @@ _GRADES = "SELECT ?g (COUNT(*) AS ?n) WHERE { ?x <http://ex/grade> ?g } GROUP BY
 _LOWEST = """SELECT ?s (MIN(?g) AS ?lo) (SAMPLE(?g) AS ?any) WHERE {
     ?x <http://ex/shelf> ?s ; <http://ex/grade> ?g } GROUP BY ?s"""
 
-#: Queries over the moved codes, by name.
-MOVED = {
+#: Queries over them, by name.
+SPELLED = {
     "keys-joined": f"SELECT ?o ?g ?n WHERE {{ ?o <http://ex/grade> ?g . {{ {_GRADES} }} }}",
     "keys-grouped": f"""SELECT ?n (COUNT(*) AS ?c) (SAMPLE(?g) AS ?k) WHERE {{ {{ {_GRADES} }} }}
         GROUP BY ?n""",
@@ -618,22 +618,21 @@ MOVED = {
 
 
 @pytest.fixture(scope="module")
-def moved_file(tmp_path_factory):
-    directory = tmp_path_factory.mktemp("subselect-moved-codes")
+def spelled_file(tmp_path_factory):
+    directory = tmp_path_factory.mktemp("subselect-spelled")
     source = directory / "data.nq"
-    source.write_text(MOVED_DATA, encoding="utf-8")
+    source.write_text(SPELLED_DATA, encoding="utf-8")
     path = directory / "data.vortex"
     serialize_rdf(str(source), str(path), layout="dictionary")
     return str(path)
 
 
 @pytest.mark.parametrize("in_memory", [False, True], ids=["file", "mem"])
-@pytest.mark.parametrize("sparql", MOVED.values(), ids=MOVED.keys())
-def test_codes_answer_as_the_terms_encoded_again(moved_file, monkeypatch, in_memory, sparql):
-    """Each code the block joins is the one the sub-SELECT's solution, as
-    rdflib's term, encoded again would give it: the answers are those of
-    the solutions read as rdflib's terms."""
-    dataset = _dataset(moved_file, in_memory)
+@pytest.mark.parametrize("sparql", SPELLED.values(), ids=SPELLED.keys())
+def test_codes_answer_as_the_terms_do(spelled_file, monkeypatch, in_memory, sparql):
+    """The codes a sub-SELECT's solutions are kept as answer as the same
+    solutions read as rdflib's terms and looked up again."""
+    dataset = _dataset(spelled_file, in_memory)
     coded = _rows(dataset, sparql)
     monkeypatch.setattr(subselect, "_coded", lambda ctx, store, inner: None)
     assert _rows(dataset, sparql) == coded

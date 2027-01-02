@@ -1,6 +1,6 @@
 """What a query learns about terms lives as long as the query: decoded
-terms, literal alias classes, the codes of constants outside the dictionary
-and blank-node graph names are kept in the query's scope, which covers the
+terms, the codes of constants outside the dictionary and blank-node graph
+names are kept in the query's scope, which covers the
 lazy iteration of its results and is dropped with them; the store itself
 keeps fixed-size structure only."""
 
@@ -64,8 +64,7 @@ def _footprint(store) -> dict:
 
 def _queries(i: int) -> list[str]:
     """Fresh constants through every per-query table: decodes, a VALUES
-    constant the dictionary lacks, typed literals classified for aliasing,
-    a regex constant, an ORDER BY rank."""
+    constant the dictionary lacks, a regex constant, an ORDER BY rank."""
     return [
         f'SELECT ?s ?n WHERE {{ ?s <http://ex.org/name> ?n FILTER(regex(?n, "{i}$")) }}',
         f"""SELECT ?s WHERE {{ VALUES ?s {{ <http://ex.org/absent{i}> <http://ex.org/s{i}> }}
