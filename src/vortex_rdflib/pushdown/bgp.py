@@ -4,6 +4,7 @@ incremental planner (:mod:`.planner`).
 
 from .. import trace
 from . import algebra, matching, planner
+from .matching import Pattern
 from .pushed import NOTHING, Pushed
 from .relation import Relation
 from .tracing import _BgpStats, _trace_bgp_complete, _trace_pattern_complete, _trace_pattern_start
@@ -36,18 +37,18 @@ def _solve_bgp(
         # One empty solution, and nothing ran.
         rel, stats, elapsed = Relation.from_rows((), [()]), _BgpStats(), lambda: 0
     elif len(triples) == 1:
-        rel, stats = _solve_pattern(ctx, store, triples[0], scope, pushed.per_var, limit)
+        rel, stats = _solve_pattern(ctx, store, triples[0], scope, pushed, limit)
     else:
         rel, stats = _solve_patterns(ctx, store, triples, scope, pushed, finishable, counted)
     _trace_bgp_complete(len(triples), rel, stats, elapsed())
     return rel
 
 
-def _solve_pattern(ctx, store, triple, scope, var_preds, limit) -> tuple[Relation, _BgpStats]:
+def _solve_pattern(ctx, store, triple, scope, pushed: Pushed, limit) -> tuple[Relation, _BgpStats]:
     """A BGP of one pattern: its native match, restricted by the conjuncts
     the match does not take, as a relation."""
     shape = _trace_pattern_start(ctx, 0, triple)
-    pat = matching.resolve(ctx, store, triple, scope, var_preds, index=0)
+    pat = _resolved(ctx, store, triple, scope, pushed, 0)
     if not matching._limit_reaches_match(pat):
         limit = None
     stats = _BgpStats()
@@ -69,7 +70,7 @@ def _solve_patterns(
     patterns = []
     for index, triple in enumerate(triples):
         shape = _trace_pattern_start(ctx, index, triple)
-        patterns.append(matching.resolve(ctx, store, triple, scope, pushed.per_var, index=index))
+        patterns.append(_resolved(ctx, store, triple, scope, pushed, index))
         _trace_pattern_complete(index, shape, None, 0)
     stats = _BgpStats()
     clock = trace.stopwatch()
@@ -79,3 +80,14 @@ def _solve_patterns(
     )
     stats.join_ns = max(0, clock() - stats.native_ns - stats.restriction_ns)
     return rel, stats
+
+
+def _resolved(ctx, store, triple, scope, pushed: Pushed, index: int) -> Pattern:
+    """Pattern ``index`` of a BGP resolved, with the conjuncts pushed over
+    its variables and its native match narrowed to the codes pushed for
+    them (``Pushed.codes``)."""
+    pat = matching.resolve(ctx, store, triple, scope, pushed.per_var, index=index)
+    for var, codes in pushed.codes.items():
+        if var in pat.varpos:
+            matching.keep_only(pat, var, codes)
+    return pat

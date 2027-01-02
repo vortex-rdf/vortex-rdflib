@@ -146,21 +146,21 @@ def test_a_body_of_several_patterns_is_solved_once_for_every_batch(
 _FEW = "{ SELECT ?product WHERE { ?product a :Product } ORDER BY ?product LIMIT 10 }"
 
 
-def test_few_rows_meeting_a_body_of_several_patterns_are_decided_per_row(
+def test_few_rows_meeting_a_body_of_several_patterns_are_decided_in_a_batch(
     graph, monkeypatch, capsys, rdflib_calls
 ):
-    """rdflib's rows all read within the first batch, fewer than
-    ``SETTINGS.chunk_start``, cost less looked up one by one than a body of
-    several patterns solved whole (BI Q7 on ProductType299: 5 rows, a body
-    of 82,179): each is decided as rdflib does."""
+    """rdflib's rows all read within the first batch meet a body of several
+    patterns matched for their products alone
+    (``test_pushdown_exists_rows_at_hand.py`` counts its solutions): the
+    batch decides them, and rdflib's EXISTS is never asked."""
     sparql = f"""{PREFIX}SELECT ?product WHERE {{ {_FEW}
         FILTER NOT EXISTS {{ ?offer :product ?product . ?offer :vendor ?vendor .
                              ?vendor :country ?country . FILTER(?country = :JP) }} }}"""
     answer, events = _traced(graph, monkeypatch, capsys, sparql)
-    assert len(rdflib_calls) == 10
+    assert rdflib_calls == []
     # p0 has a Japanese offer; p1 and p10 German ones; p100 to p106 none.
     assert len(answer) == 9 and (URIRef(f"{EX}p0"),) not in answer
-    assert _decided(events) == {"rows": 10, "batched_rows": 0, "per_row_rows": 10, "kept_rows": 9}
+    assert _decided(events) == {"rows": 10, "batched_rows": 10, "per_row_rows": 0, "kept_rows": 9}
     assert both_ways(graph, sparql)[1] == answer
 
 
