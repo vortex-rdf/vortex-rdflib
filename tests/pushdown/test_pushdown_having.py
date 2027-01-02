@@ -213,9 +213,9 @@ def _folds(monkeypatch) -> list[str]:
     folded: list = []
     original = folding._folded
 
-    def spy(ctx, store, fold, groups, column):
+    def spy(store, fold, groups, column):
         folded.append(fold.agg.name.removeprefix("Aggregate_"))
-        return original(ctx, store, fold, groups, column)
+        return original(store, fold, groups, column)
 
     monkeypatch.setattr(folding, "_folded", spy)
     return folded

@@ -457,7 +457,7 @@ def operand_values(store, operand, codes, table: dict, views: dict) -> None:
             if known is not None:
                 table[code] = known
         missing = [code for code in missing if code not in table]
-    decode_views(store, [code for code in missing if code is not None and code >= 0], views)
+    decode_views(store, missing, views)
     view_at, value = _view_at(store, views), operand.value
     for code in missing:
         table[code] = value((None if code is None else view_at(code),))
@@ -630,8 +630,8 @@ def _term_numbers(store, operand: compiler.Operand, codes: set, views: dict) -> 
     kinds: dict = dict.fromkeys(codes, _NO_NUMBER)
     if derived is None:
         codes = codes - {None}
-        decode_views(store, [code for code in codes if code >= 0], views)
-        term_at = _view_at(store, views)
+        decode_views(store, codes, views)
+        term_at = views.__getitem__
     else:
         table = store._terms().values.setdefault(derived.key, {})
         operand_values(store, derived, codes, table, views)
@@ -754,13 +754,18 @@ def restriction_counts(conjuncts) -> dict:
 
 
 def decode_views(store, codes, views: dict) -> None:
-    """Parse into ``views`` every dictionary code of ``codes`` it lacks,
-    decoding each once, in one batch."""
-    missing = [code for code in set(codes) if code not in views]
-    if not missing:
-        return
-    for code, spelling in zip(missing, store._opened().codes.spellings(missing), strict=True):
-        views[code] = parse_spelling(spelling)
+    """Put into ``views`` the term view of every code of ``codes`` it lacks:
+    a dictionary code's parsed from its spelling, each decoded once, in one
+    batch; a negative code's is the query's (``ForeignTerms.views``);
+    ``None``, unbound, has none."""
+    missing = [code for code in set(codes) if code is not None and code not in views]
+    stored = [code for code in missing if code >= 0]
+    if stored:
+        for code, spelling in zip(stored, store._opened().codes.spellings(stored), strict=True):
+            views[code] = parse_spelling(spelling)
+    if len(stored) < len(missing):
+        foreign = store._terms().foreign.views
+        views.update((code, foreign[code]) for code in missing if code < 0)
 
 
 def prime_tuple_views(store, rows, conjuncts, positions, views: dict) -> None:
@@ -795,5 +800,4 @@ def prime_tuple_views(store, rows, conjuncts, positions, views: dict) -> None:
                 else:
                     operand_values(store, d, column, table, views)
     codes.update(row[position] for row in rows for position in every)
-    codes.discard(None)
-    decode_views(store, [code for code in codes if code >= 0], views)
+    decode_views(store, codes, views)

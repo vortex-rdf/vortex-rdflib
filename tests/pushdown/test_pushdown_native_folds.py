@@ -48,9 +48,8 @@ VALUES = {
     "numbers in strings": ['"1.5"', '"x"', '"2"', '" 3 "', '"4"@en', '"5"'],
     "no literal": [typed("1", "integer"), f"<{EX}i>", "_:b", typed("2", "integer")],
     "every spelling of the FILTER tests": [
-        # rdflib cannot order a NaN and a decimal, which MIN and MAX leave to it,
-        # and no file holds a relative IRI.
-        *(s for s in SPELLINGS + CAST_SPELLINGS if s not in (None, "<1>") and "NaN" not in s),
+        # No file holds a relative IRI.
+        *(s for s in SPELLINGS + CAST_SPELLINGS if s not in (None, "<1>")),
     ],
 }
 

@@ -4,20 +4,15 @@ code-space relation (:func:`_eval_head`), and ``ASK`` over a block
 (:func:`_eval_ask`): one pattern counted, or one row pulled.
 """
 
-import heapq
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from itertools import islice
-from operator import itemgetter
 
-from rdflib.plugins.sparql.evalutils import _val
 from rdflib.term import Variable
 
 from .. import boundary, filters, trace
-from ..filters import numeric
 from ..nodes import field, term_class
-from ..terms import BLANK, IRI, term_of
-from . import algebra, blocks, computed, matching, relation, solutions
+from . import algebra, blocks, computed, matching, relation, solutions, sorting
 from .algebra import Block
 from .matching import Pattern
 from .relation import Relation
@@ -145,7 +140,7 @@ def _eval_head(ctx, store, part):
         # DISTINCT narrows the rows after the sort, so only a plain LIMIT
         # can stop the sort at the top k.
         bound = None if head.distinct else head.stop
-        rows = _order_rows(ctx, store, rel, head.order, bound, over, head.columns)
+        rows = sorting.order_rows(store, rel, head.order, bound, over, head.columns)
         rel = rel.with_rows(rows)
     emitted = _emitted_columns(head, early)
     late = [column for column in head.columns if column.var in emitted]
@@ -260,163 +255,6 @@ def _trace_block_solved(store, rel: Relation, elapsed_ns: int) -> None:
         foreign_terms=len(store._terms().foreign.codes),
         elapsed_ns=elapsed_ns,
     )
-
-
-def _order_rows(
-    ctx, store, rel: Relation, order, stop, over: computed.OverRows | None = None, columns=()
-) -> list:
-    """The relation's rows in ORDER BY order.
-
-    Each sort variable's distinct codes are ranked once (``_rank_codes``),
-    and each computed key's distinct values (:func:`_rank_results`) — a
-    variable a computed column of ``columns`` binds is ranked as its
-    column's number, so the sort reads no literal made of it; a row's key is
-    the tuple of its ranks, negated for DESC, so one stable sort reproduces
-    rdflib's chain of stable sorts, and a following LIMIT keeps only the top
-    ``stop`` rows. A variable the block does not bind ties every row, as it
-    does for rdflib.
-    """
-    started = trace.stopwatch()
-    rows = relation._rows_of(rel)
-    by_var = {column.var: column for column in columns}
-    keys = []
-    for key, descending in order:
-        sign = -1 if descending else 1
-        if computed_key(key) or key in by_var:
-            number, kept = (
-                (key, None) if computed_key(key) else (by_var[key].number, by_var[key].kept)
-            )
-            assert over is not None, "a head with a computed key evaluates it (_Head.computes)"
-            row_key, results = over.results(number, rel.schema, rows, kept)
-            keys.append((row_key, _rank_results(results), sign))
-            continue
-        if key not in rel.schema:
-            continue
-        index = rel.schema.index(key)
-        ranks = _rank_codes(store, {row[index] for row in rows})
-        keys.append((itemgetter(index), ranks, sign))
-    if not keys:
-        return rows
-
-    def sort_key(row):
-        return tuple(sign * ranks[get(row)] for get, ranks, sign in keys)
-
-    if stop is not None and stop < len(rows):
-        output = heapq.nsmallest(stop, rows, key=sort_key)
-        algorithm = "bounded_heap_nsmallest"
-    else:
-        output = sorted(rows, key=sort_key)
-        algorithm = "full_stable_sort"
-    trace.event(
-        "order_complete",
-        algorithm=algorithm,
-        input_rows=len(rows),
-        output_rows=len(output),
-        limit=stop,
-        elapsed_ns=started(),
-    )
-    return output
-
-
-def _rank_codes(store, codes) -> dict:
-    """Ranks reproducing rdflib's ORDER BY comparison (``_val``): unbound
-    first, then blank nodes, IRIs and literals.
-
-    Blank nodes rank by code: the spelling ``_:label`` sorts as the label.
-    IRIs rank by their spelling without the brackets, the string rdflib
-    compares, read in one ``decode_many`` with no term built. Their codes
-    are not in that order: the closing ``>`` of ``<iri>`` sorts an IRI after
-    the IRIs it is a prefix of whenever the next character is below ``>``
-    (``<…/a>`` after ``<…/a/b>``). Literals are decoded once per query, in
-    one batch through the query's term cache, and ranked by rdflib's own
-    comparator. Adjacent keys that compare equal share a rank, so the stable
-    sort keeps their input order. With a query constant outside the
-    dictionary among the codes, every code ranks as the literals do."""
-    elapsed = trace.stopwatch()
-    codes = set(codes)
-    ranks = {None: -1}
-    ranges = store._opened().codes.kind_ranges
-    iri_lo, blank_lo = ranges.range(IRI)[0], ranges.range(BLANK)[0]
-    blanks, iris, others = [], [], []
-    by_kind = all(code is None or code >= 0 for code in codes)
-    for code in codes:
-        if code is None:
-            continue
-        if by_kind and code >= blank_lo:
-            blanks.append(code)
-        elif by_kind and code >= iri_lo:
-            iris.append(code)
-        else:
-            others.append(code)
-    rank = 0
-    for code in sorted(blanks):
-        ranks[code] = rank
-        rank += 1
-    if iris:
-        # ``<iri>`` decodes to ``URIRef(iri)``, so the string rdflib compares
-        # is the spelling without its brackets.
-        spellings = store._opened().codes.spellings(iris)
-        keyed = [(spelling[1:-1], code) for spelling, code in zip(spellings, iris, strict=True)]
-        rank = _rank_keyed(ranks, keyed, rank)
-    local = [code for code in others if code >= 0]
-    traced = trace.active() is not None
-    # For the trace: the literals the query's term cache holds already.
-    hits = sum(code in store._terms().decode for code in local) if traced else 0
-    if others:
-        cached = store._prime_decode_cache(local)
-        foreign = store._terms().foreign
-        keyed = [(_val(cached[code] if code >= 0 else foreign[code]), code) for code in others]
-        _rank_keyed(ranks, keyed, rank)
-    if traced:
-        trace.event(
-            "rank_codes_complete",
-            unique_codes=len(codes),
-            null_codes=int(None in codes),
-            blank_codes=len(blanks),
-            iri_codes=len(iris),
-            other_codes=len(others),
-            foreign_codes=sum(code < 0 for code in others),
-            decoded_codes=len(local),
-            decode_cache_hits=hits,
-            decode_cache_misses=len(local) - hits,
-            elapsed_ns=elapsed(),
-        )
-    return ranks
-
-
-def _rank_results(results: dict) -> dict:
-    """Ranks of a computed ORDER BY key's results
-    (:meth:`computed.OverRows.results`), in ORDER BY order: an error first,
-    as SPARQL orders an expression with no value (rdflib's sort would fail
-    on it); then numbers by value, equal values of any types sharing a rank,
-    as rdflib's comparator ranks numeric literals, with no literal made.
-    Where a result is no number, or NaN, which compares with nothing, every
-    result is ranked by rdflib's comparator (``_val``)."""
-    ranks: dict = {key: -1 for key, view in results.items() if view is None}
-    found = {key: view for key, view in results.items() if view is not None}
-    numbers = {key: numeric.numeric_operand(view) for key, view in found.items()}
-    if all(number is not None and number[1] == number[1] for number in numbers.values()):
-        keyed = [(number[1], key) for key, number in numbers.items()]
-    else:
-        terms: dict = {key: term_of(view) for key, view in found.items()}
-        keyed = [(_val(term), key) for key, term in terms.items()]
-    _rank_keyed(ranks, keyed, 0)
-    return ranks
-
-
-def _rank_keyed(ranks: dict, keyed: list, rank: int) -> int:
-    """Rank the codes of ``keyed``, ``(key, code)`` pairs, in key order from
-    ``rank`` on, adjacent keys that compare equal sharing a rank. Returns one
-    more than the last rank given, or ``rank + 1`` for an empty ``keyed``: a
-    gap, which leaves the order of the ranks unchanged."""
-    keyed.sort(key=itemgetter(0))
-    previous = None
-    for key, code in keyed:
-        if previous is not None and previous < key:
-            rank += 1
-        ranks[code] = rank
-        previous = key
-    return rank + 1
 
 
 def _eval_distinct(ctx, store, rel: Relation, head: _Head):

@@ -8,18 +8,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from rdflib.plugins.sparql.aggregates import Aggregator
-from rdflib.plugins.sparql.parserutils import CompValue
-from rdflib.plugins.sparql.sparql import FrozenBindings
 from rdflib.term import Variable
 from vortex_rdf import GroupFold, U64Column
 
 from .. import filters, nodes
 from ..code_columns import column_codes
-from ..filters import columns, compiler, exprs, numeric
+from ..filters import columns, compiler, exprs, numeric, ordering
 from ..filters.errors import ERROR
 from ..settings import SETTINGS
-from ..terms import TermView, term_of, view_of
+from ..terms import TermView
 from .partition import Partition
 
 #: The aggregates folded over a group's values (:class:`_Fold`).
@@ -42,12 +39,11 @@ class _Fold:
     op:numeric-add over the values (:func:`~vortex_rdflib.filters.numeric.numeric_sum`),
     an error when one is an error or not a number; ``AVG`` that sum divided
     by the count of values that are not errors, ``0`` when there are none;
-    ``MIN`` and ``MAX`` the least and greatest number, the first in row
-    order of equal ones, where every value is a number other than NaN, and
-    otherwise rdflib's own fold of the group's values (its ``Minimum`` and
-    ``Maximum``), which orders terms SPARQL leaves unordered; ``SAMPLE`` the
-    first bound value. DISTINCT drops the values equal terms repeat. An
-    error leaves the aggregate unbound."""
+    ``MIN`` and ``MAX`` the first and the last value in the order of terms,
+    ORDER BY's (:mod:`vortex_rdflib.filters.ordering`), of equal ones the
+    first in row order; ``SAMPLE`` the first bound value. DISTINCT drops the
+    values equal terms repeat. An error leaves the aggregate unbound, but the
+    unbound rows of a variable move no extremum (vortex-rdflib#100)."""
 
     agg: Any
     var: Variable
@@ -112,23 +108,8 @@ _SUMS = frozenset({"Aggregate_Sum", "Aggregate_Avg"})
 _ZERO = numeric.number_term((numeric.INTEGER_RANK, 0))
 
 
-class _Marker:
-    """A fold's marker: a value that is a term but not a number
-    (:data:`_NOT_NUMBER`), or no value (:data:`_NONE`)."""
-
-    __slots__ = ("name",)
-
-    def __init__(self, name: str):
-        self.name = name
-
-    def __repr__(self) -> str:
-        return self.name
-
-
-_NOT_NUMBER = _Marker("NOT_NUMBER")
-
-
-_NONE = _Marker("NONE")
+#: What a sum reads in a term that is no number.
+_NOT_NUMBER = "not a number"
 
 
 def _reads_every_row(fold: _Fold) -> bool:
@@ -138,7 +119,7 @@ def _reads_every_row(fold: _Fold) -> bool:
     return fold.agg.name in _SUMS and not fold.distinct
 
 
-def _folded(ctx, store, fold: _Fold, groups: Partition, column: U64Column) -> list:
+def _folded(store, fold: _Fold, groups: Partition, column: U64Column) -> list:
     """The aggregate ``fold`` (:class:`_Fold`) of each of ``groups``, over
     the codes its rows hold in ``column``: a term view a group, ``None`` where
     it is unbound. A group whose numbers the dictionary's value columns hold is
@@ -154,7 +135,7 @@ def _folded(ctx, store, fold: _Fold, groups: Partition, column: U64Column) -> li
     answer = _fold_numbers(store, fold, groups, column)
     left = [group for group in every if group not in answer]
     if left:
-        answer |= _fold_terms(ctx, store, fold, left, groups.gather(column, left))
+        answer |= _fold_terms(store, fold, left, groups.gather(column, left))
     return [answer[group] for group in every]
 
 
@@ -216,17 +197,14 @@ def _items(column: U64Column) -> memoryview:
     return memoryview(column).cast("Q")
 
 
-def _fold_terms(ctx, store, fold: _Fold, groups: list[int], seqs: list[list]) -> dict:
+def _fold_terms(store, fold: _Fold, groups: list[int], seqs: list[list]) -> dict:
     """``fold`` of each of ``groups``, the codes of whose rows ``seqs`` holds,
     over their terms, by the group's number. The fold's argument is evaluated
     once per distinct code (:func:`_arguments`), the codes decoded in one
     batch."""
     table, results = _arguments(store, fold, {code for seq in seqs for code in seq})
     if fold.agg.name not in _SUMS:
-        picked = [
-            (i, _extremum(seq, table, fold), seq) for i, seq in zip(groups, seqs, strict=True)
-        ]
-        return _answer_picked(ctx, fold, picked, results)
+        return dict(zip(groups, map(_chooser(fold, results), seqs), strict=True))
     if fold.distinct:
         seqs = [_distinct(seq, fold, results) for seq in seqs]
     average = fold.agg.name == "Aggregate_Avg"
@@ -237,8 +215,9 @@ def _fold_terms(ctx, store, fold: _Fold, groups: list[int], seqs: list[list]) ->
 def _views_at(store, codes: list) -> list:
     """The term view of each of ``codes``, ``None`` for ``None``, decoded in
     one batch."""
-    views = _views(store, [code for code in codes if code is not None])
-    return [None if code is None else views[code] for code in codes]
+    views: dict = {}
+    filters.decode_views(store, codes, views)
+    return [views.get(code) for code in codes]
 
 
 def _arguments(store, fold: _Fold, codes: set) -> tuple[dict, dict]:
@@ -256,7 +235,8 @@ def _arguments(store, fold: _Fold, codes: set) -> tuple[dict, dict]:
     results lack their codes."""
     table: dict = {None: ERROR}
     if fold.value is None:
-        results = _views(store, [code for code in codes if code is not None])
+        results: dict = {}
+        filters.decode_views(store, codes, results)
     else:
         if fold.agg.name in _SUMS and not fold.distinct and fold.read is not None:
             rank, numbers = columns.numbers_by_code(store._opened().codes, fold.read, codes)
@@ -275,16 +255,6 @@ def _number(view) -> Any:
     :data:`_NOT_NUMBER`."""
     operand = numeric.numeric_operand(view)
     return _NOT_NUMBER if operand is None else operand
-
-
-def _views(store, codes: list) -> dict:
-    """The term view of each code of ``codes``, decoded in one batch; a
-    negative code has its view already (``ForeignTerms.views``)."""
-    views: dict = {}
-    filters.decode_views(store, [c for c in codes if c >= 0], views)
-    foreign = store._terms().foreign.views
-    views.update((c, foreign[c]) for c in codes if c < 0)
-    return views
 
 
 def _distinct(seq: list, fold: _Fold, results: dict) -> list:
@@ -317,62 +287,22 @@ def _sum(entries: list, average: bool) -> TermView | None:
     return numeric.number_term(total)
 
 
-def _extremum(seq: list, table: dict, fold: _Fold):
-    """The code of a group's least value for the MIN ``fold``, its greatest
-    for MAX, the first in row order of equal ones, where every value is a
-    number other than NaN: ``_NONE`` for no value, ``_NOT_NUMBER`` for
-    values only rdflib's fold orders. Where an expression is an error on a
-    row of the group, which rdflib's fold cannot order, the aggregate is an
-    error, so unbound (``_NONE``), as Oxigraph has it (vortex-rdflib#100). A
-    variable's unbound rows are left to rdflib's fold, which skips them."""
-    maximum = fold.agg.name == "Aggregate_Max"
-    expression = fold.value is not None
-    best, best_value, numbers = _NONE, None, True
-    for code in dict.fromkeys(seq):
-        entry = table[code]
-        if type(entry) is tuple and entry[1] == entry[1]:
-            value = entry[1]
-            if best is _NONE or (value > best_value if maximum else value < best_value):
-                best, best_value = code, value
-        elif not expression:
-            return _NOT_NUMBER
-        elif entry is ERROR:
-            return _NONE
-        else:
-            numbers = False
-    return best if numbers else _NOT_NUMBER
+def _chooser(fold: _Fold, results: dict) -> Callable[[list], TermView | None]:
+    """The MIN, MAX or SAMPLE ``fold`` of a group, by the codes of its rows:
+    one of the values ``results`` holds by code (:func:`_arguments`),
+    ``None`` for none. Of a variable, a row that leaves it unbound has no
+    value to choose; an expression that is an error on one row of a group is
+    one on the group (vortex-rdflib#100)."""
+    if fold.agg.name == "Aggregate_Sample":
+        return lambda seq: next((results[code] for code in seq if code is not None), None)
+    ranks = ordering.ranks(results)
+    end = max if fold.agg.name == "Aggregate_Max" else min
 
+    def extremum(seq: list) -> TermView | None:
+        codes = dict.fromkeys(seq)
+        valued = [code for code in codes if code in ranks]
+        if not valued or (len(valued) < len(codes) and fold.value is not None):
+            return None
+        return results[end(valued, key=ranks.__getitem__)]
 
-def _answer_picked(ctx, fold: _Fold, picked: list, results: dict) -> dict:
-    """The MIN, MAX or SAMPLE ``fold`` of each group of ``picked``, by the
-    group's number: of ``(group, code, rows)``, the argument's value at the
-    code picked (``results``, as :func:`_arguments` has them); rdflib's fold
-    of the values at the group's ``rows`` for ``_NOT_NUMBER``; and ``None``
-    for ``_NONE``, no value."""
-    bindings: dict = {}
-    answer: dict = {}
-    for group, code, rows in picked:
-        if code is _NONE:
-            answer[group] = None
-        elif code is _NOT_NUMBER:
-            answer[group] = _rdflib_fold(ctx, fold, rows, results, bindings)
-        else:
-            answer[group] = results[code]
-    return answer
-
-
-def _rdflib_fold(ctx, fold: _Fold, rows: list, results: dict, bindings: dict) -> TermView | None:
-    """rdflib's own fold of ``fold`` — its aggregator, fed the values of a
-    group's rows in row order — or ``None`` where it binds nothing.
-    ``bindings`` keeps each code's row, built once."""
-    res, var = fold.res, fold.var
-    aggregator = Aggregator([CompValue(fold.agg.name, res=res, vars=var, distinct=fold.distinct)])
-    for code in rows:
-        row = bindings.get(code)
-        if row is None:
-            view = results.get(code)
-            row = FrozenBindings(ctx, {} if view is None else {var: term_of(view)})
-            bindings[code] = row
-        aggregator.update(row)
-    found = aggregator.get_bindings().get(res)
-    return None if found is None else view_of(found)
+    return extremum

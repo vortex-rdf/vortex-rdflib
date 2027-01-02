@@ -76,11 +76,10 @@ What runs in code space:
   the rows that are actually consumed are ever decoded — a ``LIMIT 10``
   decodes a few dozen codes, an ASK none, a ``DISTINCT ?p`` over the whole
   store only its distinct predicates (found by the native ``distinct``); an
-  ORDER BY ranks each distinct code once (blank nodes by code, as the
-  spelling ``_:label`` sorts as the label; IRIs by their spelling without
-  the brackets, the string rdflib compares, with no term built; literals
-  decoded once per query and ranked by rdflib's comparison) and sorts the
-  code rows, a top-k when a LIMIT follows;
+  ORDER BY ranks each distinct code once, by its term's place in the one
+  order of terms (:mod:`vortex_rdflib.filters.ordering`, by which MIN and MAX
+  choose too), with no rdflib term built, and sorts the code rows, a top-k
+  when a LIMIT follows;
 - ``COUNT`` aggregates (``COUNT(*)``, ``COUNT(?v)``, ``COUNT(DISTINCT ?v)``,
   with or without ``GROUP BY`` variables) are computed over the block's rows
   as native columns of codes, by ``group_ids`` and ``fold_by_group``,
@@ -148,6 +147,7 @@ The modules, from the hook down:
 
 - :mod:`.hook` — registration, the query scope, dispatch to the handlers;
 - :mod:`.head` — the head above a block: projection, DISTINCT, ORDER BY, LIMIT;
+- :mod:`.sorting` — ORDER BY: each key's values ranked, the rows sorted;
 - :mod:`.aggregate` — aggregates: a ``Group``'s block solved and answered;
 - :mod:`.grouping` — the groups of its rows, and their counts;
 - :mod:`.partition` — rows in groups as native columns;
@@ -194,6 +194,7 @@ from . import (  # noqa: F401
     pushed,
     relation,
     solutions,
+    sorting,
     streaming,
     tracing,
 )

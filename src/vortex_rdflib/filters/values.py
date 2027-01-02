@@ -55,7 +55,7 @@ def _boolean_value(view: TermView):
 #: The value spaces SPARQL compares, by datatype: each datatype's space and
 #: the reader of a literal's value in it, ``None`` for an ill-typed one. A
 #: language-tagged literal is in a space of its own.
-_SPACES = {
+COMPARED = {
     XSD_STRING: (_STRING, _lexical_form),
     XSD_BOOLEAN: (_BOOLEAN, _boolean_value),
     XSD_DATETIME: (_DATETIME, dates.datetime_value),
@@ -66,17 +66,17 @@ _SPACES = {
 
 def _left_open(view: TermView) -> bool:
     """A literal of an XML Schema type SPARQL 1.1 names no operator for (time,
-    the durations, gYear and the other XSD types outside :data:`_SPACES`):
+    the durations, gYear and the other XSD types outside :data:`COMPARED`):
     the specification leaves what its values equal to the implementation
     (§17.4.1.7, :func:`.extensions.equal`). They have no order here, and no
     cast but to xsd:string, as in rdflib."""
     dt = view.dt
-    return dt is not None and dt.startswith(XSD) and dt not in _SPACES
+    return dt is not None and dt.startswith(XSD) and dt not in COMPARED
 
 
 def literal_value(view: TermView):
     """``(space, value)`` of a literal in a value space SPARQL compares
-    (:data:`_SPACES`), or ``None`` for one it does not: an unknown datatype,
+    (:data:`COMPARED`), or ``None`` for one it does not: an unknown datatype,
     or an ill-typed literal of a known one. The view keeps the answer
     (``TermView.compared``), so a date or a dateTime compared on many rows
     is parsed once, as a number is (vortex-rdflib#112)."""
@@ -92,9 +92,9 @@ def _literal_value(view: TermView):
     dt = view.dt
     if dt is None or dt == XSD_STRING:
         return _STRING, view.lex
-    if dt not in _SPACES:
+    if dt not in COMPARED:
         return None
-    space, read = _SPACES[dt]
+    space, read = COMPARED[dt]
     value = read(view)
     return None if value is None else (space, value)
 
@@ -210,9 +210,9 @@ def truth(value):
     dt = value.dt or XSD_STRING
     if value.lang or dt == XSD_STRING:
         return len(value.lex) > 0
-    if dt not in _SPACES:
+    if dt not in COMPARED:
         return ERROR
-    space, read = _SPACES[dt]
+    space, read = COMPARED[dt]
     if space != _BOOLEAN and space != _NUMERIC:
         return ERROR  # a dateTime or a date has no effective boolean value
     read_value = read(value)

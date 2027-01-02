@@ -107,7 +107,7 @@ def _aggregate_rows(
         column = columns.get(fold.var)
         if column is None:
             column = code_column([None] * rows)
-        answer.folded[fold.res] = folding._folded(ctx, store, fold, groups, column)
+        answer.folded[fold.res] = folding._folded(store, fold, groups, column)
     return answer
 
 

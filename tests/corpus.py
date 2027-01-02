@@ -503,9 +503,10 @@ QUERIES = [
 
 
 #: ORDER BY queries whose order is total (every tie broken by a unique variable),
-#: compared as sequences: the pushdown must sort exactly as rdflib does. The
-#: NaN score is kept out of sorted columns (`?o = ?o`): rdflib's comparator
-#: raises decimal.InvalidOperation on a NaN double against a decimal. So is the
+#: compared as sequences: the pushdown sorts exactly as rdflib does where
+#: rdflib's comparator orders the terms (tests/test_ordering.py has the rest).
+#: The NaN score is kept out of sorted columns (`?o = ?o`): rdflib raises
+#: decimal.InvalidOperation on a NaN double against a decimal. So is the
 #: dateTime where numbers are sorted: by the datatypes' IRIs rdflib puts it
 #: above every `xsd:byte` and below every `xsd:integer`, but an integer below a
 #: byte of a larger value, so what its sort returns depends on the rows' order.
